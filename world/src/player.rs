@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use bevy_garage_car::{Car, CarWheels, Player, CAR_TRAINING_GROUP, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
 
-use crate::{chunk_of, ChunkMember, ENTER_RANGE};
+use crate::{chunk_of, ChunkMember, HijackRequest, NpcCar, ENTER_RANGE};
 
 /// Sideways offset of the exit spot from the car center (car local +X is left).
 const EXIT_OFFSET: f32 = 2.5;
@@ -87,6 +87,40 @@ fn nearest_car_within(origin: Vec3, positions: &[Vec3], max_distance: f32) -> Op
         })
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
         .map(|(i, _)| i)
+}
+
+/// Which entity F targets while on foot: an index into the physical-car list
+/// or into the NPC-car list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryTarget {
+    Car(usize),
+    Npc(usize),
+}
+
+/// Picks the nearest candidate within `range` across physical cars and NPC
+/// cars, measured horizontally (x/z). A physical car wins a distance tie.
+fn choose_entry(
+    origin: Vec3,
+    cars: &[Vec3],
+    npcs: &[Vec3],
+    range: f32,
+) -> Option<EntryTarget> {
+    let nearest_car = nearest_car_within(origin, cars, range);
+    let nearest_npc = nearest_car_within(origin, npcs, range);
+    match (nearest_car, nearest_npc) {
+        (Some(car), Some(npc)) => {
+            let car_distance = origin.xz().distance(cars[car].xz());
+            let npc_distance = origin.xz().distance(npcs[npc].xz());
+            if car_distance <= npc_distance {
+                Some(EntryTarget::Car(car))
+            } else {
+                Some(EntryTarget::Npc(npc))
+            }
+        }
+        (Some(car), None) => Some(EntryTarget::Car(car)),
+        (None, Some(npc)) => Some(EntryTarget::Npc(npc)),
+        (None, None) => None,
+    }
 }
 
 /// Tank-style planar step: rotate by `turn_input`, then move along the new
@@ -182,11 +216,13 @@ pub fn enter_exit_car_system(
         Option<&CarWheels>,
         Option<&ParkedCar>,
     )>,
+    npcs: Query<(Entity, &Transform, &NpcCar), Without<Car>>,
     mut velocities: Query<&mut Velocity>,
     parked_cars: Query<(Entity, &ParkedCar)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut assets: Local<Option<FootAssets>>,
+    mut hijack_requests: MessageWriter<HijackRequest>,
 ) {
     for (entity, parked) in &parked_cars {
         stop_parked_car(&mut velocities, entity, parked.wheels);
@@ -209,9 +245,34 @@ pub fn enter_exit_car_system(
             ));
         }
         let positions: Vec<Vec3> = candidates.iter().map(|(_, pos, _, _)| *pos).collect();
-        let Some(index) = nearest_car_within(character_tf.translation, &positions, ENTER_RANGE)
-        else {
+        let npc_candidates: Vec<(Entity, Transform, f32)> = npcs
+            .iter()
+            .map(|(entity, tf, npc)| (entity, *tf, npc.speed))
+            .collect();
+        let npc_positions: Vec<Vec3> = npc_candidates
+            .iter()
+            .map(|(_, tf, _)| tf.translation)
+            .collect();
+        let Some(target) = choose_entry(
+            character_tf.translation,
+            &positions,
+            &npc_positions,
+            ENTER_RANGE,
+        ) else {
             return;
+        };
+        let index = match target {
+            EntryTarget::Car(index) => index,
+            EntryTarget::Npc(index) => {
+                let (npc_entity, transform, speed) = npc_candidates[index];
+                hijack_requests.write(HijackRequest {
+                    npc: npc_entity,
+                    transform,
+                    speed,
+                });
+                commands.entity(character_entity).despawn();
+                return;
+            }
         };
         let (car_entity, _, was_parked, wheels) = candidates[index];
         commands.entity(car_entity).insert(Player);
@@ -541,6 +602,7 @@ mod tests {
         app.insert_resource(ButtonInput::<KeyCode>::default())
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<StandardMaterial>>()
+            .add_message::<HijackRequest>()
             .add_systems(Update, enter_exit_car_system);
         app
     }
@@ -869,5 +931,136 @@ mod tests {
         for &wheel in &wheel_entities {
             assert!(app.world().entity(wheel).get::<ChunkMember>().is_some());
         }
+    }
+
+    #[test]
+    fn choose_entry_picks_npc_only_when_in_range() {
+        let npcs = [Vec3::new(0., 0., 3.)];
+        assert_eq!(
+            choose_entry(Vec3::ZERO, &[], &npcs, ENTER_RANGE),
+            Some(EntryTarget::Npc(0))
+        );
+        // Out of range on the x/z plane (y is ignored), or nothing at all.
+        assert_eq!(
+            choose_entry(Vec3::ZERO, &[], &[Vec3::new(4.001, 0., 0.)], ENTER_RANGE),
+            None
+        );
+        assert_eq!(choose_entry(Vec3::ZERO, &[], &[], ENTER_RANGE), None);
+        assert_eq!(
+            choose_entry(Vec3::new(0., 100., 0.), &[], &[Vec3::new(4., 0., 0.)], ENTER_RANGE),
+            Some(EntryTarget::Npc(0))
+        );
+    }
+
+    #[test]
+    fn choose_entry_picks_car_only_when_in_range() {
+        let cars = [Vec3::new(2., 0., 0.)];
+        assert_eq!(
+            choose_entry(Vec3::ZERO, &cars, &[], ENTER_RANGE),
+            Some(EntryTarget::Car(0))
+        );
+        assert_eq!(
+            choose_entry(Vec3::ZERO, &[Vec3::new(0., 0., 4.001)], &[], ENTER_RANGE),
+            None
+        );
+    }
+
+    #[test]
+    fn choose_entry_picks_nearest_between_car_and_npc() {
+        let origin = Vec3::new(0., 0.9, 0.);
+        let cars = [Vec3::new(3., 0., 0.), Vec3::new(0.5, 0., 0.)];
+        let npcs = [Vec3::new(1., 0., 0.)];
+        // The nearest car at 0.5 m beats the NPC at 1 m.
+        assert_eq!(
+            choose_entry(origin, &cars, &npcs, ENTER_RANGE),
+            Some(EntryTarget::Car(1))
+        );
+        // With the closer car removed, the NPC at 1 m beats the car at 3 m.
+        assert_eq!(
+            choose_entry(origin, &cars[..1], &npcs, ENTER_RANGE),
+            Some(EntryTarget::Npc(0))
+        );
+        // Out-of-range candidates on the other list are ignored.
+        assert_eq!(
+            choose_entry(
+                origin,
+                &[Vec3::new(9., 0., 0.)],
+                &[Vec3::new(0., 0., 2.)],
+                ENTER_RANGE
+            ),
+            Some(EntryTarget::Npc(0))
+        );
+        assert_eq!(
+            choose_entry(
+                origin,
+                &[Vec3::new(0., 0., 2.)],
+                &[Vec3::new(9., 0., 0.)],
+                ENTER_RANGE
+            ),
+            Some(EntryTarget::Car(0))
+        );
+    }
+
+    #[test]
+    fn choose_entry_tie_goes_to_car() {
+        let origin = Vec3::new(0., 0.9, 0.);
+        // Same distance on opposite sides: the physical car wins.
+        let cars = [Vec3::new(2., 0., 0.)];
+        let npcs = [Vec3::new(-2., 0., 0.)];
+        assert_eq!(
+            choose_entry(origin, &cars, &npcs, ENTER_RANGE),
+            Some(EntryTarget::Car(0))
+        );
+        // A tie further out (y differs, x/z equal) also goes to the car.
+        let cars = [Vec3::new(2.4, 0.06, 3.2)];
+        let npcs = [Vec3::new(2.4, 0.47, 3.2)];
+        assert_eq!(
+            choose_entry(Vec3::ZERO, &cars, &npcs, ENTER_RANGE),
+            Some(EntryTarget::Car(0))
+        );
+    }
+
+    fn npc_car(speed: f32) -> NpcCar {
+        NpcCar {
+            edge: 0,
+            from: 0,
+            progress: 0.,
+            speed,
+            cruise: speed,
+            next_edge: None,
+            turn: None,
+        }
+    }
+
+    #[test]
+    fn pressing_f_near_npc_car_requests_hijack_and_despawns_character() {
+        let mut app = test_app();
+        let spawn = Transform::from_xyz(0., 0.47, 0.);
+        let player_car = app.world_mut().spawn((Car::new(spawn), spawn, Player)).id();
+        update_idle(&mut app);
+        press_f(&mut app); // character waits at (2.5, 0.9, 0)
+
+        let npc_tf =
+            Transform::from_xyz(3.5, 0.2, 0.).with_rotation(Quat::from_rotation_y(0.75));
+        let npc = app.world_mut().spawn((npc_tf, npc_car(12.5))).id();
+
+        press_f(&mut app);
+        // The NPC is closer (1 m) than the physical car (2.5 m): the character
+        // is despawned, no Player is inserted anywhere (hijack_system owns the
+        // swap), and the physical car is left untouched.
+        assert_eq!(player_count(&mut app), 0);
+        assert!(!has_player(&app, player_car));
+        assert!(!has_player(&app, npc));
+        assert!(foot_characters(&mut app).is_empty());
+
+        let requests: Vec<HijackRequest> = app
+            .world_mut()
+            .resource_mut::<Messages<HijackRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].npc, npc);
+        assert_eq!(requests[0].transform, npc_tf);
+        assert_eq!(requests[0].speed, 12.5);
     }
 }
