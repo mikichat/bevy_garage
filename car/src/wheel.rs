@@ -119,7 +119,6 @@ pub(crate) fn spawn_wheel_with_props(
             Friction {
                 combine_rule: CoefficientCombineRule::Average,
                 coefficient: 5.0,
-                ..default()
             },
             // Restitution::coefficient(0.7),
             Restitution::coefficient(0.),

@@ -115,13 +115,24 @@ fn spawn_prompt(commands: &mut Commands) {
         });
 }
 
+/// Query for the single interaction prompt text node.
+type PromptQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Text, &'static mut Visibility),
+    (With<InteractionPrompt>, Without<RunHint>),
+>;
+/// Query for the driven car transform and its optional velocity.
+type DriversQuery<'w, 's> =
+    Query<'w, 's, (&'static Transform, Option<&'static Velocity>), (With<Player>, With<Car>)>;
+
 /// Shows the F key hint for entering, stealing or exiting a car.
 pub fn interaction_prompt_system(
     mut commands: Commands,
-    mut prompt: Query<(&mut Text, &mut Visibility), (With<InteractionPrompt>, Without<RunHint>)>,
+    mut prompt: PromptQuery,
     mut run_hint: Query<&mut Visibility, (With<RunHint>, Without<InteractionPrompt>)>,
     characters: Query<&Transform, (With<Player>, With<FootCharacter>)>,
-    drivers: Query<(&Transform, Option<&Velocity>), (With<Player>, With<Car>)>,
+    drivers: DriversQuery,
     cars: Query<(&Transform, Option<&VehicleKind>), With<Car>>,
     npcs: Query<(&Transform, Option<&VehicleKind>), With<NpcCar>>,
 ) {

@@ -86,7 +86,7 @@ pub fn esp_system(
         car.prev_torque = torque;
         car.prev_dir = dir;
 
-        torque = dir * torque;
+        torque *= dir;
 
         let angle: f32 = spec.wheel_max_angle * steering * (0.1 + 0.9 * steering_speed_x);
         let quat = -Quat::from_axis_angle(Vec3::Y, -angle);
@@ -110,7 +110,7 @@ pub fn esp_system(
                 } else {
                     total_torque
                 };
-                f.torque = (transform.rotation.mul_vec3(wheel_torque)).into();
+                f.torque = transform.rotation.mul_vec3(wheel_torque);
 
                 #[cfg(feature = "graphics")]
                 if car_res.show_rays {
@@ -132,7 +132,7 @@ pub fn esp_system(
                 } else {
                     total_torque
                 };
-                f.torque = (transform.rotation.mul_vec3(wheel_torque)).into();
+                f.torque = transform.rotation.mul_vec3(wheel_torque);
 
                 #[cfg(feature = "graphics")]
                 if car_res.show_rays {

@@ -464,29 +464,52 @@ fn stop_parked_car(
 /// Despawning the character on enter (instead of hiding it) keeps no stray
 /// kinematic collider or camera target around while driving; a fresh character
 /// with rest-state motion is spawned on exit.
+/// On-foot character entities eligible to enter a nearby car.
+type EntryCharactersQuery<'w, 's> =
+    Query<'w, 's, (Entity, &'static Transform), (With<Player>, With<FootCharacter>)>;
+/// Physical cars that the player can enter or exit.
+type EntryCarsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static mut Car,
+        Option<&'static Player>,
+        Option<&'static CarWheels>,
+        Option<&'static ParkedCar>,
+        Option<&'static VehicleKind>,
+    ),
+>;
+/// Ambient NPC cars that the on-foot player can try to hijack.
+type EntryNpcsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static NpcCar,
+        Option<&'static VehicleKind>,
+        Option<&'static VehicleColor>,
+    ),
+    Without<Car>,
+>;
+/// Candidate physical car for entering: entity, transform, kind, parked flag and wheels.
+type EntryCandidate = (
+    Entity,
+    Transform,
+    Option<VehicleKind>,
+    bool,
+    Option<[Entity; 4]>,
+);
+
+#[allow(clippy::too_many_arguments)]
 pub fn enter_exit_car_system(
     mut commands: Commands,
     input: Res<ButtonInput<KeyCode>>,
-    characters: Query<(Entity, &Transform), (With<Player>, With<FootCharacter>)>,
-    mut cars: Query<(
-        Entity,
-        &Transform,
-        &mut Car,
-        Option<&Player>,
-        Option<&CarWheels>,
-        Option<&ParkedCar>,
-        Option<&VehicleKind>,
-    )>,
-    npcs: Query<
-        (
-            Entity,
-            &Transform,
-            &NpcCar,
-            Option<&VehicleKind>,
-            Option<&VehicleColor>,
-        ),
-        Without<Car>,
-    >,
+    characters: EntryCharactersQuery,
+    mut cars: EntryCarsQuery,
+    npcs: EntryNpcsQuery,
     mut velocities: Query<&mut Velocity>,
     parked_cars: Query<(Entity, &ParkedCar)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -505,13 +528,7 @@ pub fn enter_exit_car_system(
         if !f_pressed {
             return;
         }
-        let mut candidates: Vec<(
-            Entity,
-            Transform,
-            Option<VehicleKind>,
-            bool,
-            Option<[Entity; 4]>,
-        )> = Vec::new();
+        let mut candidates: Vec<EntryCandidate> = Vec::new();
         for (entity, tf, _car, _player, wheels, parked, kind) in cars.iter_mut() {
             candidates.push((
                 entity,
@@ -1019,20 +1036,25 @@ fn apply_foot_pose(
 /// Moves the on-foot character with tank controls, jumps on Space, applies gravity,
 /// and drives the humanoid gait from the distance actually moved horizontally.
 /// Only runs while a character entity carries the `Player` marker.
+/// On-foot player components advanced by the movement system.
+type FootCharactersQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Transform,
+        &'static mut KinematicCharacterController,
+        &'static mut FootMotion,
+        &'static mut FootAnimation,
+        Option<&'static FootRig>,
+        Option<&'static KinematicCharacterControllerOutput>,
+    ),
+    (With<Player>, With<FootCharacter>),
+>;
+
 pub fn player_on_foot_system(
     time: Res<Time>,
     input: Res<ButtonInput<KeyCode>>,
-    mut characters: Query<
-        (
-            &mut Transform,
-            &mut KinematicCharacterController,
-            &mut FootMotion,
-            &mut FootAnimation,
-            Option<&FootRig>,
-            Option<&KinematicCharacterControllerOutput>,
-        ),
-        (With<Player>, With<FootCharacter>),
-    >,
+    mut characters: FootCharactersQuery,
     mut parts: Query<&mut Transform, (With<FootPart>, Without<Player>)>,
 ) {
     let dt = time.delta_secs();

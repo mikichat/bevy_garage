@@ -76,8 +76,7 @@ pub fn sensor_system(
         let dir = Vec3::Z * car.max_toi;
         let mut origins: Vec<Vec3> = Vec::new();
         let mut dirs: Vec<Vec3> = Vec::new();
-        for a in 0..SENSOR_COUNT {
-            let (pos, far_quat) = car.sensor_config[a];
+        for &(pos, far_quat) in &car.sensor_config {
             let origin = t.translation + t.rotation.mul_vec3(pos);
             origins.push(origin);
             let mut dir_vec = t.rotation.mul_vec3(far_quat.mul_vec3(dir));
