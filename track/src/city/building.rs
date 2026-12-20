@@ -1,7 +1,6 @@
 // 트랙 바깥쪽에 절차적 빌딩을 생성하는 시스템
 
 use super::{CityLayout, RoadsideSlot, BUILDING_START};
-use crate::Track;
 use bevy::prelude::*;
 use bevy_garage_car::STATIC_GROUP;
 use bevy_rapier3d::prelude::*;
@@ -236,6 +235,7 @@ pub fn spawn_buildings_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Track;
 
     #[test]
     fn buildings_are_clear_and_non_overlapping() {
