@@ -22,6 +22,10 @@ const TURN_SPEED: f32 = 2.5;
 const GRAVITY: f32 = 9.81;
 /// Maximum falling speed in meters per second.
 const TERMINAL_SPEED: f32 = 50.0;
+/// Upward speed at takeoff in meters per second; the apex v*v / 2g is about 1.38 m.
+const JUMP_SPEED: f32 = 5.2;
+/// Seconds after leaving the ground during which a jump is still allowed.
+const COYOTE_TIME: f32 = 0.1;
 /// Capsule radius and cylindrical half height: total height 2 * (0.6 + 0.3) = 1.8 m.
 const CHARACTER_RADIUS: f32 = 0.3;
 const CHARACTER_HALF_HEIGHT: f32 = 0.6;
@@ -42,6 +46,8 @@ const SHOULDER_Y: f32 = 0.43;
 const UPPER_ARM_LENGTH: f32 = 0.30;
 const HIP_X: f32 = 0.10;
 const HIP_PIVOT_Y: f32 = -0.05;
+/// Knee pivot relative to the hip pivot (thigh length 0.40 m).
+const KNEE_PIVOT_Y: f32 = -0.40;
 
 // Gait parameters: walking uses small amplitudes, running larger ones.
 const STRIDE_WALK: f32 = 1.35;
@@ -58,6 +64,12 @@ const BOB_WALK: f32 = 0.025;
 const BOB_RUN: f32 = 0.06;
 /// 1/s rate at which the gait amplitude blends in or out.
 const GAIT_BLEND_RATE: f32 = 12.0;
+/// 1/s rate at which the jump pose blends in or out.
+const AIR_BLEND_RATE: f32 = 10.0;
+// Jump pose: arms raised forward, thighs tucked with the knees bent.
+const AIR_ARM_RAISE: f32 = -2.6;
+const AIR_HIP_TUCK: f32 = -0.8;
+const AIR_KNEE_BEND: f32 = 1.0;
 /// Horizontal speed (m/s) below which the character counts as standing still.
 const MIN_MOVE_SPEED: f32 = 0.05;
 
@@ -70,6 +82,8 @@ pub struct FootCharacter;
 #[derive(Component, Default)]
 pub struct FootMotion {
     pub vertical_velocity: f32,
+    /// Seconds left in which Space still counts as a jump from the ground.
+    pub coyote_timer: f32,
 }
 
 /// Gait state of the on-foot humanoid. `phase` advances with actual horizontal
@@ -79,6 +93,8 @@ pub struct FootAnimation {
     pub phase: f32,
     pub blend: f32,
     pub run_blend: f32,
+    /// 0 on the ground, 1 when fully in the jump pose while airborne.
+    pub air_blend: f32,
     /// Character root position at the last animation update.
     pub last_position: Vec3,
 }
@@ -89,6 +105,7 @@ impl FootAnimation {
             phase: 0.0,
             blend: 0.0,
             run_blend: 0.0,
+            air_blend: 0.0,
             last_position: position,
         }
     }
@@ -105,6 +122,8 @@ pub struct FootRig {
     upper_body: Entity,
     left_leg: Entity,
     right_leg: Entity,
+    left_knee: Entity,
+    right_knee: Entity,
     left_arm: Entity,
     right_arm: Entity,
     left_elbow: Entity,
@@ -116,6 +135,8 @@ pub struct FootRig {
 struct FootPose {
     left_leg: f32,
     right_leg: f32,
+    left_knee: f32,
+    right_knee: f32,
     left_arm: f32,
     right_arm: f32,
     elbow_bend: f32,
@@ -146,8 +167,52 @@ fn advance_foot_animation(anim: &mut FootAnimation, moved: f32, running: bool, d
     }
 }
 
-/// Computes limb angles and upper-body bob from the current gait state.
+/// Pose held in the air: arms raised forward, thighs tucked and knees bent.
+const AIR_POSE: FootPose = FootPose {
+    left_leg: AIR_HIP_TUCK,
+    right_leg: AIR_HIP_TUCK,
+    left_knee: AIR_KNEE_BEND,
+    right_knee: AIR_KNEE_BEND,
+    left_arm: AIR_ARM_RAISE,
+    right_arm: AIR_ARM_RAISE,
+    elbow_bend: 0.0,
+    torso_lean: 0.0,
+    bob: 0.0,
+};
+
+/// Eases the jump pose in while airborne and back out after landing. Snaps to
+/// exactly zero once settled so the standing pose is restored exactly.
+fn advance_air_blend(anim: &mut FootAnimation, airborne: bool, dt: f32) {
+    let target = if airborne { 1.0 } else { 0.0 };
+    anim.air_blend += (target - anim.air_blend) * (dt * AIR_BLEND_RATE).min(1.0);
+    if !airborne && anim.air_blend < 1e-3 {
+        anim.air_blend = 0.0;
+    }
+}
+
+/// Linear blend of two poses; `t = 0` returns `a` unchanged.
+fn lerp_pose(a: FootPose, b: FootPose, t: f32) -> FootPose {
+    let mix = |x: f32, y: f32| x + (y - x) * t;
+    FootPose {
+        left_leg: mix(a.left_leg, b.left_leg),
+        right_leg: mix(a.right_leg, b.right_leg),
+        left_knee: mix(a.left_knee, b.left_knee),
+        right_knee: mix(a.right_knee, b.right_knee),
+        left_arm: mix(a.left_arm, b.left_arm),
+        right_arm: mix(a.right_arm, b.right_arm),
+        elbow_bend: mix(a.elbow_bend, b.elbow_bend),
+        torso_lean: mix(a.torso_lean, b.torso_lean),
+        bob: mix(a.bob, b.bob),
+    }
+}
+
+/// Final pose for this frame: the gait blended toward the jump pose.
 fn foot_pose(anim: &FootAnimation) -> FootPose {
+    lerp_pose(gait_pose(anim), AIR_POSE, anim.air_blend)
+}
+
+/// Computes limb angles and upper-body bob from the current gait state.
+fn gait_pose(anim: &FootAnimation) -> FootPose {
     if anim.blend <= 0.0 {
         return FootPose::default();
     }
@@ -167,6 +232,7 @@ fn foot_pose(anim: &FootAnimation) -> FootPose {
         elbow_bend: -elbow * anim.blend,
         torso_lean: lean * anim.blend,
         bob: bob_amp * anim.blend * 0.5 * (1.0 + (2.0 * anim.phase).cos()),
+        ..FootPose::default()
     }
 }
 
@@ -642,13 +708,16 @@ fn spawn_foot_mesh(
 
 /// Builds one leg: hip pivot with thigh, shin and shoe children, rotated by
 /// `swing` around the hip for a posed or rest character.
+/// Builds one leg: a hip pivot holding the thigh, and a knee pivot holding the
+/// shin and shoe so the knee can bend. Returns the hip and knee pivots.
 fn spawn_foot_leg(
     commands: &mut Commands,
     visual_root: Entity,
     assets: &FootAssets,
     x: f32,
     swing: f32,
-) -> Entity {
+    knee_bend: f32,
+) -> (Entity, Entity) {
     let hip = spawn_foot_pivot_at(
         commands,
         visual_root,
@@ -662,21 +731,27 @@ fn spawn_foot_leg(
         &assets.pants_material,
         Transform::from_xyz(0.0, -0.20, 0.0),
     );
-    spawn_foot_mesh(
+    let knee = spawn_foot_pivot_at(
         commands,
         hip,
+        Vec3::new(0.0, KNEE_PIVOT_Y, 0.0),
+        Quat::from_rotation_x(knee_bend),
+    );
+    spawn_foot_mesh(
+        commands,
+        knee,
         &assets.shin_mesh,
         &assets.pants_material,
-        Transform::from_xyz(0.0, -0.61, 0.0),
+        Transform::from_xyz(0.0, -0.21, 0.0),
     );
     spawn_foot_mesh(
         commands,
-        hip,
+        knee,
         &assets.shoe_mesh,
         &assets.shoe_material,
-        Transform::from_xyz(0.0, -0.86, 0.04),
+        Transform::from_xyz(0.0, -0.46, 0.04),
     );
-    hip
+    (hip, knee)
 }
 
 /// Builds one arm: shoulder pivot with upper arm and an elbow pivot holding the
@@ -748,8 +823,22 @@ fn spawn_foot_visuals_posed(
         &assets.pants_material,
         Transform::from_xyz(0.0, PELVIS_CENTER_Y, 0.0),
     );
-    let left_leg = spawn_foot_leg(commands, visual_root, assets, HIP_X, pose.left_leg);
-    let right_leg = spawn_foot_leg(commands, visual_root, assets, -HIP_X, pose.right_leg);
+    let (left_leg, left_knee) = spawn_foot_leg(
+        commands,
+        visual_root,
+        assets,
+        HIP_X,
+        pose.left_leg,
+        pose.left_knee,
+    );
+    let (right_leg, right_knee) = spawn_foot_leg(
+        commands,
+        visual_root,
+        assets,
+        -HIP_X,
+        pose.right_leg,
+        pose.right_knee,
+    );
     let upper_body = spawn_foot_pivot_at(
         commands,
         visual_root,
@@ -799,6 +888,8 @@ fn spawn_foot_visuals_posed(
         upper_body,
         left_leg,
         right_leg,
+        left_knee,
+        right_knee,
         left_arm,
         right_arm,
         left_elbow,
@@ -888,6 +979,18 @@ fn apply_foot_pose(
     );
     set_foot_part(
         parts,
+        rig.left_knee,
+        Vec3::new(0.0, KNEE_PIVOT_Y, 0.0),
+        Quat::from_rotation_x(pose.left_knee),
+    );
+    set_foot_part(
+        parts,
+        rig.right_knee,
+        Vec3::new(0.0, KNEE_PIVOT_Y, 0.0),
+        Quat::from_rotation_x(pose.right_knee),
+    );
+    set_foot_part(
+        parts,
         rig.left_arm,
         Vec3::new(SHOULDER_X, SHOULDER_Y, 0.0),
         Quat::from_rotation_x(pose.left_arm),
@@ -913,8 +1016,8 @@ fn apply_foot_pose(
     );
 }
 
-/// Moves the on-foot character with tank controls, applies gravity, and drives
-/// the humanoid gait from the distance actually moved horizontally.
+/// Moves the on-foot character with tank controls, jumps on Space, applies gravity,
+/// and drives the humanoid gait from the distance actually moved horizontally.
 /// Only runs while a character entity carries the `Player` marker.
 pub fn player_on_foot_system(
     time: Res<Time>,
@@ -953,6 +1056,21 @@ pub fn player_on_foot_system(
         );
         let running = input.pressed(KeyCode::ShiftLeft) || input.pressed(KeyCode::ShiftRight);
 
+        // Rising after a jump never counts as ground, so a second press in the air
+        // does nothing. Ground contact refills the coyote window.
+        let on_ground = output.is_some_and(|o| o.grounded) && motion.vertical_velocity <= 0.0;
+        if on_ground {
+            motion.vertical_velocity = 0.0;
+            motion.coyote_timer = COYOTE_TIME;
+        } else {
+            motion.coyote_timer = (motion.coyote_timer - dt).max(0.0);
+        }
+        if input.just_pressed(KeyCode::Space) && motion.coyote_timer > 0.0 {
+            motion.vertical_velocity = JUMP_SPEED;
+            motion.coyote_timer = 0.0;
+        }
+        motion.vertical_velocity = (motion.vertical_velocity - GRAVITY * dt).max(-TERMINAL_SPEED);
+
         // Gait animation follows actual horizontal displacement since the last frame.
         let current = transform.translation;
         let moved = Vec2::new(
@@ -962,6 +1080,7 @@ pub fn player_on_foot_system(
         .length();
         animation.last_position = current;
         advance_foot_animation(&mut animation, moved, running, dt);
+        advance_air_blend(&mut animation, !on_ground, dt);
         if let Some(rig) = rig {
             apply_foot_pose(rig, &mut parts, foot_pose(&animation));
         }
@@ -975,11 +1094,6 @@ pub fn player_on_foot_system(
         );
         transform.rotation = Quat::from_rotation_y(new_yaw);
 
-        let grounded = output.is_some_and(|o| o.grounded);
-        if grounded && motion.vertical_velocity < 0.0 {
-            motion.vertical_velocity = 0.0;
-        }
-        motion.vertical_velocity = (motion.vertical_velocity - GRAVITY * dt).max(-TERMINAL_SPEED);
         let vertical = Vec3::Y * motion.vertical_velocity * dt;
         controller.translation = Some(planar + vertical);
     }
@@ -1869,7 +1983,10 @@ mod tests {
         }
         app.update();
         clear_keys(app);
-        foot_characters(app)[0].0
+        let character = foot_characters(app)[0].0;
+        // No rapier in this app: report the character as standing on the ground.
+        set_ground_contact(app, character, true);
+        character
     }
 
     #[test]
@@ -1882,6 +1999,8 @@ mod tests {
             rig.upper_body,
             rig.left_leg,
             rig.right_leg,
+            rig.left_knee,
+            rig.right_knee,
             rig.left_arm,
             rig.right_arm,
             rig.left_elbow,
@@ -2037,6 +2156,8 @@ mod tests {
             rig.upper_body,
             rig.left_leg,
             rig.right_leg,
+            rig.left_knee,
+            rig.right_knee,
             rig.left_arm,
             rig.right_arm,
             rig.left_elbow,
@@ -2051,5 +2172,199 @@ mod tests {
         }
         let visual_root = world.entity(rig.visual_root).get::<Transform>().unwrap();
         assert!(visual_root.translation.abs_diff_eq(Vec3::ZERO, 1e-5));
+    }
+
+    fn set_ground_contact(app: &mut App, character: Entity, grounded: bool) {
+        app.world_mut()
+            .entity_mut(character)
+            .insert(KinematicCharacterControllerOutput {
+                grounded,
+                ..default()
+            });
+    }
+
+    /// Headless stand-in for rapier: applies the controller translation to the root,
+    /// clamps it to `ground_y` and reports the ground contact for the next frame.
+    fn apply_controller(app: &mut App, character: Entity, ground_y: f32) -> bool {
+        let world = app.world_mut();
+        let delta = world
+            .entity(character)
+            .get::<KinematicCharacterController>()
+            .and_then(|controller| controller.translation)
+            .unwrap_or(Vec3::ZERO);
+        let mut transform = world.get_mut::<Transform>(character).unwrap();
+        transform.translation += delta;
+        let grounded = transform.translation.y <= ground_y;
+        if grounded {
+            transform.translation.y = ground_y;
+        }
+        world
+            .entity_mut(character)
+            .insert(KinematicCharacterControllerOutput {
+                grounded,
+                ..default()
+            });
+        grounded
+    }
+
+    /// Runs one frame with Space pressed this frame or not.
+    fn jump_frame(app: &mut App, dt: f32, space: bool) {
+        clear_keys(app);
+        if space {
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::Space);
+        }
+        advance_time(app, dt);
+        app.update();
+    }
+
+    fn vertical_velocity(app: &App, character: Entity) -> f32 {
+        app.world()
+            .entity(character)
+            .get::<FootMotion>()
+            .unwrap()
+            .vertical_velocity
+    }
+
+    fn rotation(app: &App, entity: Entity) -> Quat {
+        app.world()
+            .entity(entity)
+            .get::<Transform>()
+            .unwrap()
+            .rotation
+    }
+
+    #[test]
+    fn jump_from_ground_rises_then_lands_without_bounce() {
+        let mut app = animation_app();
+        let character = spawn_on_foot_character(&mut app);
+        let ground_y = app
+            .world()
+            .entity(character)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .y;
+        let dt = 1.0 / 60.0;
+
+        let mut peak = 0.0_f32;
+        let mut grounded = false;
+        for frame in 0..150 {
+            jump_frame(&mut app, dt, frame == 0);
+            grounded = apply_controller(&mut app, character, ground_y);
+            if frame == 0 {
+                assert!(!grounded, "takeoff leaves the ground");
+                assert!(vertical_velocity(&app, character) > 0.0, "launch speed");
+            }
+            let height = app
+                .world()
+                .entity(character)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .y
+                - ground_y;
+            peak = peak.max(height);
+            if frame == 40 {
+                // 0.67 s after takeoff: still airborne, with the jump pose blended in.
+                assert!(!grounded, "still airborne at 0.67 s");
+                let rig = app.world().entity(character).get::<FootRig>().unwrap();
+                assert!(rotation(&app, rig.left_arm)
+                    .abs_diff_eq(Quat::from_rotation_x(AIR_ARM_RAISE), 0.02));
+                assert!(rotation(&app, rig.right_arm)
+                    .abs_diff_eq(Quat::from_rotation_x(AIR_ARM_RAISE), 0.02));
+                assert!(rotation(&app, rig.left_leg)
+                    .abs_diff_eq(Quat::from_rotation_x(AIR_HIP_TUCK), 0.02));
+                assert!(rotation(&app, rig.left_knee)
+                    .abs_diff_eq(Quat::from_rotation_x(AIR_KNEE_BEND), 0.02));
+            }
+        }
+
+        assert!(peak > 1.2 && peak <= 1.4, "apex {peak} m");
+        assert!(grounded, "landed after 2.5 s");
+        // Landing clears the velocity to the per-frame gravity step: no bounce.
+        assert!(approx(vertical_velocity(&app, character), -GRAVITY * dt));
+        // Standing again: every limb returns to the standing pose.
+        let rig = app.world().entity(character).get::<FootRig>().unwrap();
+        for handle in [
+            rig.left_arm,
+            rig.right_arm,
+            rig.left_leg,
+            rig.right_leg,
+            rig.left_knee,
+            rig.right_knee,
+        ] {
+            assert!(
+                rotation(&app, handle).abs_diff_eq(Quat::IDENTITY, 1e-5),
+                "pivot {handle:?} did not return to rest"
+            );
+        }
+    }
+
+    #[test]
+    fn space_in_the_air_does_not_jump_again() {
+        let mut app = animation_app();
+        let character = spawn_on_foot_character(&mut app);
+        let ground_y = app
+            .world()
+            .entity(character)
+            .get::<Transform>()
+            .unwrap()
+            .translation
+            .y;
+        let dt = 1.0 / 60.0;
+
+        jump_frame(&mut app, dt, true);
+        apply_controller(&mut app, character, ground_y);
+        for _ in 0..20 {
+            jump_frame(&mut app, dt, false);
+            apply_controller(&mut app, character, ground_y);
+        }
+        let before = vertical_velocity(&app, character);
+        assert!(before > 0.0, "still rising {before}");
+
+        jump_frame(&mut app, dt, true);
+        let grounded = apply_controller(&mut app, character, ground_y);
+        assert!(!grounded);
+        // A re-jump would reset the speed to JUMP_SPEED; instead gravity just continues.
+        let after = vertical_velocity(&app, character);
+        assert!(
+            approx(after, before - GRAVITY * dt),
+            "before {before} after {after}"
+        );
+    }
+
+    #[test]
+    fn coyote_time_allows_jump_just_after_leaving_ground() {
+        let mut app = animation_app();
+        let character = spawn_on_foot_character(&mut app);
+        let dt = 1.0 / 60.0;
+
+        // Standing on the ground opens the coyote window.
+        jump_frame(&mut app, dt, false);
+        // Ground contact drops for three frames (0.05 s); Space still jumps.
+        set_ground_contact(&mut app, character, false);
+        for _ in 0..3 {
+            jump_frame(&mut app, dt, false);
+        }
+        jump_frame(&mut app, dt, true);
+        assert!(vertical_velocity(&app, character) > 0.0);
+    }
+
+    #[test]
+    fn coyote_time_expires_after_point_one_second() {
+        let mut app = animation_app();
+        let character = spawn_on_foot_character(&mut app);
+        let dt = 1.0 / 60.0;
+
+        jump_frame(&mut app, dt, false);
+        // Eight airborne frames (0.13 s) exceed the 0.1 s window.
+        set_ground_contact(&mut app, character, false);
+        for _ in 0..8 {
+            jump_frame(&mut app, dt, false);
+        }
+        jump_frame(&mut app, dt, true);
+        assert!(vertical_velocity(&app, character) < 0.0);
     }
 }
