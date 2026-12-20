@@ -1,4 +1,5 @@
 // 오픈월드 인도를 걷고 횡단보도에서 신호를 지켜 건너는 NPC 보행자 시스템
+use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use bevy_garage_car::Player;
 use rand::rngs::StdRng;
@@ -7,8 +8,8 @@ use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
 
 use crate::{
-    chunk_of, ActiveChunks, Pedestrian, RoadAxis, RoadGraph, PED_CROSS_SPEED, ROAD_HALF_WIDTH,
-    SIDEWALK_CENTER,
+    chunk_of, ActiveChunks, NpcCar, Pedestrian, RoadAxis, RoadGraph, CROSSWALK_WIDTH,
+    PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
 };
 
 /// Pedestrians targeted per active chunk.
@@ -31,6 +32,9 @@ const WALK_SEED: u64 = 0x5eed_7a11_ed00_0002;
 /// Feet height: sidewalk top surface and asphalt top surface.
 const SIDEWALK_TOP: f32 = 0.15;
 const ASPHALT_TOP: f32 = 0.01;
+/// Extra clearance along the road arm, beyond the painted crosswalk half width,
+/// within which an NPC car keeps a pedestrian from starting to cross.
+const CROSSWALK_CAR_CLEARANCE: f32 = 2.5;
 /// Distance covered by one full two-step walk cycle (metres).
 const STRIDE_LENGTH: f32 = 1.4;
 /// Maximum leg swing angle (radians).
@@ -322,6 +326,21 @@ fn set_leg_transform(transform: &mut Transform, x: f32, swing: f32) {
     transform.scale = Vec3::ONE;
 }
 
+/// True when a car at car_pos is inside the crosswalk area of crossing link
+/// link: within CROSSWALK_WIDTH / 2 + CROSSWALK_CAR_CLEARANCE of the crosswalk
+/// center along the road arm and inside the road width. False for sidewalk links.
+pub fn car_in_crosswalk(cg: &CornerGraph, link: usize, car_pos: Vec3) -> bool {
+    let PedLinkKind::Crossing { road_axis, .. } = cg.links[link].kind else {
+        return false;
+    };
+    let center = link_midpoint(cg, link);
+    let (along, lateral) = match road_axis {
+        RoadAxis::X => ((car_pos.x - center.x).abs(), (car_pos.z - center.z).abs()),
+        RoadAxis::Z => ((car_pos.z - center.z).abs(), (car_pos.x - center.x).abs()),
+    };
+    along <= CROSSWALK_WIDTH * 0.5 + CROSSWALK_CAR_CLEARANCE && lateral <= ROAD_HALF_WIDTH
+}
+
 /// Ground pose of a walker from its current link, direction and progress.
 pub fn walker_pose(cg: &CornerGraph, walker: &PedWalker) -> PedPose {
     let link = &cg.links[walker.link];
@@ -362,22 +381,39 @@ pub fn walker_pose(cg: &CornerGraph, walker: &PedWalker) -> PedPose {
             };
         }
     }
+    // While waiting at the corner, face the direction of the crossing about to start.
+    let mut forward = dir;
+    if walker.waiting && frac >= 1.0 - 1e-5 {
+        if let Some(next) = walker.next {
+            let next_link = &cg.links[next];
+            let (next_start, next_end) = if next_link.a == end_corner {
+                (next_link.a, next_link.b)
+            } else {
+                (next_link.b, next_link.a)
+            };
+            if let Some(next_dir) = (cg.corners[next_end] - cg.corners[next_start]).try_normalize() {
+                forward = next_dir;
+            }
+        }
+    }
     PedPose {
         position: pos,
-        forward: dir,
+        forward,
     }
 }
 
 /// Pure step function: advances one walker by dt seconds at world time now,
 /// choosing the next link at corners with rng_choice, waiting at a corner until
-/// roads.crossing_allowed(node, road_axis, now) before entering a crossing link,
-/// and crossing at PED_CROSS_SPEED without stopping once started.
+/// roads.crossing_allowed(node, road_axis, now) allows the start and no car is in
+/// the crosswalk (crossing_blocked), then crossing at PED_CROSS_SPEED without
+/// stopping once started.
 pub fn advance_walker(
     cg: &CornerGraph,
     roads: &RoadGraph,
     walker: &mut PedWalker,
     dt: f32,
     now: f32,
+    mut crossing_blocked: impl FnMut(usize) -> bool,
     rng_choice: &mut impl RngExt,
 ) -> PedPose {
     let mut left = dt.max(0.0);
@@ -397,7 +433,7 @@ pub fn advance_walker(
                     }
                 };
                 if let Some((node, axis)) = cg.crossing_of(next) {
-                    if !roads.crossing_allowed(node, axis, now) {
+                    if !roads.crossing_allowed(node, axis, now) || crossing_blocked(next) {
                         walker.waiting = true;
                         break;
                     }
@@ -571,6 +607,7 @@ fn spawn_pedestrian(
         MeshMaterial3d(shirt.clone()),
         Transform::from_xyz(0.0, TORSO_CENTER_Y, 0.0),
         Visibility::Inherited,
+        NotShadowCaster,
         ChildOf(root),
     ));
     commands.spawn((
@@ -578,6 +615,7 @@ fn spawn_pedestrian(
         MeshMaterial3d(assets.skin_material.clone()),
         Transform::from_xyz(0.0, HEAD_CENTER_Y, 0.0),
         Visibility::Inherited,
+        NotShadowCaster,
         ChildOf(root),
     ));
     // Small nose on +Z so the walking direction reads from the front.
@@ -587,6 +625,7 @@ fn spawn_pedestrian(
         Transform::from_xyz(0.0, HEAD_CENTER_Y - 0.01, HEAD_RADIUS * 0.95)
             .with_scale(Vec3::splat(0.28)),
         Visibility::Inherited,
+        NotShadowCaster,
         ChildOf(root),
     ));
     let mut left_tf = Transform::IDENTITY;
@@ -597,6 +636,7 @@ fn spawn_pedestrian(
             MeshMaterial3d(assets.pants_material.clone()),
             left_tf,
             Visibility::Inherited,
+            NotShadowCaster,
             PedLeg,
             ChildOf(root),
         ))
@@ -609,6 +649,7 @@ fn spawn_pedestrian(
             MeshMaterial3d(assets.pants_material.clone()),
             right_tf,
             Visibility::Inherited,
+            NotShadowCaster,
             PedLeg,
             ChildOf(root),
         ))
@@ -622,11 +663,17 @@ pub fn pedestrian_walk_system(
     time: Res<Time>,
     roads: Res<RoadGraph>,
     corner_graph: Option<Res<CornerGraph>>,
-    mut peds: Query<(&mut PedWalker, &PedLegs, &mut Transform), With<Pedestrian>>,
-    mut legs: Query<&mut Transform, (With<PedLeg>, Without<Pedestrian>)>,
+    mut peds: Query<
+        (&mut PedWalker, &PedLegs, &mut Transform),
+        (With<Pedestrian>, Without<NpcCar>),
+    >,
+    mut legs: Query<&mut Transform, (With<PedLeg>, Without<Pedestrian>, Without<NpcCar>)>,
+    cars: Query<&Transform, (With<NpcCar>, Without<Pedestrian>, Without<PedLeg>)>,
     mut rng: Local<Option<StdRng>>,
 ) {
-    let dt = time.delta_secs().min(0.1);
+    // Same real-time clock as the signals: no dt clamp, so slow frames move
+    // pedestrians as far as the signal clock advanced.
+    let dt = time.delta_secs();
     if dt <= 0.0 || peds.is_empty() {
         return;
     }
@@ -638,21 +685,55 @@ pub fn pedestrian_walk_system(
 
     for (mut walker, ped_legs, mut transform) in &mut peds {
         let previous = transform.translation;
-        let pose = advance_walker(&cg, &roads, &mut walker, dt, now, &mut *rng);
+        let pose = advance_walker(
+            &cg,
+            &roads,
+            &mut walker,
+            dt,
+            now,
+            |link| {
+                cars.iter()
+                    .any(|car| car_in_crosswalk(&cg, link, car.translation))
+            },
+            &mut *rng,
+        );
+        let waiting = walker.waiting;
         let moved = Vec2::new(pose.position.x - previous.x, pose.position.z - previous.z).length();
-        if moved > 1e-6 {
-            walker.phase = (walker.phase + moved * TAU / STRIDE_LENGTH).rem_euclid(TAU);
-            walker.swing = walker.phase.sin() * LEG_SWING;
+        let rotation = yaw_rotation(pose.forward);
+        if transform.translation != pose.position || transform.rotation != rotation {
+            transform.translation = pose.position;
+            transform.rotation = rotation;
+        }
+        let animate_legs = if waiting {
+            // Settle the legs to rest once, then leave the transforms alone.
+            if walker.swing != 0.0 {
+                walker.swing += (0.0 - walker.swing) * (dt * 10.0).min(1.0);
+                if walker.swing.abs() < 1e-3 {
+                    walker.swing = 0.0;
+                }
+                true
+            } else {
+                false
+            }
         } else {
-            walker.swing += (0.0 - walker.swing) * (dt * 10.0).min(1.0);
-        }
-        transform.translation = pose.position;
-        transform.rotation = yaw_rotation(pose.forward);
-        if let Ok(mut leg) = legs.get_mut(ped_legs.left) {
-            set_leg_transform(&mut leg, HIP_X, walker.swing);
-        }
-        if let Ok(mut leg) = legs.get_mut(ped_legs.right) {
-            set_leg_transform(&mut leg, -HIP_X, -walker.swing);
+            if moved > 1e-6 {
+                walker.phase = (walker.phase + moved * TAU / STRIDE_LENGTH).rem_euclid(TAU);
+                walker.swing = walker.phase.sin() * LEG_SWING;
+            } else {
+                walker.swing += (0.0 - walker.swing) * (dt * 10.0).min(1.0);
+                if walker.swing.abs() < 1e-3 {
+                    walker.swing = 0.0;
+                }
+            }
+            true
+        };
+        if animate_legs {
+            if let Ok(mut leg) = legs.get_mut(ped_legs.left) {
+                set_leg_transform(&mut leg, HIP_X, walker.swing);
+            }
+            if let Ok(mut leg) = legs.get_mut(ped_legs.right) {
+                set_leg_transform(&mut leg, -HIP_X, -walker.swing);
+            }
         }
     }
 }
@@ -660,7 +741,7 @@ pub fn pedestrian_walk_system(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BLOCK, CROSSWALK_WIDTH, SIGNAL_CYCLE};
+    use crate::{BLOCK, PED_CROSS_TIME, SIGNAL_CYCLE};
 
     fn test_graph() -> (RoadGraph, CornerGraph) {
         let roads = RoadGraph::grid(3, BLOCK);
@@ -802,21 +883,24 @@ mod tests {
         walker.next = Some(crossing);
         walker.jitter = 0.8;
         let corner_pos = cg.corners[corner];
+        let cross_other = cg.other_end(crossing, corner);
+        let crossing_dir = (cg.corners[cross_other] - corner_pos).normalize();
         let dt = 1.0 / 60.0;
 
-        // Not allowed: stand at the corner, facing the crossing, no progress.
+        // Not allowed: stand at the corner, facing the crossing direction, no progress.
         for _ in 0..30 {
-            let pose = advance_walker(&cg, &roads, &mut walker, dt, blocked_t, &mut rng);
+            let pose = advance_walker(&cg, &roads, &mut walker, dt, blocked_t, |_| false, &mut rng);
             assert!(walker.waiting);
             assert_eq!(walker.link, approach);
             assert_eq!(walker.next, Some(crossing));
             let flat = Vec2::new(pose.position.x - corner_pos.x, pose.position.z - corner_pos.z);
             assert!(flat.length() < 1e-4);
             assert!((pose.position.y - SIDEWALK_TOP).abs() < 1e-4);
+            assert!(pose.forward.dot(crossing_dir) > 0.999, "waiting walker faces the crossing");
         }
 
         // Allowed: enters the crossing link and advances at PED_CROSS_SPEED.
-        let pose = advance_walker(&cg, &roads, &mut walker, dt, allowed_t, &mut rng);
+        let pose = advance_walker(&cg, &roads, &mut walker, dt, allowed_t, |_| false, &mut rng);
         assert!(!walker.waiting);
         assert_eq!(walker.link, crossing);
         assert_eq!(walker.next, None);
@@ -827,7 +911,7 @@ mod tests {
 
         // Once on the crosswalk, a red signal does not stop the walker.
         let before = walker.progress;
-        let pose = advance_walker(&cg, &roads, &mut walker, dt, blocked_t, &mut rng);
+        let pose = advance_walker(&cg, &roads, &mut walker, dt, blocked_t, |_| false, &mut rng);
         assert_eq!(walker.link, crossing);
         assert!(!walker.waiting);
         assert!((walker.progress - before - PED_CROSS_SPEED * dt).abs() < 1e-4);
@@ -838,7 +922,7 @@ mod tests {
         let mut steps = 0;
         while walker.link == crossing && steps < 2000 {
             let before = walker.progress;
-            advance_walker(&cg, &roads, &mut walker, dt, blocked_t, &mut rng);
+            advance_walker(&cg, &roads, &mut walker, dt, blocked_t, |_| false, &mut rng);
             if walker.link == crossing {
                 assert!((walker.progress - before - PED_CROSS_SPEED * dt).abs() < 1e-4);
             } else {
@@ -847,6 +931,173 @@ mod tests {
             steps += 1;
         }
         assert_ne!(walker.link, crossing, "crossing completes");
+    }
+
+    #[test]
+    fn car_in_crosswalk_geometry_and_blocked_start() {
+        let (roads, cg) = test_graph();
+        let node = 4usize;
+        let node_crossings: Vec<usize> = cg
+            .links
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                matches!(l.kind, PedLinkKind::Crossing { node: n, .. } if n == node).then_some(i)
+            })
+            .collect();
+        assert_eq!(node_crossings.len(), 4);
+        let along_limit = CROSSWALK_WIDTH * 0.5 + CROSSWALK_CAR_CLEARANCE;
+        let mut saw_x = false;
+        let mut saw_z = false;
+        for &crossing in &node_crossings {
+            let (_, axis) = cg.crossing_of(crossing).unwrap();
+            let center = link_midpoint(&cg, crossing);
+            let (arm, across) = match axis {
+                RoadAxis::X => {
+                    saw_x = true;
+                    (Vec3::X, Vec3::Z)
+                }
+                RoadAxis::Z => {
+                    saw_z = true;
+                    (Vec3::Z, Vec3::X)
+                }
+            };
+            assert!(car_in_crosswalk(&cg, crossing, center));
+            assert!(car_in_crosswalk(&cg, crossing, center + arm * (along_limit - 0.1)));
+            assert!(car_in_crosswalk(&cg, crossing, center - arm * (along_limit - 0.1)));
+            assert!(!car_in_crosswalk(&cg, crossing, center + arm * (along_limit + 0.1)));
+            assert!(car_in_crosswalk(&cg, crossing, center + across * (ROAD_HALF_WIDTH - 0.1)));
+            assert!(!car_in_crosswalk(&cg, crossing, center + across * (ROAD_HALF_WIDTH + 0.1)));
+        }
+        assert!(saw_x && saw_z);
+        let sidewalk = cg
+            .links
+            .iter()
+            .position(|l| l.kind == PedLinkKind::Sidewalk)
+            .unwrap();
+        assert!(!car_in_crosswalk(&cg, sidewalk, cg.corners[cg.links[sidewalk].a]));
+
+        // Allowed signal but a car in the crosswalk keeps the walker waiting.
+        let crossing = node_crossings[0];
+        let (cross_node, axis) = cg.crossing_of(crossing).unwrap();
+        let corner = cg.links[crossing].a;
+        let approach = *cg.corner_links[corner]
+            .iter()
+            .find(|&&l| l != crossing)
+            .unwrap();
+        let forward = cg.links[approach].b == corner;
+        let len = cg.links[approach].length;
+        let allowed_t = (0..((SIGNAL_CYCLE * 2.0) / 0.05) as usize)
+            .map(|i| i as f32 * 0.05)
+            .find(|&t| roads.crossing_allowed(cross_node, axis, t))
+            .unwrap();
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut walker = test_walker(approach, forward, len);
+        walker.next = Some(crossing);
+        let corner_pos = cg.corners[corner];
+        let dt = 1.0 / 60.0;
+        for _ in 0..10 {
+            let pose =
+                advance_walker(&cg, &roads, &mut walker, dt, allowed_t, |l| l == crossing, &mut rng);
+            assert!(walker.waiting, "car in crosswalk blocks the start");
+            assert_eq!(walker.link, approach);
+            assert_eq!(walker.next, Some(crossing));
+            let flat = Vec2::new(pose.position.x - corner_pos.x, pose.position.z - corner_pos.z);
+            assert!(flat.length() < 1e-4);
+        }
+        let pose = advance_walker(&cg, &roads, &mut walker, dt, allowed_t, |_| false, &mut rng);
+        assert!(!walker.waiting, "starts once the crosswalk is clear");
+        assert_eq!(walker.link, crossing);
+        assert!(walker.progress > 0.0);
+        let flat = Vec2::new(pose.position.x - corner_pos.x, pose.position.z - corner_pos.z);
+        assert!((flat.length() - PED_CROSS_SPEED * dt).abs() < 1e-4);
+    }
+
+    #[test]
+    fn walk_system_large_dt_finishes_crossing_within_ped_cross_time() {
+        use bevy::app::App;
+        use std::time::Duration;
+
+        let (roads, cg) = test_graph();
+        let node = 4usize;
+        let crossing = cg
+            .links
+            .iter()
+            .position(|l| matches!(l.kind, PedLinkKind::Crossing { node: n, .. } if n == node))
+            .expect("interior node has crossings");
+        let (cross_node, axis) = cg.crossing_of(crossing).unwrap();
+        let corner = cg.links[crossing].a;
+        let approach = *cg.corner_links[corner]
+            .iter()
+            .find(|&&l| l != crossing)
+            .unwrap();
+        let forward = cg.links[approach].b == corner;
+        let len = cg.links[approach].length;
+        let crossing_len = cg.links[crossing].length;
+        assert!((crossing_len / PED_CROSS_SPEED - PED_CROSS_TIME).abs() < 1e-4);
+
+        // Large frame steps: a quarter of the whole crossing time per frame (4 fps).
+        let dt = PED_CROSS_TIME / 4.0;
+        let t_start = (1..((SIGNAL_CYCLE * 4.0) / 0.05) as usize)
+            .map(|i| i as f32 * 0.05)
+            .find(|&t| t >= dt && roads.crossing_allowed(cross_node, axis, t))
+            .expect("a legal start time exists");
+
+        let mut app = App::new();
+        app.insert_resource(roads)
+            .insert_resource(cg)
+            .insert_resource(Time::<()>::default());
+        let left = app.world_mut().spawn((PedLeg, Transform::default())).id();
+        let right = app.world_mut().spawn((PedLeg, Transform::default())).id();
+        let walker = PedWalker {
+            link: approach,
+            forward,
+            progress: len,
+            speed: 1.3,
+            jitter: 0.0,
+            phase: 0.0,
+            swing: 0.0,
+            next: Some(crossing),
+            waiting: false,
+        };
+        app.world_mut().spawn((
+            Pedestrian,
+            Transform::default(),
+            walker,
+            PedLegs { left, right },
+        ));
+        app.add_systems(Update, pedestrian_walk_system);
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_to(Duration::from_secs_f32(t_start - dt));
+
+        let step = Duration::from_secs_f32(dt);
+        let mut crossing_elapsed = 0.0f32;
+        let mut finished = false;
+        for frame in 0..8 {
+            app.world_mut().resource_mut::<Time<()>>().advance_by(step);
+            app.update();
+            let (link, progress, waiting) = {
+                let world = app.world_mut();
+                let mut q = world.query_filtered::<&PedWalker, With<Pedestrian>>();
+                let w = q.iter(world).next().expect("one pedestrian");
+                (w.link, w.progress, w.waiting)
+            };
+            if frame == 0 {
+                assert_eq!(link, crossing, "starts crossing at the allowed time");
+                assert!(!waiting);
+            }
+            crossing_elapsed += dt;
+            if link != crossing || progress >= crossing_len - 1e-4 {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "crossing must finish in real time");
+        assert!(
+            crossing_elapsed <= PED_CROSS_TIME + 1e-3,
+            "crossing took {crossing_elapsed}s > PED_CROSS_TIME {PED_CROSS_TIME}s"
+        );
     }
 
     #[test]
@@ -873,7 +1124,7 @@ mod tests {
             t += dt;
             for walker in &mut walkers {
                 let prev_link = walker.link;
-                let pose = advance_walker(&cg, &roads, walker, dt, t, &mut rng);
+                let pose = advance_walker(&cg, &roads, walker, dt, t, |_| false, &mut rng);
                 assert!((pose.forward.length() - 1.0).abs() < 1e-4);
                 assert!(pose.forward.y.abs() < 1e-5);
                 if walker.link != prev_link {
