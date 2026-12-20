@@ -77,3 +77,10 @@
 - [x] 통합 리뷰 (Haiku 10건: high 1, medium 3, low 6)
 - [x] 최종 검증: 테스트 112개(world 96, car 6, track 10) 통과·경고 0, `open_world_check` 2회 PASS(npc_ped_conflicts 0, red_runs 0, 6차종 모두 생성), 레이스 모드 스크린샷 정상
 - [x] 푸시
+
+# 오픈월드 5차: 점프·높은 추적 시점
+
+- [ ] 도보 캐릭터 점프(Space, 점프 자세, `[Space] Jump` 안내): `world/src/player.rs`, `world/src/prompt.rs` (워커 foot-jump-h, Haiku)
+- [ ] 높은 추적 시점 `CameraFollowView::Chase`(키 6, 오픈월드 기본, yaw만 추적·부드럽게): `camera/src/lib.rs`, `src/lib.rs`, `examples/chase_cam_shot.rs` (워커 chase-cam-h, Haiku)
+- [ ] 도보 캐릭터에 `CameraFollowScale` 부착(지휘자)
+- [ ] 병합·테스트·`open_world_check`·스크린샷·푸시

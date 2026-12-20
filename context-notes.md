@@ -97,3 +97,9 @@
 - 워커 (run_5dfca121e738): vk-models ctx_118cf2b0ad36, vk-traffic ctx_e71ff29e7e1c, vk-hijack ctx_1c78875fd871, vk-player ctx_058e7febac4d. Haiku 통합 리뷰는 병합 후.
 - 4차 리뷰(Haiku) 반영 대상: 장애물 차를 점으로 취급(high), 스프링 강성 질량 스케일이 rapier AccelerationBased 모터와 중복, NPC 시각 바퀴와 탈취 물리 바퀴 배치 불일치, 탈취 시 색 변경(지휘자가 VehicleColor로 수정).
 - 4차 리뷰 보류(low): 탈취 차 충돌체가 시각 높이의 약 48%만 덮음(지붕 비충돌), 정지선 넘은 뒤 출구 막히면 교차로 안 정지, 회전 중 버스 후미 오버행 스윙 미반영, 버스·트럭도 조향 45°, 교통 프레임당 Vec 할당·O(N²), 보행자-차 점유 검사의 링크 중점 재계산.
+
+# 오픈월드 5차 결정
+
+- 점프는 Space. 도보 중에는 Space가 다른 기능에 쓰이지 않음(레이스 Shift+Space 재스폰은 차가 Player일 때만).
+- 추적 시점은 오픈월드 기본값으로만 적용. 레이스 모드 기본(Near)은 유지하고 키 6으로 선택 가능.
+- MCode 워커 두 개가 시작 직후 Usage limit(42212)로 멈춤 → 사용자 선택으로 Haiku 워커로 대체(30:70 배분 예외). foot-jump-h ctx_e963e9fd0bdb, chase-cam-h ctx_b34d3dff8166 (시작 순서상 추정).
