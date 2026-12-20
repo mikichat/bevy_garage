@@ -1,13 +1,966 @@
 // 지면·청크별 도로/인도/빌딩/신호등 메시를 생성하고 신호등 색을 갱신하는 시스템
+use crate::{
+    chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK, GRID, ROAD_HALF_WIDTH,
+    SIDEWALK_WIDTH,
+};
+use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
+use bevy_garage_car::STATIC_GROUP;
+use bevy_rapier3d::prelude::*;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+
+/// Top surface of the ground collider and mesh (y = 0).
+const GROUND_THICKNESS: f32 = 1.0;
+/// Top surface of asphalt (slightly above ground to avoid z-fighting).
+const ASPHALT_TOP: f32 = 0.01;
+/// Top surface of painted lane markings.
+const MARKING_TOP: f32 = 0.02;
+/// Thickness of flat overlays (asphalt, markings, park floors).
+const FLAT_THICKNESS: f32 = 0.02;
+/// Curb height of sidewalks.
+const SIDEWALK_HEIGHT: f32 = 0.15;
+/// Top surface of a park floor.
+const PARK_TOP: f32 = 0.02;
+const CENTER_LINE_WIDTH: f32 = 0.18;
+/// Stop line thickness along the travel direction.
+const STOP_LINE_THICKNESS: f32 = 0.4;
+/// Gap between the stop line center and the edge of the intersection square.
+const STOP_LINE_SETBACK: f32 = 0.4;
+const SIGNAL_POLE_HEIGHT: f32 = 4.2;
+const SIGNAL_POLE_THICKNESS: f32 = 0.22;
+const SIGNAL_LAMP_SIZE: f32 = 0.5;
+
+/// Building lots keep this margin inside the buildable block area.
+const BLOCK_MARGIN: f32 = 2.0;
+/// Gap between building lots.
+const BUILDING_GAP: f32 = 2.0;
+/// Smallest parcel dimension produced by block splitting.
+const MIN_PARCEL: f32 = 8.0;
+/// Number of shared building materials.
+const BUILDING_STYLE_COUNT: usize = 8;
+
+/// Component on a signal lamp box, tying it to a graph node and approach axis.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct SignalLamp {
+    pub node: usize,
+    pub axis: RoadAxis,
+}
+
+/// Shared mesh and material handles, created once in `world_ground_start_system`
+/// and inserted as a resource so chunks never allocate new assets.
+#[derive(Resource)]
+pub struct WorldAssets {
+    cube: Handle<Mesh>,
+    ground: Handle<StandardMaterial>,
+    asphalt: Handle<StandardMaterial>,
+    lane_yellow: Handle<StandardMaterial>,
+    stop_white: Handle<StandardMaterial>,
+    sidewalk: Handle<StandardMaterial>,
+    park: Handle<StandardMaterial>,
+    pole: Handle<StandardMaterial>,
+    signal_red: Handle<StandardMaterial>,
+    signal_yellow: Handle<StandardMaterial>,
+    signal_green: Handle<StandardMaterial>,
+    buildings: [Handle<StandardMaterial>; BUILDING_STYLE_COUNT],
+}
+
+impl WorldAssets {
+    fn signal_material(&self, signal: Signal) -> &Handle<StandardMaterial> {
+        match signal {
+            Signal::Red => &self.signal_red,
+            Signal::Yellow => &self.signal_yellow,
+            Signal::Green => &self.signal_green,
+        }
+    }
+}
+
+fn building_materials(materials: &mut Assets<StandardMaterial>) -> [Handle<StandardMaterial>; BUILDING_STYLE_COUNT] {
+    // (hex color, roughness, metallic)
+    let palette: [(&str, f32, f32); BUILDING_STYLE_COUNT] = [
+        ("c9c4b8", 0.85, 0.0),  // light concrete
+        ("8d8a83", 0.88, 0.0),  // mid concrete
+        ("a8624d", 0.9, 0.0),   // brick
+        ("d0b083", 0.85, 0.0),  // sandstone
+        ("6f9bc4", 0.25, 0.15), // glass blue
+        ("5fa8a3", 0.22, 0.12), // glass teal
+        ("556880", 0.18, 0.2),  // glass slate
+        ("b08f63", 0.35, 0.15), // bronze
+    ];
+    palette.map(|(hex, roughness, metallic)| {
+        materials.add(StandardMaterial {
+            base_color: Srgba::hex(hex).unwrap().into(),
+            perceptual_roughness: roughness,
+            metallic,
+            ..default()
+        })
+    })
+}
+
+fn build_world_assets(
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> WorldAssets {
+    let cube = meshes.add(Cuboid::new(1., 1., 1.));
+    let ground = materials.add(StandardMaterial {
+        base_color: Srgba::hex("61784f").unwrap().into(),
+        perceptual_roughness: 0.95,
+        ..default()
+    });
+    let asphalt = materials.add(StandardMaterial {
+        base_color: Srgba::hex("2d3034").unwrap().into(),
+        perceptual_roughness: 0.9,
+        ..default()
+    });
+    let lane_yellow = materials.add(StandardMaterial {
+        base_color: Srgba::hex("e2b93b").unwrap().into(),
+        perceptual_roughness: 0.8,
+        ..default()
+    });
+    let stop_white = materials.add(StandardMaterial {
+        base_color: Srgba::hex("eeeeE6").unwrap().into(),
+        perceptual_roughness: 0.8,
+        ..default()
+    });
+    let sidewalk = materials.add(StandardMaterial {
+        base_color: Srgba::hex("9b9b93").unwrap().into(),
+        perceptual_roughness: 0.92,
+        ..default()
+    });
+    let park = materials.add(StandardMaterial {
+        base_color: Srgba::hex("4d8b48").unwrap().into(),
+        perceptual_roughness: 0.95,
+        ..default()
+    });
+    let pole = materials.add(StandardMaterial {
+        base_color: Srgba::hex("33373c").unwrap().into(),
+        perceptual_roughness: 0.6,
+        metallic: 0.2,
+        ..default()
+    });
+    let signal_red = materials.add(StandardMaterial {
+        base_color: Color::srgb(1., 0.12, 0.08),
+        emissive: LinearRgba::rgb(14., 0.8, 0.4),
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    let signal_yellow = materials.add(StandardMaterial {
+        base_color: Color::srgb(1., 0.78, 0.1),
+        emissive: LinearRgba::rgb(14., 9., 0.4),
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    let signal_green = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.1, 1., 0.3),
+        emissive: LinearRgba::rgb(0.5, 12., 2.2),
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    WorldAssets {
+        cube,
+        ground,
+        asphalt,
+        lane_yellow,
+        stop_white,
+        sidewalk,
+        park,
+        pole,
+        signal_red,
+        signal_yellow,
+        signal_green,
+        buildings: building_materials(materials),
+    }
+}
 
 /// Spawns the always-loaded flat ground collider (and a ground mesh) covering `RoadGraph::bounds`.
-/// TODO(world-roads worker).
-pub fn world_ground_start_system() {}
+pub fn world_ground_start_system(
+    mut commands: Commands,
+    graph: Res<RoadGraph>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let assets = build_world_assets(&mut meshes, &mut materials);
+    let (min, max) = graph.bounds();
+    let size = max - min;
+    let center = (min + max) * 0.5;
+    let half = Vec3::new(size.x * 0.5, GROUND_THICKNESS * 0.5, size.y * 0.5);
+    let translation = Vec3::new(center.x, -GROUND_THICKNESS * 0.5, center.y);
+
+    commands.spawn((
+        Name::new("world-ground"),
+        Mesh3d(assets.cube.clone()),
+        MeshMaterial3d(assets.ground.clone()),
+        Transform {
+            translation,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::new(size.x, GROUND_THICKNESS, size.y),
+        },
+        RigidBody::Fixed,
+        Collider::cuboid(half.x, half.y, half.z),
+        ColliderScale::Absolute(Vec3::ONE),
+        CollisionGroups::new(STATIC_GROUP, Group::ALL),
+        Friction::coefficient(3.),
+        Restitution::coefficient(0.),
+    ));
+    commands.insert_resource(assets);
+
+    // The main sun light travels in the YZ plane, so vertical walls facing +/-X
+    // (the sides of north-south streets) only get weak ambient light. Two soft
+    // shadowless fill lights from the sides keep the street canyon readable.
+    for dir in [
+        Vec3::new(-0.8, -0.5, 0.2),
+        Vec3::new(0.8, -0.5, 0.2),
+    ] {
+        commands.spawn((
+            Name::new("world-fill-light"),
+            DirectionalLight {
+                illuminance: 3500.,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform {
+                translation: Vec3::ZERO,
+                rotation: Quat::from_rotation_arc(Vec3::NEG_Z, dir.normalize()),
+                scale: Vec3::ONE,
+            },
+        ));
+    }
+}
+
+/// Chunk owning graph node `node` (by intersection position).
+pub fn chunk_for_node(graph: &RoadGraph, node: usize) -> IVec2 {
+    chunk_of(graph.nodes[node])
+}
+
+/// Chunk owning road `edge` (by segment midpoint).
+pub fn chunk_for_edge(graph: &RoadGraph, edge: usize) -> IVec2 {
+    let e = &graph.edges[edge];
+    chunk_of((graph.nodes[e.a] + graph.nodes[e.b]) * 0.5)
+}
+
+/// Center of block `(ix, iz)`, the square enclosed by four intersections.
+pub fn block_center(ix: usize, iz: usize) -> Vec3 {
+    let half = (GRID as f32 - 1.) * 0.5;
+    Vec3::new(
+        (ix as f32 + 0.5 - half) * BLOCK,
+        0.,
+        (iz as f32 + 0.5 - half) * BLOCK,
+    )
+}
+
+/// Chunk owning block `(ix, iz)` (by block center).
+pub fn chunk_for_block(ix: usize, iz: usize) -> IVec2 {
+    chunk_of(block_center(ix, iz))
+}
+
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic seed derived from block grid coordinates.
+fn block_seed(ix: usize, iz: usize) -> u64 {
+    let key = (ix as u64) | ((iz as u64) << 32);
+    mix64(key ^ 0x9E37_79B9_7F4A_7C15)
+}
+
+/// Roughly one block in eight is a park (no buildings, green floor).
+fn block_is_park(ix: usize, iz: usize) -> bool {
+    (mix64(block_seed(ix, iz) ^ 0xA5A5_5A5A_1234_5678) % 100) < 12
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Parcel {
+    cx: f32,
+    cz: f32,
+    w: f32,
+    d: f32,
+}
+
+impl Parcel {
+    fn area(&self) -> f32 {
+        self.w * self.d
+    }
+}
+
+/// Deterministic building inside one block, relative to world axes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildingPlan {
+    /// Center on the x/z plane (y = 0).
+    pub center: Vec2,
+    pub width: f32,
+    pub depth: f32,
+    pub height: f32,
+    /// Index into the shared building material palette.
+    pub style: usize,
+}
+
+/// Deterministic result for one block: either a park or 2..=6 buildings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockPlan {
+    pub center: Vec2,
+    pub park: bool,
+    pub buildings: Vec<BuildingPlan>,
+}
+
+fn split_largest(parcels: &mut Vec<Parcel>, rng: &mut StdRng, target: usize) {
+    while parcels.len() < target {
+        let Some(idx) = (0..parcels.len())
+            .max_by(|&a, &b| parcels[a].area().total_cmp(&parcels[b].area()))
+        else {
+            break;
+        };
+        let r = parcels.swap_remove(idx);
+        if r.w.max(r.d) < 2. * MIN_PARCEL + BUILDING_GAP {
+            parcels.push(r);
+            break;
+        }
+        let split_w = if r.w > r.d * 1.15 {
+            true
+        } else if r.d > r.w * 1.15 {
+            false
+        } else {
+            rng.random_range(0u8..2) == 0
+        };
+        let frac: f32 = rng.random_range(0.36..0.64);
+        if split_w {
+            let a_w = r.w * frac - BUILDING_GAP * 0.5;
+            let b_w = r.w * (1. - frac) - BUILDING_GAP * 0.5;
+            if a_w < MIN_PARCEL || b_w < MIN_PARCEL {
+                parcels.push(r);
+                break;
+            }
+            parcels.push(Parcel {
+                cx: r.cx - r.w * 0.5 + a_w * 0.5,
+                cz: r.cz,
+                w: a_w,
+                d: r.d,
+            });
+            parcels.push(Parcel {
+                cx: r.cx + r.w * 0.5 - b_w * 0.5,
+                cz: r.cz,
+                w: b_w,
+                d: r.d,
+            });
+        } else {
+            let a_d = r.d * frac - BUILDING_GAP * 0.5;
+            let b_d = r.d * (1. - frac) - BUILDING_GAP * 0.5;
+            if a_d < MIN_PARCEL || b_d < MIN_PARCEL {
+                parcels.push(r);
+                break;
+            }
+            parcels.push(Parcel {
+                cx: r.cx,
+                cz: r.cz - r.d * 0.5 + a_d * 0.5,
+                w: r.w,
+                d: a_d,
+            });
+            parcels.push(Parcel {
+                cx: r.cx,
+                cz: r.cz + r.d * 0.5 - b_d * 0.5,
+                w: r.w,
+                d: b_d,
+            });
+        }
+    }
+}
+
+/// Pure, deterministic plan for block `(ix, iz)`. The same coordinates always
+/// produce the same buildings, so reloading a chunk restores the same skyline.
+pub fn plan_block(ix: usize, iz: usize) -> BlockPlan {
+    let center3 = block_center(ix, iz);
+    let center = center3.xz();
+    if block_is_park(ix, iz) {
+        return BlockPlan {
+            center,
+            park: true,
+            buildings: vec![],
+        };
+    }
+
+    let mut rng = StdRng::seed_from_u64(block_seed(ix, iz));
+    let inner = BLOCK * 0.5 - ROAD_HALF_WIDTH - SIDEWALK_WIDTH - BLOCK_MARGIN;
+    let mut parcels = vec![Parcel {
+        cx: 0.,
+        cz: 0.,
+        w: inner * 2.,
+        d: inner * 2.,
+    }];
+    let target = 2 + rng.random_range(0usize..5); // 2..=6
+    split_largest(&mut parcels, &mut rng, target);
+
+    let buildings = parcels
+        .into_iter()
+        .map(|p| {
+            let roll: f32 = rng.random_range(0.0..1.0);
+            let height = if roll < 0.10 {
+                rng.random_range(55.0..90.0)
+            } else {
+                let roll_low: f32 = rng.random_range(0.0..1.0);
+                8.0 + roll_low.powf(1.6) * 38.0
+            };
+            let glass = height > 36.0 && rng.random_range(0.0..1.0) < 0.6;
+            let style = if glass {
+                4 + rng.random_range(0usize..4usize)
+            } else {
+                rng.random_range(0usize..4usize)
+            };
+            BuildingPlan {
+                center: center + Vec2::new(p.cx, p.cz),
+                width: p.w,
+                depth: p.d,
+                height,
+                style,
+            }
+        })
+        .collect();
+
+    BlockPlan {
+        center,
+        park: false,
+        buildings,
+    }
+}
+
+/// Signal pole placement for one approaching direction at an intersection.
+#[derive(Clone, Copy, Debug)]
+struct SignalPlan {
+    node: usize,
+    axis: RoadAxis,
+    /// Pole base on the sidewalk (y = 0).
+    base: Vec3,
+    /// Unit travel direction of traffic approaching the node.
+    dir: Vec3,
+}
+
+/// One signal plan per approaching edge for a four-way (degree 4) intersection.
+fn signal_plans_for_node(graph: &RoadGraph, node: usize) -> Vec<SignalPlan> {
+    if graph.node_edges[node].len() != 4 {
+        return Vec::new();
+    }
+    let p = graph.nodes[node];
+    let corner = ROAD_HALF_WIDTH + SIDEWALK_WIDTH * 0.5;
+    let mut plans = Vec::with_capacity(4);
+    for &edge_idx in &graph.node_edges[node] {
+        let other = graph.other(edge_idx, node);
+        let dir = (p - graph.nodes[other]).normalize();
+        let right = dir.cross(Vec3::Y);
+        let base = Vec3::new(
+            p.x - dir.x * corner + right.x * corner,
+            0.,
+            p.z - dir.z * corner + right.z * corner,
+        );
+        plans.push(SignalPlan {
+            node,
+            axis: graph.edges[edge_idx].axis,
+            base,
+            dir,
+        });
+    }
+    plans
+}
+
+fn spawn_flat(
+    commands: &mut Commands,
+    assets: &WorldAssets,
+    chunk: IVec2,
+    name: String,
+    material: &Handle<StandardMaterial>,
+    center: Vec2,
+    size: Vec2,
+    top_y: f32,
+    thickness: f32,
+) {
+    commands.spawn((
+        Name::new(name),
+        ChunkMember(chunk),
+        Mesh3d(assets.cube.clone()),
+        MeshMaterial3d(material.clone()),
+        Transform {
+            translation: Vec3::new(center.x, top_y - thickness * 0.5, center.y),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::new(size.x, thickness, size.y),
+        },
+        NotShadowCaster,
+    ));
+}
+
+fn spawn_box(
+    commands: &mut Commands,
+    assets: &WorldAssets,
+    chunk: IVec2,
+    name: String,
+    material: &Handle<StandardMaterial>,
+    translation: Vec3,
+    scale: Vec3,
+) -> Entity {
+    commands
+        .spawn((
+            Name::new(name),
+            ChunkMember(chunk),
+            Mesh3d(assets.cube.clone()),
+            MeshMaterial3d(material.clone()),
+            Transform {
+                translation,
+                rotation: Quat::IDENTITY,
+                scale,
+            },
+        ))
+        .id()
+}
+
+fn spawn_signal(commands: &mut Commands, assets: &WorldAssets, chunk: IVec2, plan: SignalPlan) {
+    let pole_center = plan.base + Vec3::Y * (SIDEWALK_HEIGHT + SIGNAL_POLE_HEIGHT * 0.5);
+    spawn_box(
+        commands,
+        assets,
+        chunk,
+        format!("signal-pole-{}", plan.node),
+        &assets.pole,
+        pole_center,
+        Vec3::new(SIGNAL_POLE_THICKNESS, SIGNAL_POLE_HEIGHT, SIGNAL_POLE_THICKNESS),
+    );
+
+    // Lamp box on the traffic-facing side of the pole.
+    let lamp_center = plan.base
+        + Vec3::Y * (SIDEWALK_HEIGHT + SIGNAL_POLE_HEIGHT - 0.25)
+        - plan.dir * 0.28;
+    let lamp = spawn_box(
+        commands,
+        assets,
+        chunk,
+        format!("signal-lamp-{}", plan.node),
+        &assets.signal_red,
+        lamp_center,
+        Vec3::splat(SIGNAL_LAMP_SIZE),
+    );
+    commands.entity(lamp).insert(SignalLamp {
+        node: plan.node,
+        axis: plan.axis,
+    });
+}
+
+fn spawn_intersection(
+    commands: &mut Commands,
+    assets: &WorldAssets,
+    graph: &RoadGraph,
+    node: usize,
+    chunk: IVec2,
+) {
+    let p = graph.nodes[node];
+    spawn_flat(
+        commands,
+        assets,
+        chunk,
+        format!("intersection-asphalt-{node}"),
+        &assets.asphalt,
+        p.xz(),
+        Vec2::splat(2. * ROAD_HALF_WIDTH),
+        ASPHALT_TOP,
+        FLAT_THICKNESS,
+    );
+
+    for plan in signal_plans_for_node(graph, node) {
+        spawn_signal(commands, assets, chunk, plan);
+    }
+
+    // X-edge sidewalk strips cover the corner squares at both ends, except on
+    // the city border where a node lacks an X edge on one side. Fill those
+    // missing corners with sidewalk patches.
+    let corner = ROAD_HALF_WIDTH + SIDEWALK_WIDTH * 0.5;
+    let col = node % GRID;
+    let mut xs = Vec::new();
+    if col == 0 {
+        xs.push(p.x - corner);
+    }
+    if col == GRID - 1 {
+        xs.push(p.x + corner);
+    }
+    for x in xs {
+        for side in [-1., 1.] {
+            spawn_flat(
+                commands,
+                assets,
+                chunk,
+                format!("sidewalk-corner-{node}"),
+                &assets.sidewalk,
+                Vec2::new(x, p.z + side * corner),
+                Vec2::splat(SIDEWALK_WIDTH),
+                SIDEWALK_HEIGHT,
+                SIDEWALK_HEIGHT,
+            );
+        }
+    }
+}
+
+fn spawn_edge(
+    commands: &mut Commands,
+    assets: &WorldAssets,
+    graph: &RoadGraph,
+    edge_idx: usize,
+    chunk: IVec2,
+) {
+    let e = graph.edges[edge_idx];
+    let a = graph.nodes[e.a];
+    let b = graph.nodes[e.b];
+    let mid = (a + b) * 0.5;
+    let road_len = BLOCK - 2. * ROAD_HALF_WIDTH;
+    let road_width = 2. * ROAD_HALF_WIDTH;
+
+    let (road_size, center_size) = match e.axis {
+        RoadAxis::X => (
+            Vec2::new(road_len, road_width),
+            Vec2::new(road_len, CENTER_LINE_WIDTH),
+        ),
+        RoadAxis::Z => (
+            Vec2::new(road_width, road_len),
+            Vec2::new(CENTER_LINE_WIDTH, road_len),
+        ),
+    };
+    spawn_flat(
+        commands,
+        assets,
+        chunk,
+        format!("road-asphalt-{edge_idx}"),
+        &assets.asphalt,
+        mid.xz(),
+        road_size,
+        ASPHALT_TOP,
+        FLAT_THICKNESS,
+    );
+    spawn_flat(
+        commands,
+        assets,
+        chunk,
+        format!("lane-center-{edge_idx}"),
+        &assets.lane_yellow,
+        mid.xz(),
+        center_size,
+        MARKING_TOP,
+        FLAT_THICKNESS,
+    );
+
+    // Stop lines sit on the right-hand approach lane before each intersection.
+    let stop_len = ROAD_HALF_WIDTH - STOP_LINE_THICKNESS;
+    for from in [e.a, e.b] {
+        let to = graph.other(edge_idx, from);
+        let from_p = graph.nodes[from];
+        let to_p = graph.nodes[to];
+        let dir = (to_p - from_p).normalize();
+        let right = dir.cross(Vec3::Y);
+        let center = to_p
+            - dir * (ROAD_HALF_WIDTH + STOP_LINE_SETBACK)
+            + right * (ROAD_HALF_WIDTH * 0.5);
+        let size = match e.axis {
+            RoadAxis::X => Vec2::new(STOP_LINE_THICKNESS, stop_len),
+            RoadAxis::Z => Vec2::new(stop_len, STOP_LINE_THICKNESS),
+        };
+        spawn_flat(
+            commands,
+            assets,
+            chunk,
+            format!("stop-line-{edge_idx}-{from}"),
+            &assets.stop_white,
+            center.xz(),
+            size,
+            MARKING_TOP,
+            FLAT_THICKNESS,
+        );
+    }
+
+    // Sidewalks on both sides. X-edge strips run the full gap between
+    // intersection squares and cover the corner squares; Z-edge strips are
+    // trimmed by SIDEWALK_WIDTH so the corners are not duplicated.
+    let offset = ROAD_HALF_WIDTH + SIDEWALK_WIDTH * 0.5;
+    match e.axis {
+        RoadAxis::X => {
+            for side in [-1., 1.] {
+                spawn_flat(
+                    commands,
+                    assets,
+                    chunk,
+                    format!("sidewalk-{edge_idx}"),
+                    &assets.sidewalk,
+                    Vec2::new(mid.x, mid.z + side * offset),
+                    Vec2::new(road_len, SIDEWALK_WIDTH),
+                    SIDEWALK_HEIGHT,
+                    SIDEWALK_HEIGHT,
+                );
+            }
+        }
+        RoadAxis::Z => {
+            let len = BLOCK - 2. * (ROAD_HALF_WIDTH + SIDEWALK_WIDTH);
+            for side in [-1., 1.] {
+                spawn_flat(
+                    commands,
+                    assets,
+                    chunk,
+                    format!("sidewalk-{edge_idx}"),
+                    &assets.sidewalk,
+                    Vec2::new(mid.x + side * offset, mid.z),
+                    Vec2::new(SIDEWALK_WIDTH, len),
+                    SIDEWALK_HEIGHT,
+                    SIDEWALK_HEIGHT,
+                );
+            }
+        }
+    }
+}
+
+fn spawn_block(commands: &mut Commands, assets: &WorldAssets, ix: usize, iz: usize, chunk: IVec2) {
+    let plan = plan_block(ix, iz);
+    if plan.park {
+        let size = BLOCK - 2. * (ROAD_HALF_WIDTH + SIDEWALK_WIDTH);
+        spawn_flat(
+            commands,
+            assets,
+            chunk,
+            format!("park-floor-{ix}-{iz}"),
+            &assets.park,
+            plan.center,
+            Vec2::splat(size),
+            PARK_TOP,
+            FLAT_THICKNESS,
+        );
+        return;
+    }
+
+    for (i, b) in plan.buildings.iter().enumerate() {
+        commands.spawn((
+            Name::new(format!("building-{ix}-{iz}-{i}")),
+            ChunkMember(chunk),
+            Mesh3d(assets.cube.clone()),
+            MeshMaterial3d(assets.buildings[b.style].clone()),
+            Transform {
+                translation: Vec3::new(b.center.x, b.height * 0.5, b.center.y),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::new(b.width, b.height, b.depth),
+            },
+            RigidBody::Fixed,
+            Collider::cuboid(b.width * 0.5, b.height * 0.5, b.depth * 0.5),
+            ColliderScale::Absolute(Vec3::ONE),
+            CollisionGroups::new(STATIC_GROUP, Group::ALL),
+        ));
+    }
+}
 
 /// Spawns road surfaces, lane markings, sidewalks, buildings and signal lights for each
-/// `ChunkLoaded`, tagging every entity with `ChunkMember`. TODO(world-roads worker).
-pub fn spawn_chunk_system() {}
+/// `ChunkLoaded`, tagging every entity with `ChunkMember`.
+pub fn spawn_chunk_system(
+    mut commands: Commands,
+    mut chunk_events: MessageReader<ChunkLoaded>,
+    graph: Res<RoadGraph>,
+    assets: Option<Res<WorldAssets>>,
+) {
+    let Some(assets) = assets else {
+        return;
+    };
+    for ev in chunk_events.read() {
+        let chunk = ev.0;
+        for node in 0..graph.nodes.len() {
+            if chunk_for_node(&graph, node) == chunk {
+                spawn_intersection(&mut commands, &assets, &graph, node, chunk);
+            }
+        }
+        for edge in 0..graph.edges.len() {
+            if chunk_for_edge(&graph, edge) == chunk {
+                spawn_edge(&mut commands, &assets, &graph, edge, chunk);
+            }
+        }
+        for iz in 0..GRID - 1 {
+            for ix in 0..GRID - 1 {
+                if chunk_for_block(ix, iz) == chunk {
+                    spawn_block(&mut commands, &assets, ix, iz, chunk);
+                }
+            }
+        }
+    }
+}
 
-/// Updates signal light visuals from `RoadGraph::signal`. TODO(world-roads worker).
-pub fn signal_light_system() {}
+/// Updates signal light visuals from `RoadGraph::signal`.
+pub fn signal_light_system(
+    time: Res<Time>,
+    graph: Res<RoadGraph>,
+    assets: Option<Res<WorldAssets>>,
+    mut lamps: Query<(&SignalLamp, &mut MeshMaterial3d<StandardMaterial>)>,
+) {
+    let Some(assets) = assets else {
+        return;
+    };
+    let t = time.elapsed_secs();
+    for (lamp, mut material) in &mut lamps {
+        let signal = graph.signal(lamp.node, lamp.axis, t);
+        let wanted = assets.signal_material(signal);
+        if material.0 != *wanted {
+            material.0 = wanted.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn nodes_edges_and_blocks_partition_into_chunks() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let (min, max) = graph.bounds();
+        let cmin = chunk_of(Vec3::new(min.x, 0., min.y));
+        let cmax = chunk_of(Vec3::new(max.x, 0., max.y));
+        let mut seen_nodes = HashSet::new();
+        let mut seen_edges = HashSet::new();
+        let mut seen_blocks = HashSet::new();
+
+        for cz in cmin.y..=cmax.y {
+            for cx in cmin.x..=cmax.x {
+                let chunk = IVec2::new(cx, cz);
+                for node in 0..graph.nodes.len() {
+                    if chunk_for_node(&graph, node) == chunk {
+                        assert!(seen_nodes.insert(node), "node {node} assigned twice");
+                    }
+                }
+                for edge in 0..graph.edges.len() {
+                    if chunk_for_edge(&graph, edge) == chunk {
+                        assert!(seen_edges.insert(edge), "edge {edge} assigned twice");
+                    }
+                }
+                for iz in 0..GRID - 1 {
+                    for ix in 0..GRID - 1 {
+                        if chunk_for_block(ix, iz) == chunk {
+                            assert!(
+                                seen_blocks.insert((ix, iz)),
+                                "block {ix},{iz} assigned twice"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(seen_nodes.len(), graph.nodes.len());
+        assert_eq!(seen_edges.len(), graph.edges.len());
+        assert_eq!(seen_blocks.len(), (GRID - 1) * (GRID - 1));
+    }
+
+    #[test]
+    fn block_centers_match_their_four_intersections() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        for iz in 0..GRID - 1 {
+            for ix in 0..GRID - 1 {
+                let corners = [
+                    graph.nodes[iz * GRID + ix],
+                    graph.nodes[iz * GRID + ix + 1],
+                    graph.nodes[(iz + 1) * GRID + ix],
+                    graph.nodes[(iz + 1) * GRID + ix + 1],
+                ];
+                let avg = corners.iter().copied().sum::<Vec3>() * 0.25;
+                let center = block_center(ix, iz);
+                assert!((avg.xz() - center.xz()).length() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn block_plans_are_deterministic_inside_the_block() {
+        let mut parks = 0;
+        let mut urban = 0;
+        let mut styles = HashSet::new();
+        let mut min_height = f32::MAX;
+        let mut max_height = f32::MIN;
+        let buildable = BLOCK * 0.5 - ROAD_HALF_WIDTH - SIDEWALK_WIDTH;
+
+        for iz in 0..GRID - 1 {
+            for ix in 0..GRID - 1 {
+                let plan = plan_block(ix, iz);
+                assert_eq!(plan, plan_block(ix, iz), "plan for {ix},{iz} changed");
+                let center = block_center(ix, iz).xz();
+                assert!((plan.center - center).length() < 1e-4);
+                if plan.park {
+                    parks += 1;
+                    assert!(plan.buildings.is_empty());
+                    continue;
+                }
+                urban += 1;
+                assert!(
+                    (2..=6).contains(&plan.buildings.len()),
+                    "block {ix},{iz} has {} buildings",
+                    plan.buildings.len()
+                );
+                for b in &plan.buildings {
+                    assert!(b.width >= MIN_PARCEL && b.depth >= MIN_PARCEL);
+                    assert!(b.center.x - b.width * 0.5 >= center.x - buildable - 1e-3);
+                    assert!(b.center.x + b.width * 0.5 <= center.x + buildable + 1e-3);
+                    assert!(b.center.y - b.depth * 0.5 >= center.y - buildable - 1e-3);
+                    assert!(b.center.y + b.depth * 0.5 <= center.y + buildable + 1e-3);
+                    assert!((8.0..=90.0).contains(&b.height));
+                    assert!(b.style < BUILDING_STYLE_COUNT);
+                    styles.insert(b.style);
+                    min_height = min_height.min(b.height);
+                    max_height = max_height.max(b.height);
+                }
+                for i in 0..plan.buildings.len() {
+                    for j in i + 1..plan.buildings.len() {
+                        let a = plan.buildings[i];
+                        let b = plan.buildings[j];
+                        let overlap_x =
+                            (a.center.x - b.center.x).abs() < (a.width + b.width) * 0.5 - 1e-3;
+                        let overlap_z =
+                            (a.center.y - b.center.y).abs() < (a.depth + b.depth) * 0.5 - 1e-3;
+                        assert!(!(overlap_x && overlap_z), "buildings overlap in {ix},{iz}");
+                    }
+                }
+            }
+        }
+
+        assert!(parks > 0, "expected some park blocks");
+        assert!(urban > 0);
+        assert!(
+            max_height - min_height > 30.,
+            "building heights should vary ({min_height}..{max_height})"
+        );
+        assert!(styles.len() >= 5, "expected varied building colors");
+    }
+
+    #[test]
+    fn interior_intersections_have_four_signal_plans() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let corner = ROAD_HALF_WIDTH + SIDEWALK_WIDTH * 0.5;
+        let mut lamp_count = 0;
+        for node in 0..graph.nodes.len() {
+            let plans = signal_plans_for_node(&graph, node);
+            let interior = graph.node_edges[node].len() == 4;
+            if !interior {
+                assert!(plans.is_empty());
+                continue;
+            }
+            assert_eq!(plans.len(), 4);
+            let mut axes_x = 0;
+            let mut axes_z = 0;
+            for plan in &plans {
+                assert_eq!(plan.node, node);
+                match plan.axis {
+                    RoadAxis::X => axes_x += 1,
+                    RoadAxis::Z => axes_z += 1,
+                }
+                // The pole base is on the sidewalk at the corner: 8 m along and
+                // 8 m to the right of the approaching traffic direction.
+                let offset = plan.base.xz() - graph.nodes[node].xz();
+                assert!((offset.dot(plan.dir.xz()) + corner).abs() < 1e-3);
+                let right = plan.dir.cross(Vec3::Y);
+                assert!((offset.dot(right.xz()) - corner).abs() < 1e-3);
+                lamp_count += 1;
+            }
+            assert_eq!(axes_x, 2);
+            assert_eq!(axes_z, 2);
+            for i in 0..plans.len() {
+                for j in i + 1..plans.len() {
+                    assert!(plans[i].base.distance(plans[j].base) > 1.);
+                }
+            }
+        }
+        assert_eq!(lamp_count, (GRID - 2) * (GRID - 2) * 4);
+    }
+
+}
