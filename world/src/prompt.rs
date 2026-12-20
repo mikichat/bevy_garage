@@ -12,12 +12,12 @@ const MAX_EXIT_SPEED: f32 = 3.0;
 const ENTER_PROMPT: &str = "[F] Enter car";
 const STEAL_PROMPT: &str = "[F] Steal car";
 const EXIT_PROMPT: &str = "[F] Exit car";
-/// On-foot sprint hint (the default font has no Hangul glyphs).
-const RUN_HINT: &str = "[Shift] Run";
+/// On-foot key hint for sprint and jump (the default font has no Hangul glyphs).
+const RUN_HINT: &str = "[Shift] Run  [Space] Jump";
 /// Marker for the single on-screen key hint text node.
 #[derive(Component)]
 pub struct InteractionPrompt;
-/// Marker for the on-foot sprint hint text node.
+/// Marker for the on-foot key hint text node.
 #[derive(Component)]
 pub struct RunHint;
 
@@ -306,7 +306,10 @@ mod tests {
             .id();
         app.update();
         let (prompt, run) = ui_texts(&mut app);
-        assert_eq!(run, Some(("[Shift] Run".to_string(), Visibility::Visible)));
+        assert_eq!(
+            run,
+            Some(("[Shift] Run  [Space] Jump".to_string(), Visibility::Visible))
+        );
         assert_eq!(prompt.map(|(_, v)| v), Some(Visibility::Hidden));
 
         // Near a car both hints are shown as separate nodes.
@@ -318,7 +321,10 @@ mod tests {
             prompt,
             Some(("[F] Enter car".to_string(), Visibility::Visible))
         );
-        assert_eq!(run, Some(("[Shift] Run".to_string(), Visibility::Visible)));
+        assert_eq!(
+            run,
+            Some(("[Shift] Run  [Space] Jump".to_string(), Visibility::Visible))
+        );
 
         // Driving: the sprint hint hides while the exit prompt shows.
         app.world_mut().entity_mut(character).despawn();
@@ -326,7 +332,10 @@ mod tests {
         app.world_mut().spawn((Car::new(car_tf), car_tf, Player));
         app.update();
         let (prompt, run) = ui_texts(&mut app);
-        assert_eq!(run, Some(("[Shift] Run".to_string(), Visibility::Hidden)));
+        assert_eq!(
+            run,
+            Some(("[Shift] Run  [Space] Jump".to_string(), Visibility::Hidden))
+        );
         assert_eq!(
             prompt,
             Some(("[F] Exit car".to_string(), Visibility::Visible))
