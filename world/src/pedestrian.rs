@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
 
 use crate::{
-    chunk_of, ActiveChunks, NpcCar, Pedestrian, RoadAxis, RoadGraph, CROSSWALK_WIDTH,
-    PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
+    chunk_of, ActiveChunks, NpcCar, Pedestrian, RoadAxis, RoadGraph, VehicleKind,
+    CROSSWALK_WIDTH, PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
 };
 
 /// Pedestrians targeted per active chunk.
@@ -32,9 +32,9 @@ const WALK_SEED: u64 = 0x5eed_7a11_ed00_0002;
 /// Feet height: sidewalk top surface and asphalt top surface.
 const SIDEWALK_TOP: f32 = 0.15;
 const ASPHALT_TOP: f32 = 0.01;
-/// Extra clearance along the road arm, beyond the painted crosswalk half width,
-/// within which an NPC car keeps a pedestrian from starting to cross.
-const CROSSWALK_CAR_CLEARANCE: f32 = 2.5;
+/// Extra clearance beyond the car's half length and the painted crosswalk half
+/// width, within which an NPC car keeps a pedestrian from starting to cross.
+const CROSSWALK_CAR_CLEARANCE: f32 = 0.5;
 /// Distance covered by one full two-step walk cycle (metres).
 const STRIDE_LENGTH: f32 = 1.4;
 /// Maximum leg swing angle (radians).
@@ -326,19 +326,33 @@ fn set_leg_transform(transform: &mut Transform, x: f32, swing: f32) {
     transform.scale = Vec3::ONE;
 }
 
-/// True when a car at car_pos is inside the crosswalk area of crossing link
-/// link: within CROSSWALK_WIDTH / 2 + CROSSWALK_CAR_CLEARANCE of the crosswalk
-/// center along the road arm and inside the road width. False for sidewalk links.
-pub fn car_in_crosswalk(cg: &CornerGraph, link: usize, car_pos: Vec3) -> bool {
+/// True when a car of `kind` at `car_pos` occupies the crosswalk area of crossing
+/// link `link`: the painted crosswalk expanded along the road arm by the car's half
+/// length plus `CROSSWALK_CAR_CLEARANCE`, and across the road by its half width.
+/// False for sidewalk links.
+pub fn car_in_crosswalk_kind(
+    cg: &CornerGraph,
+    link: usize,
+    car_pos: Vec3,
+    kind: VehicleKind,
+) -> bool {
     let PedLinkKind::Crossing { road_axis, .. } = cg.links[link].kind else {
         return false;
     };
+    let dims = kind.dims();
     let center = link_midpoint(cg, link);
     let (along, lateral) = match road_axis {
         RoadAxis::X => ((car_pos.x - center.x).abs(), (car_pos.z - center.z).abs()),
         RoadAxis::Z => ((car_pos.z - center.z).abs(), (car_pos.x - center.x).abs()),
     };
-    along <= CROSSWALK_WIDTH * 0.5 + CROSSWALK_CAR_CLEARANCE && lateral <= ROAD_HALF_WIDTH
+    along <= CROSSWALK_WIDTH * 0.5 + dims.half_length() + CROSSWALK_CAR_CLEARANCE
+        && lateral <= ROAD_HALF_WIDTH + dims.width * 0.5
+}
+
+/// True when a sedan-sized car at `car_pos` is inside the crosswalk area of
+/// crossing link `link`.
+pub fn car_in_crosswalk(cg: &CornerGraph, link: usize, car_pos: Vec3) -> bool {
+    car_in_crosswalk_kind(cg, link, car_pos, VehicleKind::Sedan)
 }
 
 /// Ground pose of a walker from its current link, direction and progress.
@@ -668,7 +682,7 @@ pub fn pedestrian_walk_system(
         (With<Pedestrian>, Without<NpcCar>),
     >,
     mut legs: Query<&mut Transform, (With<PedLeg>, Without<Pedestrian>, Without<NpcCar>)>,
-    cars: Query<&Transform, (With<NpcCar>, Without<Pedestrian>, Without<PedLeg>)>,
+    cars: Query<(&Transform, Option<&VehicleKind>), (With<NpcCar>, Without<Pedestrian>, Without<PedLeg>)>,
     mut rng: Local<Option<StdRng>>,
 ) {
     // Same real-time clock as the signals: no dt clamp, so slow frames move
@@ -692,8 +706,14 @@ pub fn pedestrian_walk_system(
             dt,
             now,
             |link| {
-                cars.iter()
-                    .any(|car| car_in_crosswalk(&cg, link, car.translation))
+                cars.iter().any(|(car, kind)| {
+                    car_in_crosswalk_kind(
+                        &cg,
+                        link,
+                        car.translation,
+                        kind.copied().unwrap_or(VehicleKind::Sedan),
+                    )
+                })
             },
             &mut *rng,
         );
@@ -946,7 +966,16 @@ mod tests {
             })
             .collect();
         assert_eq!(node_crossings.len(), 4);
-        let along_limit = CROSSWALK_WIDTH * 0.5 + CROSSWALK_CAR_CLEARANCE;
+        let sedan = VehicleKind::Sedan;
+        let sedan_dims = sedan.dims();
+        let along_limit =
+            CROSSWALK_WIDTH * 0.5 + sedan_dims.half_length() + CROSSWALK_CAR_CLEARANCE;
+        let across_limit = ROAD_HALF_WIDTH + sedan_dims.width * 0.5;
+        let bus = VehicleKind::Bus;
+        let bus_dims = bus.dims();
+        let bus_along_limit =
+            CROSSWALK_WIDTH * 0.5 + bus_dims.half_length() + CROSSWALK_CAR_CLEARANCE;
+        let bus_across_limit = ROAD_HALF_WIDTH + bus_dims.width * 0.5;
         let mut saw_x = false;
         let mut saw_z = false;
         for &crossing in &node_crossings {
@@ -966,8 +995,52 @@ mod tests {
             assert!(car_in_crosswalk(&cg, crossing, center + arm * (along_limit - 0.1)));
             assert!(car_in_crosswalk(&cg, crossing, center - arm * (along_limit - 0.1)));
             assert!(!car_in_crosswalk(&cg, crossing, center + arm * (along_limit + 0.1)));
-            assert!(car_in_crosswalk(&cg, crossing, center + across * (ROAD_HALF_WIDTH - 0.1)));
-            assert!(!car_in_crosswalk(&cg, crossing, center + across * (ROAD_HALF_WIDTH + 0.1)));
+            assert!(car_in_crosswalk(&cg, crossing, center + across * (across_limit - 0.1)));
+            assert!(!car_in_crosswalk(&cg, crossing, center + across * (across_limit + 0.1)));
+            // A bus reaches farther: a point clear of a sedan still counts for the bus.
+            let bus_reach = along_limit + 0.5;
+            assert!(!car_in_crosswalk(&cg, crossing, center + arm * bus_reach));
+            assert!(car_in_crosswalk_kind(
+                &cg,
+                crossing,
+                center + arm * bus_reach,
+                bus
+            ));
+            assert!(car_in_crosswalk_kind(
+                &cg,
+                crossing,
+                center + arm * (bus_along_limit - 0.1),
+                bus
+            ));
+            assert!(!car_in_crosswalk_kind(
+                &cg,
+                crossing,
+                center + arm * (bus_along_limit + 0.1),
+                bus
+            ));
+            assert!(car_in_crosswalk_kind(
+                &cg,
+                crossing,
+                center + across * (bus_across_limit - 0.1),
+                bus
+            ));
+            assert!(!car_in_crosswalk_kind(
+                &cg,
+                crossing,
+                center + across * (bus_across_limit + 0.1),
+                bus
+            ));
+            // A bus stopped just behind the stop line leaves the crosswalk free.
+            let stop_along = crate::STOP_LINE_OFFSET - SIDEWALK_CENTER
+                + CROSSWALK_WIDTH * 0.5
+                + 0.5
+                + bus_dims.half_length();
+            assert!(!car_in_crosswalk_kind(
+                &cg,
+                crossing,
+                center + arm * stop_along,
+                bus
+            ));
         }
         assert!(saw_x && saw_z);
         let sidewalk = cg
