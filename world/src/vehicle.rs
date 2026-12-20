@@ -350,7 +350,7 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
             b.block(PART_BODY, (-0.80, 0.80), (0.86, 1.42), (-1.05, 0.75));
             b.block(PART_BODY, (-0.86, 0.86), (0.86, 0.92), (-(l - 0.08), -1.10));
             b.block(PART_BODY, (-0.86, 0.86), (0.86, 0.90), (0.80, l - 0.10));
-            b.block(PART_GLASS, (-0.815, 0.815), (0.98, 1.34), (-0.88, 0.48));
+            b.block(PART_GLASS, (-0.815, 0.815), (0.98, 1.34), (-1.07, 0.77));
             b.block(PART_TRIM, (-w, w), (0.26, 0.40), (-(l - 0.04), l - 0.04));
             b.block(PART_TRIM, (-w, w), (0.32, 0.56), (2.20, l));
             b.block(PART_TRIM, (-w, w), (0.32, 0.56), (-l, -2.20));
@@ -373,7 +373,7 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
                 (-(l - 0.03), l - 0.03),
             );
             b.block(PART_BODY, (-0.79, 0.79), (0.88, 1.48), (-1.88, 0.55));
-            b.block(PART_GLASS, (-0.805, 0.805), (0.99, 1.37), (-1.72, 0.38));
+            b.block(PART_GLASS, (-0.805, 0.805), (0.99, 1.37), (-1.90, 0.57));
             b.block(PART_TRIM, (-w, w), (0.27, 0.39), (-(l - 0.02), l - 0.02));
             b.block(PART_TRIM, (-w, w), (0.32, 0.54), (1.83, l));
             b.block(PART_TRIM, (-w, w), (0.32, 0.54), (-l, -1.83));
@@ -395,7 +395,7 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
                 (-2.35, 2.35),
             );
             b.block(PART_BODY, (-0.88, 0.88), (1.04, 1.72), (-2.05, 0.95));
-            b.block(PART_GLASS, (-0.90, 0.90), (1.16, 1.58), (-1.85, 0.75));
+            b.block(PART_GLASS, (-0.90, 0.90), (1.16, 1.58), (-2.07, 0.97));
             // Roof rack rails and cross bars.
             b.mirrored_pair(PART_TRIM, 0.66, 0.72, (1.71, 1.79), (-1.55, 0.45));
             b.block(PART_TRIM, (-0.72, 0.72), (1.73, 1.78), (-1.25, -1.19));

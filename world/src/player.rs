@@ -591,12 +591,17 @@ pub fn enter_exit_car_system(
     commands.entity(character).insert(rig);
 }
 
-/// Spawns an invisible pivot marker child that the gait animation moves.
-fn spawn_foot_pivot(commands: &mut Commands, parent: Entity, translation: Vec3) -> Entity {
+/// Spawns a pivot marker child with an explicit translation and rotation.
+fn spawn_foot_pivot_at(
+    commands: &mut Commands,
+    parent: Entity,
+    translation: Vec3,
+    rotation: Quat,
+) -> Entity {
     commands
         .spawn((
             FootPart,
-            Transform::from_translation(translation),
+            Transform::from_translation(translation).with_rotation(rotation),
             Visibility::Inherited,
             ChildOf(parent),
         ))
@@ -622,14 +627,21 @@ fn spawn_foot_mesh(
         .id()
 }
 
-/// Builds one leg: hip pivot with thigh, shin and shoe children.
+/// Builds one leg: hip pivot with thigh, shin and shoe children, rotated by
+/// `swing` around the hip for a posed or rest character.
 fn spawn_foot_leg(
     commands: &mut Commands,
     visual_root: Entity,
     assets: &FootAssets,
     x: f32,
+    swing: f32,
 ) -> Entity {
-    let hip = spawn_foot_pivot(commands, visual_root, Vec3::new(x, HIP_PIVOT_Y, 0.0));
+    let hip = spawn_foot_pivot_at(
+        commands,
+        visual_root,
+        Vec3::new(x, HIP_PIVOT_Y, 0.0),
+        Quat::from_rotation_x(swing),
+    );
     spawn_foot_mesh(
         commands,
         hip,
@@ -655,14 +667,21 @@ fn spawn_foot_leg(
 }
 
 /// Builds one arm: shoulder pivot with upper arm and an elbow pivot holding the
-/// lower arm and hand.
+/// lower arm and hand, rotated by the arm swing and elbow bend.
 fn spawn_foot_arm(
     commands: &mut Commands,
     upper_body: Entity,
     assets: &FootAssets,
     x: f32,
+    arm_swing: f32,
+    elbow_bend: f32,
 ) -> (Entity, Entity) {
-    let shoulder = spawn_foot_pivot(commands, upper_body, Vec3::new(x, SHOULDER_Y, 0.0));
+    let shoulder = spawn_foot_pivot_at(
+        commands,
+        upper_body,
+        Vec3::new(x, SHOULDER_Y, 0.0),
+        Quat::from_rotation_x(arm_swing),
+    );
     spawn_foot_mesh(
         commands,
         shoulder,
@@ -670,7 +689,12 @@ fn spawn_foot_arm(
         &assets.jacket_material,
         Transform::from_xyz(0.0, -UPPER_ARM_LENGTH * 0.5, 0.0),
     );
-    let elbow = spawn_foot_pivot(commands, shoulder, Vec3::new(0.0, -UPPER_ARM_LENGTH, 0.0));
+    let elbow = spawn_foot_pivot_at(
+        commands,
+        shoulder,
+        Vec3::new(0.0, -UPPER_ARM_LENGTH, 0.0),
+        Quat::from_rotation_x(elbow_bend),
+    );
     spawn_foot_mesh(
         commands,
         elbow,
@@ -688,11 +712,22 @@ fn spawn_foot_arm(
     (shoulder, elbow)
 }
 
-/// Builds the humanoid visual hierarchy under the character root and returns
-/// its animated pivot handles. The feet sit at local y = -0.9 m and the hair
-/// tops out near +0.9 m, so the figure is about 1.8 m tall.
-fn spawn_foot_visuals(commands: &mut Commands, assets: &FootAssets, character: Entity) -> FootRig {
-    let visual_root = spawn_foot_pivot(commands, character, Vec3::ZERO);
+/// Builds the humanoid visual hierarchy under the character root with the given
+/// gait pose (the default pose is the rest stance) and returns its pivot
+/// handles. The feet sit at local y = -0.9 m and the hair tops out near +0.9 m,
+/// so the figure is about 1.8 m tall.
+fn spawn_foot_visuals_posed(
+    commands: &mut Commands,
+    assets: &FootAssets,
+    character: Entity,
+    pose: FootPose,
+) -> FootRig {
+    let visual_root = spawn_foot_pivot_at(
+        commands,
+        character,
+        Vec3::new(0.0, pose.bob, 0.0),
+        Quat::IDENTITY,
+    );
     spawn_foot_mesh(
         commands,
         visual_root,
@@ -700,12 +735,13 @@ fn spawn_foot_visuals(commands: &mut Commands, assets: &FootAssets, character: E
         &assets.pants_material,
         Transform::from_xyz(0.0, PELVIS_CENTER_Y, 0.0),
     );
-    let left_leg = spawn_foot_leg(commands, visual_root, assets, HIP_X);
-    let right_leg = spawn_foot_leg(commands, visual_root, assets, -HIP_X);
-    let upper_body = spawn_foot_pivot(
+    let left_leg = spawn_foot_leg(commands, visual_root, assets, HIP_X, pose.left_leg);
+    let right_leg = spawn_foot_leg(commands, visual_root, assets, -HIP_X, pose.right_leg);
+    let upper_body = spawn_foot_pivot_at(
         commands,
         visual_root,
         Vec3::new(0.0, UPPER_BODY_PIVOT_Y, 0.0),
+        Quat::from_rotation_x(pose.torso_lean),
     );
     spawn_foot_mesh(
         commands,
@@ -729,8 +765,22 @@ fn spawn_foot_visuals(commands: &mut Commands, assets: &FootAssets, character: E
         Transform::from_xyz(0.0, HEAD_CENTER_Y + 0.065, -0.01)
             .with_scale(Vec3::new(1.03, 0.72, 1.03)),
     );
-    let (left_arm, left_elbow) = spawn_foot_arm(commands, upper_body, assets, SHOULDER_X);
-    let (right_arm, right_elbow) = spawn_foot_arm(commands, upper_body, assets, -SHOULDER_X);
+    let (left_arm, left_elbow) = spawn_foot_arm(
+        commands,
+        upper_body,
+        assets,
+        SHOULDER_X,
+        pose.left_arm,
+        pose.elbow_bend,
+    );
+    let (right_arm, right_elbow) = spawn_foot_arm(
+        commands,
+        upper_body,
+        assets,
+        -SHOULDER_X,
+        pose.right_arm,
+        pose.elbow_bend,
+    );
     FootRig {
         visual_root,
         upper_body,
@@ -741,6 +791,42 @@ fn spawn_foot_visuals(commands: &mut Commands, assets: &FootAssets, character: E
         left_elbow,
         right_elbow,
     }
+}
+
+/// Builds the humanoid visual hierarchy under the character root at rest.
+fn spawn_foot_visuals(commands: &mut Commands, assets: &FootAssets, character: Entity) -> FootRig {
+    spawn_foot_visuals_posed(commands, assets, character, FootPose::default())
+}
+
+/// Spawns only the on-foot character appearance at `transform` (character root =
+/// capsule center, feet 0.9 m below) without physics or gameplay components.
+/// With `walk_phase` set, the limbs are posed mid-stride for a showcase shot.
+pub fn spawn_foot_character_visual(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    transform: Transform,
+    walk_phase: Option<f32>,
+) -> Entity {
+    let assets = FootAssets::build(meshes, materials);
+    let character = commands
+        .spawn((
+            Name::new("foot-character-visual"),
+            transform,
+            Visibility::Inherited,
+        ))
+        .id();
+    let pose = match walk_phase {
+        Some(phase) => {
+            let mut animation = FootAnimation::new(transform.translation);
+            animation.phase = phase.rem_euclid(TAU);
+            animation.blend = 1.0;
+            foot_pose(&animation)
+        }
+        None => FootPose::default(),
+    };
+    spawn_foot_visuals_posed(commands, &assets, character, pose);
+    character
 }
 
 /// Writes one animated pivot's translation and rotation.
