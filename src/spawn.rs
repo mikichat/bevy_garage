@@ -17,8 +17,6 @@ pub fn spawn_car_system(
     car_res: ResMut<CarRes>,
 ) {
     for spawn_event in events.read() {
-        dbg!(spawn_event);
-
         let (transform, init_meters) = if let Some(init_meters) = spawn_event.position {
             let (translate, quat) = track_config.get_transform_by_meter(init_meters);
             let transform = Transform::from_translation(translate).with_rotation(quat);

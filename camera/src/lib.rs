@@ -321,6 +321,9 @@ pub fn camera_switch_system(mut config: ResMut<CameraConfig>, input: Res<ButtonI
     }
 }
 
+// The ParamSet type cannot be factored into a type alias here: doing so triggers
+// a higher-ranked lifetime error when Bevy converts the system in the plugin.
+#[allow(clippy::type_complexity)]
 pub fn camera_controller_system(
     time: Res<Time>,
     config: Res<CameraConfig>,
@@ -352,7 +355,7 @@ pub fn camera_controller_system(
                         &mut chase, car, car_tf, scale, from, at, dt,
                     ))
                 } else {
-                    let mut tf = car_tf.clone();
+                    let mut tf = *car_tf;
                     tf.translation += tf.rotation.mul_vec3(from);
                     // tf.rotate_local_y(std::f32::consts::PI);
                     tf.look_at(car_tf.translation + tf.rotation.mul_vec3(at), *tf.local_y());
@@ -427,7 +430,7 @@ pub fn camera_controller_system(
             }
         }
 
-        let mut tf = tf.clone();
+        let mut tf = *tf;
         let forward = *tf.forward();
         let right = *tf.right();
         tf.translation += options.velocity.x * dt * right

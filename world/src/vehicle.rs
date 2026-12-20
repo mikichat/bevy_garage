@@ -490,6 +490,7 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
             b.block(PART_TRIM, (-0.70, 0.70), (3.11, 3.19), (-2.10, 0.10));
             b.mirrored_pair(PART_HEADLIGHT, 0.55, 0.87, (0.86, 1.04), (5.70, l));
             b.mirrored_pair(PART_TAILLIGHT, 0.81, 1.09, (0.92, 1.18), (-l, -5.70));
+            #[allow(clippy::approx_constant)]
             b.block(PART_SIGN, (-0.90, 0.90), (2.86, 3.14), (5.68, 5.73));
         }
         VehicleKind::Truck => {
