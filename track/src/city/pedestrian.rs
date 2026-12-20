@@ -16,9 +16,13 @@ const BAND_MARGIN: f32 = 0.5;
 /// Check radius and minimum track distance used by `CityLayout::is_clear`.
 const CLEAR_RADIUS: f32 = 0.5;
 const CLEAR_MIN_DISTANCE: f32 = SIDEWALK_INNER - 0.5;
-/// Lateral range a pedestrian may occupy inside the sidewalk band.
-const BAND_LOW: f32 = SIDEWALK_INNER + BAND_MARGIN;
+/// Lateral range a pedestrian may occupy inside the sidewalk band. The inner
+/// edge stays at least 10.2 m out so pedestrians clear the traffic light poles
+/// standing at 9.5 m from the centerline.
+const BAND_LOW: f32 = 10.2;
 const BAND_HIGH: f32 = SIDEWALK_OUTER - BAND_MARGIN;
+/// Walkability is precomputed at this many sub-steps per slot (2.5 m each).
+pub const WALK_STEPS_PER_SLOT: usize = 4;
 
 // Proportions (meters). Feet at y = 0, top of head at 1.75.
 const HIP_HEIGHT: f32 = 0.84;
@@ -72,15 +76,19 @@ pub struct Pedestrian {
     pub direction: f32,
     /// Pivot entities of the two legs, animated around the hip.
     pub legs: [Entity; 2],
+    /// Body and head children, which carry the walking bob.
+    pub body: Entity,
+    pub head: Entity,
     /// Walk cycle phase in radians.
     pub phase: f32,
 }
 
-/// Marks the hip pivot of a pedestrian leg.
+/// Marks a child entity of a pedestrian that is animated by the walk system.
 #[derive(Component, Debug)]
-pub struct PedestrianLeg;
+pub struct PedestrianPart;
 
-/// Per-slot walkability flags, computed once at startup.
+/// Walkability flags at `WALK_STEPS_PER_SLOT` sub-steps per slot, computed once
+/// at startup. Indexed only in O(1) by the walk system.
 #[derive(Resource, Debug)]
 pub struct WalkableSlots {
     pub left: Vec<bool>,
@@ -89,32 +97,53 @@ pub struct WalkableSlots {
 
 impl WalkableSlots {
     pub fn from_layout(layout: &CityLayout) -> Self {
-        let flags = |slots: &[RoadsideSlot]| {
-            slots
-                .iter()
-                .map(|slot| slot_is_walkable(layout, slot))
-                .collect()
-        };
         Self {
-            left: flags(&layout.left),
-            right: flags(&layout.right),
+            left: side_walkability(layout, &layout.left),
+            right: side_walkability(layout, &layout.right),
         }
     }
 
-    pub fn is_walkable(&self, side: Side, slot: usize) -> bool {
+    fn flags(&self, side: Side) -> &[bool] {
         match side {
-            Side::Left => self.left.get(slot).copied().unwrap_or(false),
-            Side::Right => self.right.get(slot).copied().unwrap_or(false),
+            Side::Left => &self.left,
+            Side::Right => &self.right,
         }
+    }
+
+    /// Number of slots on `side`.
+    pub fn slot_count(&self, side: Side) -> usize {
+        self.flags(side).len() / WALK_STEPS_PER_SLOT
+    }
+
+    /// True when the sidewalk at continuous `slot` stays clear of the track.
+    /// Both ends of the 2.5 m sub-step holding `slot` must be clear, so the
+    /// pedestrian is hidden as soon as it enters a fold.
+    pub fn is_walkable(&self, side: Side, slot: f32) -> bool {
+        let flags = self.flags(side);
+        let len = flags.len();
+        if len == 0 {
+            return false;
+        }
+        let steps = WALK_STEPS_PER_SLOT as f32;
+        let fine = wrap_slot(slot, len / WALK_STEPS_PER_SLOT) * steps;
+        let i = (fine.floor() as usize) % len;
+        let j = (i + 1) % len;
+        flags[i] && flags[j]
     }
 }
 
-/// A slot is walkable when the whole sidewalk band at it stays clear of the track.
-fn slot_is_walkable(layout: &CityLayout, slot: &RoadsideSlot) -> bool {
-    let middle = (SIDEWALK_INNER + SIDEWALK_OUTER) * 0.5;
-    [BAND_LOW, middle, BAND_HIGH]
-        .into_iter()
-        .all(|distance| layout.is_clear(slot.at(distance), CLEAR_RADIUS, CLEAR_MIN_DISTANCE))
+/// Precomputes clearance at every sub-step of one side's sidewalk path.
+fn side_walkability(layout: &CityLayout, slots: &[RoadsideSlot]) -> Vec<bool> {
+    let middle = (BAND_LOW + BAND_HIGH) * 0.5;
+    (0..slots.len() * WALK_STEPS_PER_SLOT)
+        .map(|k| {
+            let slot = k as f32 / WALK_STEPS_PER_SLOT as f32;
+            [BAND_LOW, middle, BAND_HIGH].into_iter().all(|offset| {
+                let (p, _) = sample_slot(slots, slot, offset);
+                layout.is_clear(p, CLEAR_RADIUS, CLEAR_MIN_DISTANCE)
+            })
+        })
+        .collect()
 }
 
 /// Shared mesh handles for all pedestrians.
@@ -216,10 +245,7 @@ fn spawn_pedestrian(
     let (pos, tangent) = sample_slot(slots, slot, lateral_offset);
     let facing = tangent * direction;
     let rotation = Quat::from_rotation_y(facing.x.atan2(facing.z));
-    let hidden = count == 0 || {
-        let index = (wrap_slot(slot, count).floor() as usize).min(count - 1);
-        !walkable.is_walkable(side, index)
-    };
+    let hidden = count == 0 || !walkable.is_walkable(side, slot);
 
     let parent = commands.spawn_empty().id();
     let leg_mesh_offset = -HIP_HEIGHT * 0.5;
@@ -227,7 +253,7 @@ fn spawn_pedestrian(
     for (i, x) in [-LEG_SPACING, LEG_SPACING].into_iter().enumerate() {
         let pivot = commands
             .spawn((
-                PedestrianLeg,
+                PedestrianPart,
                 Transform::from_xyz(x, HIP_HEIGHT, 0.0),
                 Visibility::Inherited,
                 ChildOf(parent),
@@ -241,18 +267,24 @@ fn spawn_pedestrian(
         ));
         legs[i] = pivot;
     }
-    commands.spawn((
-        Mesh3d(meshes.body.clone()),
-        MeshMaterial3d(shirt),
-        Transform::from_xyz(0.0, BODY_CENTER_Y, 0.0),
-        ChildOf(parent),
-    ));
-    commands.spawn((
-        Mesh3d(meshes.head.clone()),
-        MeshMaterial3d(skin),
-        Transform::from_xyz(0.0, HEAD_CENTER_Y, 0.0),
-        ChildOf(parent),
-    ));
+    let body = commands
+        .spawn((
+            PedestrianPart,
+            Mesh3d(meshes.body.clone()),
+            MeshMaterial3d(shirt),
+            Transform::from_xyz(0.0, BODY_CENTER_Y, 0.0),
+            ChildOf(parent),
+        ))
+        .id();
+    let head = commands
+        .spawn((
+            PedestrianPart,
+            Mesh3d(meshes.head.clone()),
+            MeshMaterial3d(skin),
+            Transform::from_xyz(0.0, HEAD_CENTER_Y, 0.0),
+            ChildOf(parent),
+        ))
+        .id();
 
     commands.entity(parent).insert((
         Pedestrian {
@@ -262,6 +294,8 @@ fn spawn_pedestrian(
             speed,
             direction,
             legs,
+            body,
+            head,
             phase,
         },
         Transform::from_translation(pos).with_rotation(rotation),
@@ -278,7 +312,7 @@ pub fn pedestrian_walk_system(
     layout: Res<CityLayout>,
     walkable: Res<WalkableSlots>,
     mut pedestrians: Query<(&mut Pedestrian, &mut Transform, &mut Visibility)>,
-    mut leg_transforms: Query<&mut Transform, (With<PedestrianLeg>, Without<Pedestrian>)>,
+    mut part_transforms: Query<&mut Transform, (With<PedestrianPart>, Without<Pedestrian>)>,
 ) {
     let dt = time.delta_secs();
     if dt <= 0.0 {
@@ -286,8 +320,7 @@ pub fn pedestrian_walk_system(
     }
     for (mut ped, mut transform, mut visibility) in &mut pedestrians {
         let slots = ped.side.slots(&layout);
-        let count = slots.len();
-        if count == 0 {
+        if slots.len() < 2 {
             continue;
         }
         let distance = ped.speed * dt;
@@ -298,29 +331,39 @@ pub fn pedestrian_walk_system(
             ped.direction * distance,
         );
 
-        let index = (wrap_slot(ped.slot, count).floor() as usize).min(count - 1);
-        let (pos, tangent) = sample_slot(slots, ped.slot, ped.lateral_offset);
-        // Hide on slots flagged at startup and wherever the interpolated point
-        // itself is not clear (the track folds near itself at hairpins).
-        let clear = walkable.is_walkable(ped.side, index)
-            && layout.is_clear(pos, CLEAR_RADIUS, CLEAR_MIN_DISTANCE);
-        if !clear {
-            *visibility = Visibility::Hidden;
+        // O(1) lookup of the startup-precomputed sub-step flags.
+        let clear = walkable.is_walkable(ped.side, ped.slot);
+        let hidden = !clear;
+        if hidden != matches!(*visibility, Visibility::Hidden) {
+            *visibility = if hidden {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+        }
+        if hidden {
             continue;
         }
-        *visibility = Visibility::Inherited;
 
+        let (pos, tangent) = sample_slot(slots, ped.slot, ped.lateral_offset);
         let facing = tangent * ped.direction;
-        ped.phase = (ped.phase + distance * LEG_CADENCE) % TAU;
-        let bob = (2.0 * ped.phase).sin() * BODY_BOB;
-        transform.translation = Vec3::new(pos.x, bob, pos.z);
+        // The root stays on the ground; only the upper body bobs.
+        transform.translation = Vec3::new(pos.x, 0.0, pos.z);
         transform.rotation = Quat::from_rotation_y(facing.x.atan2(facing.z));
 
+        ped.phase = (ped.phase + distance * LEG_CADENCE) % TAU;
+        let bob = (2.0 * ped.phase).sin() * BODY_BOB;
+        if let Ok(mut body) = part_transforms.get_mut(ped.body) {
+            body.translation.y = BODY_CENTER_Y + bob;
+        }
+        if let Ok(mut head) = part_transforms.get_mut(ped.head) {
+            head.translation.y = HEAD_CENTER_Y + bob;
+        }
         let swing = ped.phase.sin() * LEG_SWING;
-        if let Ok(mut left) = leg_transforms.get_mut(ped.legs[0]) {
+        if let Ok(mut left) = part_transforms.get_mut(ped.legs[0]) {
             left.rotation = Quat::from_rotation_x(swing);
         }
-        if let Ok(mut right) = leg_transforms.get_mut(ped.legs[1]) {
+        if let Ok(mut right) = part_transforms.get_mut(ped.legs[1]) {
             right.rotation = Quat::from_rotation_x(-swing);
         }
     }
@@ -598,21 +641,41 @@ mod tests {
     fn walkable_flags_follow_is_clear() {
         let layout = layout();
         let walkable = WalkableSlots::from_layout(&layout);
-        assert_eq!(walkable.left.len(), layout.left.len());
-        assert_eq!(walkable.right.len(), layout.right.len());
+        // Pedestrians stay clear of the traffic light poles at 9.5 m and keep
+        // half a metre inside the outer sidewalk edge.
+        assert!(BAND_LOW >= 10.2);
+        assert!(BAND_HIGH <= SIDEWALK_OUTER - 0.5);
         for side in [Side::Left, Side::Right] {
             let slots = side.slots(&layout);
+            let flags = walkable.flags(side);
+            assert_eq!(walkable.slot_count(side), slots.len());
+            assert_eq!(flags.len(), slots.len() * WALK_STEPS_PER_SLOT);
+            let middle = (BAND_LOW + BAND_HIGH) * 0.5;
             let mut clear_count = 0;
-            for (i, slot) in slots.iter().enumerate() {
-                let expected = [BAND_LOW, 11.0, BAND_HIGH]
-                    .into_iter()
-                    .all(|d| layout.is_clear(slot.at(d), CLEAR_RADIUS, CLEAR_MIN_DISTANCE));
-                assert_eq!(walkable.is_walkable(side, i), expected);
+            for k in 0..flags.len() {
+                let slot = k as f32 / WALK_STEPS_PER_SLOT as f32;
+                let expected = [BAND_LOW, middle, BAND_HIGH].into_iter().all(|offset| {
+                    let (p, _) = sample_slot(slots, slot, offset);
+                    layout.is_clear(p, CLEAR_RADIUS, CLEAR_MIN_DISTANCE)
+                });
+                assert_eq!(flags[k], expected, "{side:?} sub-step {k}");
+                // The lookup requires both ends of the containing sub-step.
+                let next = flags[(k + 1) % flags.len()];
+                for f in [0.0, 0.5, 0.99] {
+                    let s = slot + f / WALK_STEPS_PER_SLOT as f32;
+                    assert_eq!(walkable.is_walkable(side, s), expected && next);
+                    assert_eq!(
+                        walkable.is_walkable(side, s + slots.len() as f32),
+                        expected && next
+                    );
+                }
                 if expected {
                     clear_count += 1;
                 }
             }
             assert!(clear_count > 0);
         }
+        // The track folds near itself, so some sub-steps are blocked.
+        assert!(walkable.left.iter().chain(&walkable.right).any(|&c| !c));
     }
 }
