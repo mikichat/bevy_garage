@@ -2,6 +2,7 @@
 use bevy::prelude::*;
 use bevy_garage_car::{Car, CarWheels, Player, CAR_TRAINING_GROUP, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
+use std::f32::consts::TAU;
 
 use crate::{chunk_of, ChunkMember, HijackRequest, NpcCar, VehicleKind, ENTER_RANGE};
 
@@ -27,11 +28,36 @@ const CHARACTER_CENTER_HEIGHT: f32 = CHARACTER_HALF_HEIGHT + CHARACTER_RADIUS;
 /// Ground surface height (the road graph lies on y = 0).
 const GROUND_Y: f32 = 0.0;
 
-// Character mesh proportions relative to the capsule center.
-const BODY_MESH_LENGTH: f32 = 1.0;
-const BODY_MESH_Y: f32 = -0.1;
-const HEAD_RADIUS: f32 = 0.2;
-const HEAD_MESH_Y: f32 = 0.68;
+// Humanoid visual layout relative to the character root (capsule center, feet at -0.9 m).
+const HEAD_RADIUS: f32 = 0.14;
+/// Head center relative to the upper-body pivot.
+const HEAD_CENTER_Y: f32 = 0.64;
+const UPPER_BODY_PIVOT_Y: f32 = 0.11;
+const TORSO_CENTER_Y: f32 = 0.25;
+const PELVIS_CENTER_Y: f32 = 0.03;
+const SHOULDER_X: f32 = 0.255;
+const SHOULDER_Y: f32 = 0.43;
+const UPPER_ARM_LENGTH: f32 = 0.30;
+const HIP_X: f32 = 0.10;
+const HIP_PIVOT_Y: f32 = -0.05;
+
+// Gait parameters: walking uses small amplitudes, running larger ones.
+const STRIDE_WALK: f32 = 1.35;
+const STRIDE_RUN: f32 = 1.9;
+const LEG_SWING_WALK: f32 = 0.42;
+const LEG_SWING_RUN: f32 = 0.85;
+const ARM_SWING_WALK: f32 = 0.32;
+const ARM_SWING_RUN: f32 = 0.75;
+const ELBOW_BEND_WALK: f32 = 0.12;
+const ELBOW_BEND_RUN: f32 = 1.05;
+const TORSO_LEAN_WALK: f32 = 0.03;
+const TORSO_LEAN_RUN: f32 = 0.2;
+const BOB_WALK: f32 = 0.025;
+const BOB_RUN: f32 = 0.06;
+/// 1/s rate at which the gait amplitude blends in or out.
+const GAIT_BLEND_RATE: f32 = 12.0;
+/// Horizontal speed (m/s) below which the character counts as standing still.
+const MIN_MOVE_SPEED: f32 = 0.05;
 
 /// Marks the on-foot character entity.
 #[derive(Component)]
@@ -44,6 +70,104 @@ pub struct FootMotion {
     pub vertical_velocity: f32,
 }
 
+/// Gait state of the on-foot humanoid. `phase` advances with actual horizontal
+/// movement; `blend` fades the swing in and out and `run_blend` blends walk to run.
+#[derive(Component, Debug)]
+pub struct FootAnimation {
+    pub phase: f32,
+    pub blend: f32,
+    pub run_blend: f32,
+    /// Character root position at the last animation update.
+    pub last_position: Vec3,
+}
+
+impl FootAnimation {
+    pub fn new(position: Vec3) -> Self {
+        Self {
+            phase: 0.0,
+            blend: 0.0,
+            run_blend: 0.0,
+            last_position: position,
+        }
+    }
+}
+
+/// Marks visual child parts that the gait animation rotates or bobs.
+#[derive(Component)]
+pub struct FootPart;
+
+/// Entity handles for the animated humanoid hierarchy, stored on the character root.
+#[derive(Component, Debug)]
+pub struct FootRig {
+    visual_root: Entity,
+    upper_body: Entity,
+    left_leg: Entity,
+    right_leg: Entity,
+    left_arm: Entity,
+    right_arm: Entity,
+    left_elbow: Entity,
+    right_elbow: Entity,
+}
+
+/// Limb angles and upper-body bob for one frame of the gait.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FootPose {
+    left_leg: f32,
+    right_leg: f32,
+    left_arm: f32,
+    right_arm: f32,
+    elbow_bend: f32,
+    torso_lean: f32,
+    bob: f32,
+}
+
+/// Advances `phase` by the distance actually moved horizontally and eases the
+/// gait blend toward walking, running or rest.
+fn advance_foot_animation(anim: &mut FootAnimation, moved: f32, running: bool, dt: f32) {
+    if dt <= 0.0 {
+        return;
+    }
+    let speed = moved / dt;
+    let moving = speed > MIN_MOVE_SPEED;
+    let blend_target = if moving { 1.0 } else { 0.0 };
+    let run_target = if moving && running { 1.0 } else { 0.0 };
+    let ease = (dt * GAIT_BLEND_RATE).min(1.0);
+    anim.blend += (blend_target - anim.blend) * ease;
+    anim.run_blend += (run_target - anim.run_blend) * ease;
+    if moving {
+        let stride = STRIDE_WALK + (STRIDE_RUN - STRIDE_WALK) * anim.run_blend;
+        anim.phase = (anim.phase + moved * TAU / stride).rem_euclid(TAU);
+    } else if anim.blend < 1e-3 {
+        // Fully settled at rest: snap so the base pose is exact.
+        anim.blend = 0.0;
+        anim.run_blend = 0.0;
+    }
+}
+
+/// Computes limb angles and upper-body bob from the current gait state.
+fn foot_pose(anim: &FootAnimation) -> FootPose {
+    if anim.blend <= 0.0 {
+        return FootPose::default();
+    }
+    let swing = anim.phase.sin();
+    let leg_amp = LEG_SWING_WALK + (LEG_SWING_RUN - LEG_SWING_WALK) * anim.run_blend;
+    let arm_amp = ARM_SWING_WALK + (ARM_SWING_RUN - ARM_SWING_WALK) * anim.run_blend;
+    let elbow = ELBOW_BEND_WALK + (ELBOW_BEND_RUN - ELBOW_BEND_WALK) * anim.run_blend;
+    let lean = TORSO_LEAN_WALK + (TORSO_LEAN_RUN - TORSO_LEAN_WALK) * anim.run_blend;
+    let bob_amp = BOB_WALK + (BOB_RUN - BOB_WALK) * anim.run_blend;
+    let leg = swing * leg_amp * anim.blend;
+    let arm = swing * arm_amp * anim.blend;
+    FootPose {
+        left_leg: leg,
+        right_leg: -leg,
+        left_arm: -arm,
+        right_arm: arm,
+        elbow_bend: -elbow * anim.blend,
+        torso_lean: lean * anim.blend,
+        bob: bob_amp * anim.blend * 0.5 * (1.0 + (2.0 * anim.phase).cos()),
+    }
+}
+
 /// Marks the car left behind by an exited player, remembering its wheel
 /// entities so the parking helper can stop their spin while the player walks.
 #[derive(Component)]
@@ -53,10 +177,51 @@ pub struct ParkedCar {
 
 /// Mesh and material handles shared by every on-foot character spawn.
 pub struct FootAssets {
-    body_mesh: Handle<Mesh>,
+    torso_mesh: Handle<Mesh>,
+    pelvis_mesh: Handle<Mesh>,
     head_mesh: Handle<Mesh>,
-    body_material: Handle<StandardMaterial>,
-    head_material: Handle<StandardMaterial>,
+    hair_mesh: Handle<Mesh>,
+    upper_arm_mesh: Handle<Mesh>,
+    lower_arm_mesh: Handle<Mesh>,
+    hand_mesh: Handle<Mesh>,
+    thigh_mesh: Handle<Mesh>,
+    shin_mesh: Handle<Mesh>,
+    shoe_mesh: Handle<Mesh>,
+    skin_material: Handle<StandardMaterial>,
+    hair_material: Handle<StandardMaterial>,
+    jacket_material: Handle<StandardMaterial>,
+    pants_material: Handle<StandardMaterial>,
+    shoe_material: Handle<StandardMaterial>,
+}
+
+impl FootAssets {
+    fn build(meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>) -> Self {
+        let mat = |materials: &mut Assets<StandardMaterial>, hex: &str, roughness: f32| {
+            materials.add(StandardMaterial {
+                base_color: Srgba::hex(hex).unwrap().into(),
+                perceptual_roughness: roughness,
+                ..default()
+            })
+        };
+        Self {
+            torso_mesh: meshes.add(Cuboid::new(0.40, 0.50, 0.24)),
+            pelvis_mesh: meshes.add(Cuboid::new(0.36, 0.18, 0.23)),
+            head_mesh: meshes.add(Sphere::new(HEAD_RADIUS)),
+            hair_mesh: meshes.add(Sphere::new(HEAD_RADIUS + 0.012)),
+            upper_arm_mesh: meshes.add(Cuboid::new(0.11, UPPER_ARM_LENGTH, 0.12)),
+            lower_arm_mesh: meshes.add(Cuboid::new(0.095, 0.26, 0.105)),
+            hand_mesh: meshes.add(Sphere::new(0.055)),
+            thigh_mesh: meshes.add(Cuboid::new(0.15, 0.40, 0.17)),
+            shin_mesh: meshes.add(Cuboid::new(0.12, 0.38, 0.13)),
+            shoe_mesh: meshes.add(Cuboid::new(0.13, 0.08, 0.25)),
+            // Player palette chosen to differ from the NPC pedestrian colors.
+            skin_material: mat(materials, "f1c27d", 0.75),
+            hair_material: mat(materials, "2b1b12", 0.85),
+            jacket_material: mat(materials, "d81b60", 0.7),
+            pants_material: mat(materials, "1b1f2a", 0.85),
+            shoe_material: mat(materials, "f5f5f5", 0.7),
+        }
+    }
 }
 
 /// Yaw angle from the local +Z forward direction of `rotation`, in radians.
@@ -75,18 +240,51 @@ fn exit_transform(car_tf: &Transform, ground_y: f32) -> Transform {
     Transform::from_translation(translation).with_rotation(rotation)
 }
 
-/// Index of the nearest candidate within `max_distance`, measured horizontally
-/// (x/z) so a car on a slope or a character of different height still matches.
-fn nearest_car_within(origin: Vec3, positions: &[Vec3], max_distance: f32) -> Option<usize> {
-    positions
+/// Horizontal distance from `origin` to the rotated body rectangle of a vehicle
+/// with the given kind. `transform.translation` is the vehicle center.
+pub(crate) fn vehicle_body_distance(origin: Vec3, transform: &Transform, kind: VehicleKind) -> f32 {
+    let dims = kind.dims();
+    let rel = origin - transform.translation;
+    let rel = Vec3::new(rel.x, 0.0, rel.z);
+    let yaw = forward_yaw(&transform.rotation);
+    let local = Quat::from_rotation_y(-yaw) * rel;
+    let half_width = dims.width * 0.5;
+    let half_length = dims.length * 0.5;
+    let outside_x = (local.x.abs() - half_width).max(0.0);
+    let outside_z = (local.z.abs() - half_length).max(0.0);
+    (outside_x * outside_x + outside_z * outside_z).sqrt()
+}
+
+/// Horizontal entry distance: body rectangle when the vehicle has a kind,
+/// center point otherwise.
+pub(crate) fn vehicle_entry_distance(
+    origin: Vec3,
+    transform: &Transform,
+    kind: Option<VehicleKind>,
+) -> f32 {
+    match kind {
+        Some(kind) => vehicle_body_distance(origin, transform, kind),
+        None => {
+            let delta = origin - transform.translation;
+            Vec2::new(delta.x, delta.z).length()
+        }
+    }
+}
+
+/// Nearest candidate within `range` as `(index, horizontal distance)`.
+fn nearest_candidate(
+    origin: Vec3,
+    candidates: &[(Transform, Option<VehicleKind>)],
+    range: f32,
+) -> Option<(usize, f32)> {
+    candidates
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| {
-            let distance = origin.xz().distance(p.xz());
-            (distance <= max_distance).then_some((i, distance))
+        .filter_map(|(i, (transform, kind))| {
+            let distance = vehicle_entry_distance(origin, transform, *kind);
+            (distance <= range).then_some((i, distance))
         })
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(i, _)| i)
 }
 
 /// Which entity F targets while on foot: an index into the physical-car list
@@ -98,22 +296,27 @@ enum EntryTarget {
 }
 
 /// Picks the nearest candidate within `range` across physical cars and NPC
-/// cars, measured horizontally (x/z). A physical car wins a distance tie.
-fn choose_entry(origin: Vec3, cars: &[Vec3], npcs: &[Vec3], range: f32) -> Option<EntryTarget> {
-    let nearest_car = nearest_car_within(origin, cars, range);
-    let nearest_npc = nearest_car_within(origin, npcs, range);
+/// cars, measured horizontally (x/z); a vehicle kind measures to the body
+/// rectangle and a missing kind falls back to the center. A physical car wins a
+/// distance tie.
+fn choose_entry(
+    origin: Vec3,
+    cars: &[(Transform, Option<VehicleKind>)],
+    npcs: &[(Transform, Option<VehicleKind>)],
+    range: f32,
+) -> Option<EntryTarget> {
+    let nearest_car = nearest_candidate(origin, cars, range);
+    let nearest_npc = nearest_candidate(origin, npcs, range);
     match (nearest_car, nearest_npc) {
-        (Some(car), Some(npc)) => {
-            let car_distance = origin.xz().distance(cars[car].xz());
-            let npc_distance = origin.xz().distance(npcs[npc].xz());
+        (Some((car, car_distance)), Some((npc, npc_distance))) => {
             if car_distance <= npc_distance {
                 Some(EntryTarget::Car(car))
             } else {
                 Some(EntryTarget::Npc(npc))
             }
         }
-        (Some(car), None) => Some(EntryTarget::Car(car)),
-        (None, Some(npc)) => Some(EntryTarget::Npc(npc)),
+        (Some((car, _)), None) => Some(EntryTarget::Car(car)),
+        (None, Some((npc, _))) => Some(EntryTarget::Npc(npc)),
         (None, None) => None,
     }
 }
@@ -204,6 +407,7 @@ pub fn enter_exit_car_system(
         Option<&Player>,
         Option<&CarWheels>,
         Option<&ParkedCar>,
+        Option<&VehicleKind>,
     )>,
     npcs: Query<(Entity, &Transform, &NpcCar, Option<&VehicleKind>), Without<Car>>,
     mut velocities: Query<&mut Velocity>,
@@ -224,30 +428,45 @@ pub fn enter_exit_car_system(
         if !f_pressed {
             return;
         }
-        let mut candidates: Vec<(Entity, Vec3, bool, Option<[Entity; 4]>)> = Vec::new();
-        for (entity, tf, _car, _player, wheels, parked) in cars.iter_mut() {
+        let mut candidates: Vec<(
+            Entity,
+            Transform,
+            Option<VehicleKind>,
+            bool,
+            Option<[Entity; 4]>,
+        )> = Vec::new();
+        for (entity, tf, _car, _player, wheels, parked, kind) in cars.iter_mut() {
             candidates.push((
                 entity,
-                tf.translation,
+                *tf,
+                kind.copied(),
                 parked.is_some(),
                 wheels.map(|w| w.entities),
             ));
         }
-        let positions: Vec<Vec3> = candidates.iter().map(|(_, pos, _, _)| *pos).collect();
+        let car_entries: Vec<(Transform, Option<VehicleKind>)> = candidates
+            .iter()
+            .map(|(_, tf, kind, _, _)| (*tf, *kind))
+            .collect();
         let npc_candidates: Vec<(Entity, Transform, f32, VehicleKind)> = npcs
             .iter()
             .map(|(entity, tf, npc, kind)| {
-                (entity, *tf, npc.speed, kind.copied().unwrap_or(VehicleKind::Sedan))
+                (
+                    entity,
+                    *tf,
+                    npc.speed,
+                    kind.copied().unwrap_or(VehicleKind::Sedan),
+                )
             })
             .collect();
-        let npc_positions: Vec<Vec3> = npc_candidates
+        let npc_entries: Vec<(Transform, Option<VehicleKind>)> = npc_candidates
             .iter()
-            .map(|(_, tf, _, _)| tf.translation)
+            .map(|(_, tf, _, kind)| (*tf, Some(*kind)))
             .collect();
         let Some(target) = choose_entry(
             character_tf.translation,
-            &positions,
-            &npc_positions,
+            &car_entries,
+            &npc_entries,
             ENTER_RANGE,
         ) else {
             return;
@@ -266,7 +485,7 @@ pub fn enter_exit_car_system(
                 return;
             }
         };
-        let (car_entity, _, was_parked, wheels) = candidates[index];
+        let (car_entity, _, _, was_parked, wheels) = candidates[index];
         commands.entity(car_entity).insert(Player);
         if was_parked {
             commands.entity(car_entity).remove::<LockedAxes>();
@@ -279,7 +498,7 @@ pub fn enter_exit_car_system(
             }
         }
         commands.entity(character_entity).despawn();
-        if let Ok((_, _, mut car, _, _, _)) = cars.get_mut(car_entity) {
+        if let Ok((_, _, mut car, _, _, _, _)) = cars.get_mut(car_entity) {
             // Start driving from neutral controls.
             car.gas = 0.;
             car.brake = 0.;
@@ -295,7 +514,7 @@ pub fn enter_exit_car_system(
     }
     let in_car = {
         let mut found = None;
-        for (entity, tf, _car, player, wheels, _parked) in cars.iter_mut() {
+        for (entity, tf, _car, player, wheels, _parked, _kind) in cars.iter_mut() {
             if player.is_some() {
                 found = Some((entity, *tf, wheels.map(|w| w.entities)));
                 break;
@@ -330,7 +549,7 @@ pub fn enter_exit_car_system(
             commands.entity(wheel).insert(ChunkMember(car_chunk));
         }
     }
-    if let Ok((_, _, mut car, _, _, _)) = cars.get_mut(car_entity) {
+    if let Ok((_, _, mut car, _, _, _, _)) = cars.get_mut(car_entity) {
         // Leave the pedals neutral while the player is on foot so the car gets
         // neither engine nor brake torque.
         car.gas = 0.;
@@ -340,20 +559,7 @@ pub fn enter_exit_car_system(
     stop_parked_car(&mut velocities, car_entity, wheels);
 
     if assets.is_none() {
-        *assets = Some(FootAssets {
-            body_mesh: meshes.add(Capsule3d::new(CHARACTER_RADIUS, BODY_MESH_LENGTH)),
-            head_mesh: meshes.add(Sphere::new(HEAD_RADIUS)),
-            body_material: materials.add(StandardMaterial {
-                base_color: Srgba::hex("2f6fde").unwrap().into(),
-                perceptual_roughness: 0.8,
-                ..default()
-            }),
-            head_material: materials.add(StandardMaterial {
-                base_color: Srgba::hex("f1c27d").unwrap().into(),
-                perceptual_roughness: 0.8,
-                ..default()
-            }),
-        });
+        *assets = Some(FootAssets::build(&mut meshes, &mut materials));
     }
     let foot_assets = assets.as_ref().unwrap();
     let transform = exit_transform(&car_tf, GROUND_Y);
@@ -364,6 +570,7 @@ pub fn enter_exit_car_system(
             Player,
             FootCharacter,
             FootMotion::default(),
+            FootAnimation::new(transform.translation),
             transform,
             Visibility::Inherited,
             RigidBody::KinematicPositionBased,
@@ -380,23 +587,235 @@ pub fn enter_exit_car_system(
             },
         ))
         .id();
-    commands.spawn((
-        Mesh3d(foot_assets.body_mesh.clone()),
-        MeshMaterial3d(foot_assets.body_material.clone()),
-        Transform::from_xyz(0., BODY_MESH_Y, 0.),
-        Visibility::Inherited,
-        ChildOf(character),
-    ));
-    commands.spawn((
-        Mesh3d(foot_assets.head_mesh.clone()),
-        MeshMaterial3d(foot_assets.head_material.clone()),
-        Transform::from_xyz(0., HEAD_MESH_Y, 0.),
-        Visibility::Inherited,
-        ChildOf(character),
-    ));
+    let rig = spawn_foot_visuals(&mut commands, foot_assets, character);
+    commands.entity(character).insert(rig);
 }
 
-/// Moves the on-foot character with tank controls and applies gravity.
+/// Spawns an invisible pivot marker child that the gait animation moves.
+fn spawn_foot_pivot(commands: &mut Commands, parent: Entity, translation: Vec3) -> Entity {
+    commands
+        .spawn((
+            FootPart,
+            Transform::from_translation(translation),
+            Visibility::Inherited,
+            ChildOf(parent),
+        ))
+        .id()
+}
+
+/// Spawns a static mesh child of a foot pivot.
+fn spawn_foot_mesh(
+    commands: &mut Commands,
+    parent: Entity,
+    mesh: &Handle<Mesh>,
+    material: &Handle<StandardMaterial>,
+    transform: Transform,
+) -> Entity {
+    commands
+        .spawn((
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(material.clone()),
+            transform,
+            Visibility::Inherited,
+            ChildOf(parent),
+        ))
+        .id()
+}
+
+/// Builds one leg: hip pivot with thigh, shin and shoe children.
+fn spawn_foot_leg(
+    commands: &mut Commands,
+    visual_root: Entity,
+    assets: &FootAssets,
+    x: f32,
+) -> Entity {
+    let hip = spawn_foot_pivot(commands, visual_root, Vec3::new(x, HIP_PIVOT_Y, 0.0));
+    spawn_foot_mesh(
+        commands,
+        hip,
+        &assets.thigh_mesh,
+        &assets.pants_material,
+        Transform::from_xyz(0.0, -0.20, 0.0),
+    );
+    spawn_foot_mesh(
+        commands,
+        hip,
+        &assets.shin_mesh,
+        &assets.pants_material,
+        Transform::from_xyz(0.0, -0.61, 0.0),
+    );
+    spawn_foot_mesh(
+        commands,
+        hip,
+        &assets.shoe_mesh,
+        &assets.shoe_material,
+        Transform::from_xyz(0.0, -0.86, 0.04),
+    );
+    hip
+}
+
+/// Builds one arm: shoulder pivot with upper arm and an elbow pivot holding the
+/// lower arm and hand.
+fn spawn_foot_arm(
+    commands: &mut Commands,
+    upper_body: Entity,
+    assets: &FootAssets,
+    x: f32,
+) -> (Entity, Entity) {
+    let shoulder = spawn_foot_pivot(commands, upper_body, Vec3::new(x, SHOULDER_Y, 0.0));
+    spawn_foot_mesh(
+        commands,
+        shoulder,
+        &assets.upper_arm_mesh,
+        &assets.jacket_material,
+        Transform::from_xyz(0.0, -UPPER_ARM_LENGTH * 0.5, 0.0),
+    );
+    let elbow = spawn_foot_pivot(commands, shoulder, Vec3::new(0.0, -UPPER_ARM_LENGTH, 0.0));
+    spawn_foot_mesh(
+        commands,
+        elbow,
+        &assets.lower_arm_mesh,
+        &assets.jacket_material,
+        Transform::from_xyz(0.0, -0.13, 0.0),
+    );
+    spawn_foot_mesh(
+        commands,
+        elbow,
+        &assets.hand_mesh,
+        &assets.skin_material,
+        Transform::from_xyz(0.0, -0.28, 0.0),
+    );
+    (shoulder, elbow)
+}
+
+/// Builds the humanoid visual hierarchy under the character root and returns
+/// its animated pivot handles. The feet sit at local y = -0.9 m and the hair
+/// tops out near +0.9 m, so the figure is about 1.8 m tall.
+fn spawn_foot_visuals(commands: &mut Commands, assets: &FootAssets, character: Entity) -> FootRig {
+    let visual_root = spawn_foot_pivot(commands, character, Vec3::ZERO);
+    spawn_foot_mesh(
+        commands,
+        visual_root,
+        &assets.pelvis_mesh,
+        &assets.pants_material,
+        Transform::from_xyz(0.0, PELVIS_CENTER_Y, 0.0),
+    );
+    let left_leg = spawn_foot_leg(commands, visual_root, assets, HIP_X);
+    let right_leg = spawn_foot_leg(commands, visual_root, assets, -HIP_X);
+    let upper_body = spawn_foot_pivot(
+        commands,
+        visual_root,
+        Vec3::new(0.0, UPPER_BODY_PIVOT_Y, 0.0),
+    );
+    spawn_foot_mesh(
+        commands,
+        upper_body,
+        &assets.torso_mesh,
+        &assets.jacket_material,
+        Transform::from_xyz(0.0, TORSO_CENTER_Y, 0.0),
+    );
+    spawn_foot_mesh(
+        commands,
+        upper_body,
+        &assets.head_mesh,
+        &assets.skin_material,
+        Transform::from_xyz(0.0, HEAD_CENTER_Y, 0.0),
+    );
+    spawn_foot_mesh(
+        commands,
+        upper_body,
+        &assets.hair_mesh,
+        &assets.hair_material,
+        Transform::from_xyz(0.0, HEAD_CENTER_Y + 0.065, -0.01)
+            .with_scale(Vec3::new(1.03, 0.72, 1.03)),
+    );
+    let (left_arm, left_elbow) = spawn_foot_arm(commands, upper_body, assets, SHOULDER_X);
+    let (right_arm, right_elbow) = spawn_foot_arm(commands, upper_body, assets, -SHOULDER_X);
+    FootRig {
+        visual_root,
+        upper_body,
+        left_leg,
+        right_leg,
+        left_arm,
+        right_arm,
+        left_elbow,
+        right_elbow,
+    }
+}
+
+/// Writes one animated pivot's translation and rotation.
+fn set_foot_part(
+    parts: &mut Query<&mut Transform, (With<FootPart>, Without<Player>)>,
+    entity: Entity,
+    translation: Vec3,
+    rotation: Quat,
+) {
+    if let Ok(mut transform) = parts.get_mut(entity) {
+        transform.translation = translation;
+        transform.rotation = rotation;
+    }
+}
+
+/// Applies the computed gait pose to the humanoid pivots. With the default
+/// pose every pivot returns to its rest transform.
+fn apply_foot_pose(
+    rig: &FootRig,
+    parts: &mut Query<&mut Transform, (With<FootPart>, Without<Player>)>,
+    pose: FootPose,
+) {
+    set_foot_part(
+        parts,
+        rig.visual_root,
+        Vec3::new(0.0, pose.bob, 0.0),
+        Quat::IDENTITY,
+    );
+    set_foot_part(
+        parts,
+        rig.upper_body,
+        Vec3::new(0.0, UPPER_BODY_PIVOT_Y, 0.0),
+        Quat::from_rotation_x(pose.torso_lean),
+    );
+    set_foot_part(
+        parts,
+        rig.left_leg,
+        Vec3::new(HIP_X, HIP_PIVOT_Y, 0.0),
+        Quat::from_rotation_x(pose.left_leg),
+    );
+    set_foot_part(
+        parts,
+        rig.right_leg,
+        Vec3::new(-HIP_X, HIP_PIVOT_Y, 0.0),
+        Quat::from_rotation_x(pose.right_leg),
+    );
+    set_foot_part(
+        parts,
+        rig.left_arm,
+        Vec3::new(SHOULDER_X, SHOULDER_Y, 0.0),
+        Quat::from_rotation_x(pose.left_arm),
+    );
+    set_foot_part(
+        parts,
+        rig.right_arm,
+        Vec3::new(-SHOULDER_X, SHOULDER_Y, 0.0),
+        Quat::from_rotation_x(pose.right_arm),
+    );
+    let elbow_tf = Vec3::new(0.0, -UPPER_ARM_LENGTH, 0.0);
+    set_foot_part(
+        parts,
+        rig.left_elbow,
+        elbow_tf,
+        Quat::from_rotation_x(pose.elbow_bend),
+    );
+    set_foot_part(
+        parts,
+        rig.right_elbow,
+        elbow_tf,
+        Quat::from_rotation_x(pose.elbow_bend),
+    );
+}
+
+/// Moves the on-foot character with tank controls, applies gravity, and drives
+/// the humanoid gait from the distance actually moved horizontally.
 /// Only runs while a character entity carries the `Player` marker.
 pub fn player_on_foot_system(
     time: Res<Time>,
@@ -406,16 +825,19 @@ pub fn player_on_foot_system(
             &mut Transform,
             &mut KinematicCharacterController,
             &mut FootMotion,
+            &mut FootAnimation,
+            Option<&FootRig>,
             Option<&KinematicCharacterControllerOutput>,
         ),
         (With<Player>, With<FootCharacter>),
     >,
+    mut parts: Query<&mut Transform, (With<FootPart>, Without<Player>)>,
 ) {
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;
     }
-    for (mut transform, mut controller, mut motion, output) in &mut characters {
+    for (mut transform, mut controller, mut motion, mut animation, rig, output) in &mut characters {
         let forward_input = key_axis(
             &input,
             KeyCode::KeyW,
@@ -431,6 +853,20 @@ pub fn player_on_foot_system(
             KeyCode::ArrowRight,
         );
         let running = input.pressed(KeyCode::ShiftLeft) || input.pressed(KeyCode::ShiftRight);
+
+        // Gait animation follows actual horizontal displacement since the last frame.
+        let current = transform.translation;
+        let moved = Vec2::new(
+            current.x - animation.last_position.x,
+            current.z - animation.last_position.z,
+        )
+        .length();
+        animation.last_position = current;
+        advance_foot_animation(&mut animation, moved, running, dt);
+        if let Some(rig) = rig {
+            apply_foot_pose(rig, &mut parts, foot_pose(&animation));
+        }
+
         let (new_yaw, planar) = foot_step(
             forward_yaw(&transform.rotation),
             forward_input,
@@ -454,6 +890,7 @@ pub fn player_on_foot_system(
 mod tests {
     use super::*;
     use std::f32::consts::PI;
+    use std::time::Duration;
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-4
@@ -464,31 +901,71 @@ mod tests {
     }
 
     #[test]
-    fn nearest_car_within_picks_closest_inside_range() {
-        let positions = [
-            Vec3::new(3., 0., 0.),
-            Vec3::new(1., 0., 0.),
-            Vec3::new(5., 0., 0.),
+    fn nearest_candidate_picks_closest_inside_range() {
+        let candidates = [
+            (Transform::from_xyz(3., 0., 0.), None),
+            (Transform::from_xyz(1., 0., 0.), None),
+            (Transform::from_xyz(5., 0., 0.), None),
         ];
         assert_eq!(
-            nearest_car_within(Vec3::ZERO, &positions, ENTER_RANGE),
-            Some(1)
+            nearest_candidate(Vec3::ZERO, &candidates, ENTER_RANGE),
+            Some((1, 1.0))
         );
     }
 
     #[test]
-    fn nearest_car_within_uses_horizontal_range_inclusive() {
+    fn nearest_candidate_uses_horizontal_range_inclusive() {
         // The y difference (0.9 vs 100) must not matter.
-        let positions = [Vec3::new(0., 100., 4.)];
+        let candidates = [(Transform::from_xyz(0., 100., 4.), None)];
         assert_eq!(
-            nearest_car_within(Vec3::new(0., 0.9, 0.), &positions, ENTER_RANGE),
-            Some(0)
+            nearest_candidate(Vec3::new(0., 0.9, 0.), &candidates, ENTER_RANGE),
+            Some((0, 4.0))
         );
+        let too_far = [(Transform::from_xyz(4.001, 0., 0.), None)];
+        assert_eq!(nearest_candidate(Vec3::ZERO, &too_far, ENTER_RANGE), None);
+        assert_eq!(nearest_candidate(Vec3::ZERO, &[], ENTER_RANGE), None);
+    }
+
+    #[test]
+    fn vehicle_body_distance_uses_dimensions_and_yaw() {
+        let bus = Transform::IDENTITY;
+        // Bus is 11.5 m long (+Z) and 2.5 m wide (+X).
+        assert!(approx(
+            vehicle_body_distance(Vec3::new(0., 0.9, 6.), &bus, VehicleKind::Bus),
+            0.25
+        ));
+        assert!(approx(
+            vehicle_body_distance(Vec3::new(5., 0.9, 0.), &bus, VehicleKind::Bus),
+            3.75
+        ));
+        assert!(approx(
+            vehicle_body_distance(Vec3::new(6.25, 0.9, 0.), &bus, VehicleKind::Bus),
+            5.0
+        ));
+        // A point above the roof projects onto the rectangle: distance zero.
         assert_eq!(
-            nearest_car_within(Vec3::ZERO, &[Vec3::new(4.001, 0., 0.)], ENTER_RANGE),
-            None
+            vehicle_body_distance(Vec3::new(0., 50., 1.), &bus, VehicleKind::Bus),
+            0.0
         );
-        assert_eq!(nearest_car_within(Vec3::ZERO, &[], ENTER_RANGE), None);
+        // Yawed 90 degrees the bus extends along world X instead of Z.
+        let yawed = Transform::from_rotation(Quat::from_rotation_y(PI / 2.));
+        assert!(approx(
+            vehicle_body_distance(Vec3::new(6., 0.9, 0.), &yawed, VehicleKind::Bus),
+            0.25
+        ));
+        assert!(approx(
+            vehicle_body_distance(Vec3::new(0., 0.9, 6.), &yawed, VehicleKind::Bus),
+            6. - 1.25
+        ));
+        // Without a kind the entry distance falls back to the center.
+        assert!(approx(
+            vehicle_entry_distance(Vec3::new(0., 0.9, 6.), &bus, None),
+            6.0
+        ));
+        assert!(approx(
+            vehicle_entry_distance(Vec3::new(0., 0.9, 6.), &bus, Some(VehicleKind::Bus)),
+            0.25
+        ));
     }
 
     #[test]
@@ -940,37 +1417,83 @@ mod tests {
 
     #[test]
     fn choose_entry_picks_npc_only_when_in_range() {
-        let npcs = [Vec3::new(0., 0., 3.)];
+        let sedan = || Some(VehicleKind::Sedan);
+        let npcs = [(Transform::from_xyz(0., 0., 3.), sedan())];
         assert_eq!(
             choose_entry(Vec3::ZERO, &[], &npcs, ENTER_RANGE),
             Some(EntryTarget::Npc(0))
         );
-        // Out of range on the x/z plane (y is ignored), or nothing at all.
-        assert_eq!(
-            choose_entry(Vec3::ZERO, &[], &[Vec3::new(4.001, 0., 0.)], ENTER_RANGE),
-            None
-        );
+        // Sedan half length is 2.3 m, so its bumper at 2.3 + ENTER_RANGE + 0.001 is out of range.
+        let far = [(
+            Transform::from_xyz(0., 0., 2.3 + ENTER_RANGE + 0.001),
+            sedan(),
+        )];
+        assert_eq!(choose_entry(Vec3::ZERO, &[], &far, ENTER_RANGE), None);
         assert_eq!(choose_entry(Vec3::ZERO, &[], &[], ENTER_RANGE), None);
+        // Y is ignored: the origin at y = 100 is still inside the sedan's footprint.
+        let elevated = [(Transform::from_xyz(0., 100., 0.), sedan())];
         assert_eq!(
-            choose_entry(
-                Vec3::new(0., 100., 0.),
-                &[],
-                &[Vec3::new(4., 0., 0.)],
-                ENTER_RANGE
-            ),
+            choose_entry(Vec3::new(0., 0.9, 0.), &[], &elevated, ENTER_RANGE),
             Some(EntryTarget::Npc(0))
         );
     }
 
     #[test]
     fn choose_entry_picks_car_only_when_in_range() {
-        let cars = [Vec3::new(2., 0., 0.)];
+        // A physical car without a kind keeps the old center-distance rule.
+        let cars = [(Transform::from_xyz(2., 0., 0.), None)];
         assert_eq!(
             choose_entry(Vec3::ZERO, &cars, &[], ENTER_RANGE),
             Some(EntryTarget::Car(0))
         );
+        let far = [(Transform::from_xyz(0., 0., 4.001), None)];
+        assert_eq!(choose_entry(Vec3::ZERO, &far, &[], ENTER_RANGE), None);
+        // A physical car carrying a kind measures to its body rectangle.
+        let bus = [(Transform::IDENTITY, Some(VehicleKind::Bus))];
         assert_eq!(
-            choose_entry(Vec3::ZERO, &[Vec3::new(0., 0., 4.001)], &[], ENTER_RANGE),
+            choose_entry(Vec3::new(0., 0.9, 6.), &bus, &[], ENTER_RANGE),
+            Some(EntryTarget::Car(0))
+        );
+        let bus_without_kind = [(Transform::IDENTITY, None)];
+        assert_eq!(
+            choose_entry(Vec3::new(0., 0.9, 6.), &bus_without_kind, &[], ENTER_RANGE),
+            None
+        );
+    }
+
+    #[test]
+    fn choose_entry_bus_bumper_in_range_but_side_5m_out_of_range() {
+        // 6 m from a bus center along its forward axis is 0.25 m from the front bumper.
+        let yaw = Quat::from_rotation_y(0.7);
+        let bus = Transform::from_xyz(10., 0.5, -4.).with_rotation(yaw);
+        let origin = bus.translation + (yaw * Vec3::Z) * 6.;
+        assert_eq!(
+            choose_entry(origin, &[(bus, Some(VehicleKind::Bus))], &[], ENTER_RANGE),
+            Some(EntryTarget::Car(0))
+        );
+        assert_eq!(
+            choose_entry(origin, &[], &[(bus, Some(VehicleKind::Bus))], ENTER_RANGE),
+            Some(EntryTarget::Npc(0))
+        );
+        // 5 m from a sedan center to its side: half width 0.9 m leaves 4.1 m > ENTER_RANGE.
+        let sedan = Transform::IDENTITY;
+        assert_eq!(
+            choose_entry(
+                Vec3::new(5., 0.9, 0.),
+                &[],
+                &[(sedan, Some(VehicleKind::Sedan))],
+                ENTER_RANGE
+            ),
+            None
+        );
+        // 5 m outside the bus side (6.25 m from center) is also out of range.
+        assert_eq!(
+            choose_entry(
+                Vec3::new(6.25, 0.9, 0.),
+                &[],
+                &[(sedan, Some(VehicleKind::Bus))],
+                ENTER_RANGE
+            ),
             None
         );
     }
@@ -978,24 +1501,39 @@ mod tests {
     #[test]
     fn choose_entry_picks_nearest_between_car_and_npc() {
         let origin = Vec3::new(0., 0.9, 0.);
-        let cars = [Vec3::new(3., 0., 0.), Vec3::new(0.5, 0., 0.)];
-        let npcs = [Vec3::new(1., 0., 0.)];
-        // The nearest car at 0.5 m beats the NPC at 1 m.
+        let cars = [
+            (Transform::from_xyz(3., 0., 0.), None),
+            (Transform::from_xyz(0.5, 0., 0.), None),
+        ];
+        // A sedan centered 1 m away along X has its side 0.1 m from the origin.
+        let npcs = [(Transform::from_xyz(1., 0., 0.), Some(VehicleKind::Sedan))];
         assert_eq!(
             choose_entry(origin, &cars, &npcs, ENTER_RANGE),
-            Some(EntryTarget::Car(1))
-        );
-        // With the closer car removed, the NPC at 1 m beats the car at 3 m.
-        assert_eq!(
-            choose_entry(origin, &cars[..1], &npcs, ENTER_RANGE),
             Some(EntryTarget::Npc(0))
+        );
+        // Without the NPC the nearest car at 0.5 m wins.
+        assert_eq!(
+            choose_entry(origin, &cars, &[], ENTER_RANGE),
+            Some(EntryTarget::Car(1))
         );
         // Out-of-range candidates on the other list are ignored.
         assert_eq!(
             choose_entry(
                 origin,
-                &[Vec3::new(9., 0., 0.)],
-                &[Vec3::new(0., 0., 2.)],
+                &[(Transform::from_xyz(9., 0., 0.), None)],
+                &[(
+                    Transform::from_xyz(0., 0., 2.3 + ENTER_RANGE + 0.001),
+                    Some(VehicleKind::Sedan)
+                )],
+                ENTER_RANGE
+            ),
+            None
+        );
+        assert_eq!(
+            choose_entry(
+                origin,
+                &[(Transform::from_xyz(9., 0., 0.), None)],
+                &[(Transform::from_xyz(0., 0., 2.), Some(VehicleKind::Sedan))],
                 ENTER_RANGE
             ),
             Some(EntryTarget::Npc(0))
@@ -1003,8 +1541,8 @@ mod tests {
         assert_eq!(
             choose_entry(
                 origin,
-                &[Vec3::new(0., 0., 2.)],
-                &[Vec3::new(9., 0., 0.)],
+                &[(Transform::from_xyz(0., 0., 2.), None)],
+                &[(Transform::from_xyz(9., 0., 0.), Some(VehicleKind::Sedan))],
                 ENTER_RANGE
             ),
             Some(EntryTarget::Car(0))
@@ -1014,16 +1552,16 @@ mod tests {
     #[test]
     fn choose_entry_tie_goes_to_car() {
         let origin = Vec3::new(0., 0.9, 0.);
-        // Same distance on opposite sides: the physical car wins.
-        let cars = [Vec3::new(2., 0., 0.)];
-        let npcs = [Vec3::new(-2., 0., 0.)];
+        // Sedan at x = -2.9 is 2.9 - 0.9 = 2.0 m from origin, tying the car at +2 m.
+        let cars = [(Transform::from_xyz(2., 0., 0.), None)];
+        let npcs = [(Transform::from_xyz(-2.9, 0., 0.), Some(VehicleKind::Sedan))];
         assert_eq!(
             choose_entry(origin, &cars, &npcs, ENTER_RANGE),
             Some(EntryTarget::Car(0))
         );
         // A tie further out (y differs, x/z equal) also goes to the car.
-        let cars = [Vec3::new(2.4, 0.06, 3.2)];
-        let npcs = [Vec3::new(2.4, 0.47, 3.2)];
+        let cars = [(Transform::from_xyz(2.4, 0.06, 3.2), None)];
+        let npcs = [(Transform::from_xyz(2.4, 0.47, 3.2), None)];
         assert_eq!(
             choose_entry(Vec3::ZERO, &cars, &npcs, ENTER_RANGE),
             Some(EntryTarget::Car(0))
@@ -1071,5 +1609,348 @@ mod tests {
         assert_eq!(requests[0].npc, npc);
         assert_eq!(requests[0].transform, npc_tf);
         assert_eq!(requests[0].speed, 12.5);
+    }
+    #[test]
+    fn pressing_f_near_bus_bumper_hijacks_bus_but_5m_beside_sedan_does_not() {
+        let mut app = test_app();
+        let spawn = Transform::from_xyz(0., 0.47, 0.);
+        let _player_car = app.world_mut().spawn((Car::new(spawn), spawn, Player)).id();
+        update_idle(&mut app);
+        press_f(&mut app); // exit: character waits at (2.5, 0.9, 0)
+        let character = foot_characters(&mut app)[0].0;
+
+        // Move to 6 m in front of a bus centered at the origin: 0.25 m from its bumper.
+        app.world_mut()
+            .entity_mut(character)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = Vec3::new(0., 0.9, 6.);
+        let bus_tf = Transform::from_xyz(0., 0.2, 0.);
+        let bus = app
+            .world_mut()
+            .spawn((bus_tf, npc_car(5.), VehicleKind::Bus))
+            .id();
+        press_f(&mut app);
+        let requests: Vec<HijackRequest> = app
+            .world_mut()
+            .resource_mut::<Messages<HijackRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].npc, bus);
+        assert_eq!(requests[0].kind, VehicleKind::Bus);
+        assert!(foot_characters(&mut app).is_empty());
+
+        // 5 m to the side of a sedan center is 4.1 m from its side: out of range.
+        let mut app = test_app();
+        let spawn = Transform::from_xyz(0., 0.47, 0.);
+        let _player_car = app.world_mut().spawn((Car::new(spawn), spawn, Player)).id();
+        update_idle(&mut app);
+        press_f(&mut app);
+        let character = foot_characters(&mut app)[0].0;
+        app.world_mut()
+            .entity_mut(character)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = Vec3::new(5., 0.9, 0.);
+        let sedan_tf = Transform::from_xyz(0., 0.2, 0.);
+        app.world_mut()
+            .spawn((sedan_tf, npc_car(5.), VehicleKind::Sedan));
+        press_f(&mut app);
+        let requests: Vec<HijackRequest> = app
+            .world_mut()
+            .resource_mut::<Messages<HijackRequest>>()
+            .drain()
+            .collect();
+        assert!(requests.is_empty());
+        assert_eq!(foot_characters(&mut app).len(), 1);
+    }
+
+    #[test]
+    fn running_gait_has_larger_amplitude_and_faster_cycle_than_walking() {
+        let mut walk = FootAnimation::new(Vec3::ZERO);
+        walk.blend = 1.0;
+        walk.phase = PI / 2.;
+        let walk_pose = foot_pose(&walk);
+
+        let mut run = FootAnimation::new(Vec3::ZERO);
+        run.blend = 1.0;
+        run.run_blend = 1.0;
+        run.phase = PI / 2.;
+        let run_pose = foot_pose(&run);
+
+        assert!(run_pose.left_leg.abs() > walk_pose.left_leg.abs());
+        assert!(run_pose.left_arm.abs() > walk_pose.left_arm.abs());
+        assert!(run_pose.elbow_bend.abs() > walk_pose.elbow_bend.abs());
+        assert!(run_pose.elbow_bend < 0.0, "elbow bends forward");
+        assert!(run_pose.torso_lean > walk_pose.torso_lean);
+        assert!(run_pose.torso_lean > 0.0);
+
+        // Bob peaks twice per cycle; compare at a phase where it is non-zero.
+        walk.phase = 0.0;
+        run.phase = 0.0;
+        let walk_bob = foot_pose(&walk).bob;
+        let run_bob = foot_pose(&run).bob;
+        assert!(walk_bob > 0.0);
+        assert!(run_bob > walk_bob);
+        // At their own speeds a full run cycle advances faster than walking.
+        let dt = 0.1;
+        let mut walk = FootAnimation::new(Vec3::ZERO);
+        walk.blend = 1.0;
+        let mut run = FootAnimation::new(Vec3::ZERO);
+        run.blend = 1.0;
+        run.run_blend = 1.0;
+        advance_foot_animation(&mut walk, WALK_SPEED * dt, false, dt);
+        advance_foot_animation(&mut run, RUN_SPEED * dt, true, dt);
+        assert!(
+            run.phase > walk.phase,
+            "run {:?} walk {:?}",
+            run.phase,
+            walk.phase
+        );
+    }
+
+    #[test]
+    fn stopping_keeps_phase_and_returns_to_default_pose() {
+        let mut anim = FootAnimation::new(Vec3::ZERO);
+        anim.phase = 1.2;
+        anim.blend = 1.0;
+        anim.run_blend = 1.0;
+        let stopped_phase = anim.phase;
+        let dt = 1.0 / 60.0;
+        for _ in 0..120 {
+            advance_foot_animation(&mut anim, 0.0, true, dt);
+        }
+        assert_eq!(anim.phase, stopped_phase);
+        assert_eq!(anim.blend, 0.0);
+        assert_eq!(anim.run_blend, 0.0);
+        let pose = foot_pose(&anim);
+        assert_eq!(pose, FootPose::default());
+        assert_eq!(pose.left_leg, 0.0);
+        assert_eq!(pose.left_arm, 0.0);
+        assert_eq!(pose.elbow_bend, 0.0);
+        assert_eq!(pose.torso_lean, 0.0);
+        assert_eq!(pose.bob, 0.0);
+    }
+
+    fn animation_app() -> App {
+        let mut app = App::new();
+        app.insert_resource(ButtonInput::<KeyCode>::default())
+            .insert_resource(Time::<()>::default())
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_message::<HijackRequest>()
+            .add_systems(
+                Update,
+                (enter_exit_car_system, player_on_foot_system).chain(),
+            );
+        app
+    }
+
+    fn advance_time(app: &mut App, dt: f32) {
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(Duration::from_secs_f32(dt));
+    }
+
+    fn clear_keys(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+    }
+
+    fn spawn_on_foot_character(app: &mut App) -> Entity {
+        let spawn = Transform::from_xyz(0., 0.47, 0.);
+        app.world_mut().spawn((Car::new(spawn), spawn, Player));
+        advance_time(app, 1.0 / 60.0);
+        clear_keys(app);
+        {
+            let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            input.press(KeyCode::KeyF);
+        }
+        app.update();
+        clear_keys(app);
+        foot_characters(app)[0].0
+    }
+
+    #[test]
+    fn humanoid_rig_has_animated_pivots() {
+        let mut app = animation_app();
+        let character = spawn_on_foot_character(&mut app);
+        let rig = app.world().entity(character).get::<FootRig>().unwrap();
+        let handles = [
+            rig.visual_root,
+            rig.upper_body,
+            rig.left_leg,
+            rig.right_leg,
+            rig.left_arm,
+            rig.right_arm,
+            rig.left_elbow,
+            rig.right_elbow,
+        ];
+        let mut unique = std::collections::HashSet::new();
+        for &handle in &handles {
+            assert!(unique.insert(handle));
+            let entity = app.world().entity(handle);
+            assert!(entity.get::<FootPart>().is_some());
+            assert!(entity.get::<Transform>().is_some());
+            assert!(entity.get::<ChildOf>().is_some());
+        }
+        let anim = app
+            .world()
+            .entity(character)
+            .get::<FootAnimation>()
+            .unwrap();
+        assert_eq!(anim.phase, 0.0);
+        assert_eq!(anim.blend, 0.0);
+    }
+
+    #[test]
+    fn foot_animation_follows_movement_and_settles_to_rest_when_stopped() {
+        let mut app = animation_app();
+        let character = spawn_on_foot_character(&mut app);
+        let dt = 1.0 / 60.0;
+
+        // Walk: the headless app has no rapier to apply controller translation, so
+        // move the transform by the walk distance each frame.
+        let mut max_leg_rot = 0.0_f32;
+        let mut max_bob = 0.0_f32;
+        for _ in 0..40 {
+            {
+                let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                input.clear();
+                input.press(KeyCode::KeyW);
+            }
+            advance_time(&mut app, dt);
+            app.world_mut()
+                .entity_mut(character)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation
+                .z += WALK_SPEED * dt;
+            app.update();
+            let world = app.world();
+            let rig = world.entity(character).get::<FootRig>().unwrap();
+            let leg_rot = world
+                .entity(rig.left_leg)
+                .get::<Transform>()
+                .unwrap()
+                .rotation
+                .x
+                .abs();
+            let bob = world
+                .entity(rig.visual_root)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .y;
+            max_leg_rot = max_leg_rot.max(leg_rot);
+            max_bob = max_bob.max(bob);
+        }
+        clear_keys(&mut app);
+        let (phase, blend, run_blend) = {
+            let anim = app
+                .world()
+                .entity(character)
+                .get::<FootAnimation>()
+                .unwrap();
+            (anim.phase, anim.blend, anim.run_blend)
+        };
+        assert!(phase > 0.0);
+        assert!(blend > 0.9);
+        assert!(run_blend < 0.1);
+        assert!(max_leg_rot > 0.05, "leg swing {max_leg_rot}");
+        assert!(max_bob > 0.005, "bob {max_bob}");
+
+        // Run with Shift: bent elbows and forward torso lean.
+        let mut max_lean = 0.0_f32;
+        let mut max_elbow_rot = 0.0_f32;
+        for _ in 0..60 {
+            {
+                let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                input.clear();
+                input.press(KeyCode::KeyW);
+                input.press(KeyCode::ShiftLeft);
+            }
+            advance_time(&mut app, dt);
+            app.world_mut()
+                .entity_mut(character)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation
+                .z += RUN_SPEED * dt;
+            app.update();
+            let world = app.world();
+            let rig = world.entity(character).get::<FootRig>().unwrap();
+            let lean = world
+                .entity(rig.upper_body)
+                .get::<Transform>()
+                .unwrap()
+                .rotation
+                .x
+                .abs();
+            let elbow = world
+                .entity(rig.left_elbow)
+                .get::<Transform>()
+                .unwrap()
+                .rotation
+                .x
+                .abs();
+            max_lean = max_lean.max(lean);
+            max_elbow_rot = max_elbow_rot.max(elbow);
+        }
+        clear_keys(&mut app);
+        let run_blend = app
+            .world()
+            .entity(character)
+            .get::<FootAnimation>()
+            .unwrap()
+            .run_blend;
+        assert!(run_blend > 0.9);
+        assert!(max_lean > 0.05, "torso lean {max_lean}");
+        assert!(max_elbow_rot > 0.4, "elbow bend {max_elbow_rot}");
+
+        // Stand still: the phase freezes and all pivots ease back to the rest pose.
+        let stopped_phase = app
+            .world()
+            .entity(character)
+            .get::<FootAnimation>()
+            .unwrap()
+            .phase;
+        for _ in 0..120 {
+            advance_time(&mut app, dt);
+            app.update();
+        }
+        {
+            let anim = app
+                .world()
+                .entity(character)
+                .get::<FootAnimation>()
+                .unwrap();
+            assert_eq!(anim.phase, stopped_phase);
+            assert_eq!(anim.blend, 0.0);
+            assert_eq!(anim.run_blend, 0.0);
+        }
+        let world = app.world();
+        let rig = world.entity(character).get::<FootRig>().unwrap();
+        for &handle in &[
+            rig.visual_root,
+            rig.upper_body,
+            rig.left_leg,
+            rig.right_leg,
+            rig.left_arm,
+            rig.right_arm,
+            rig.left_elbow,
+            rig.right_elbow,
+        ] {
+            let tf = world.entity(handle).get::<Transform>().unwrap();
+            assert!(
+                tf.rotation.abs_diff_eq(Quat::IDENTITY, 1e-5),
+                "pivot {handle:?} rotation {:?}",
+                tf.rotation
+            );
+        }
+        let visual_root = world.entity(rig.visual_root).get::<Transform>().unwrap();
+        assert!(visual_root.translation.abs_diff_eq(Vec3::ZERO, 1e-5));
     }
 }
