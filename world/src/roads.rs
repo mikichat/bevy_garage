@@ -1,7 +1,7 @@
 // 지면·청크별 도로/인도/빌딩/신호등 메시를 생성하고 신호등 색을 갱신하는 시스템
 use crate::{
-    chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK, GRID, ROAD_HALF_WIDTH,
-    SIDEWALK_WIDTH,
+    chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK, GRID, LANE_OFFSET,
+    ROAD_HALF_WIDTH, SIDEWALK_WIDTH,
 };
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
@@ -23,10 +23,14 @@ const SIDEWALK_HEIGHT: f32 = 0.15;
 /// Top surface of a park floor.
 const PARK_TOP: f32 = 0.02;
 const CENTER_LINE_WIDTH: f32 = 0.18;
-/// Stop line thickness along the travel direction.
-const STOP_LINE_THICKNESS: f32 = 0.4;
+/// Stop line thickness along the travel direction. Chosen with
+/// `STOP_LINE_SETBACK` so the far edge lands on the lane end while the near
+/// edge stays ahead of an NPC bumper stopped at lane end - 0.5 m.
+const STOP_LINE_THICKNESS: f32 = 0.3;
 /// Gap between the stop line center and the edge of the intersection square.
-const STOP_LINE_SETBACK: f32 = 0.4;
+const STOP_LINE_SETBACK: f32 = 0.15;
+/// Stop line length across the lane, centered on `LANE_OFFSET`.
+const STOP_LINE_LENGTH: f32 = 4.0;
 const SIGNAL_POLE_HEIGHT: f32 = 4.2;
 const SIGNAL_POLE_THICKNESS: f32 = 0.22;
 const SIGNAL_LAMP_SIZE: f32 = 0.5;
@@ -594,6 +598,32 @@ fn spawn_intersection(
     }
 }
 
+/// Stop line placement for traffic approaching node `from`'s neighbour along `edge`.
+#[derive(Clone, Copy, Debug)]
+struct StopLinePlan {
+    /// Center of the painted rectangle on the ground.
+    center: Vec3,
+    /// Footprint size in world x/z.
+    size: Vec2,
+}
+
+fn stop_line_plan(graph: &RoadGraph, edge_idx: usize, from: usize) -> StopLinePlan {
+    let e = graph.edges[edge_idx];
+    let to = graph.other(edge_idx, from);
+    let from_p = graph.nodes[from];
+    let to_p = graph.nodes[to];
+    let dir = (to_p - from_p).normalize();
+    let right = dir.cross(Vec3::Y);
+    let center = to_p
+        - dir * (ROAD_HALF_WIDTH + STOP_LINE_SETBACK)
+        + right * LANE_OFFSET;
+    let size = match e.axis {
+        RoadAxis::X => Vec2::new(STOP_LINE_THICKNESS, STOP_LINE_LENGTH),
+        RoadAxis::Z => Vec2::new(STOP_LINE_LENGTH, STOP_LINE_THICKNESS),
+    };
+    StopLinePlan { center, size }
+}
+
 fn spawn_edge(
     commands: &mut Commands,
     assets: &WorldAssets,
@@ -642,28 +672,16 @@ fn spawn_edge(
     );
 
     // Stop lines sit on the right-hand approach lane before each intersection.
-    let stop_len = ROAD_HALF_WIDTH - STOP_LINE_THICKNESS;
     for from in [e.a, e.b] {
-        let to = graph.other(edge_idx, from);
-        let from_p = graph.nodes[from];
-        let to_p = graph.nodes[to];
-        let dir = (to_p - from_p).normalize();
-        let right = dir.cross(Vec3::Y);
-        let center = to_p
-            - dir * (ROAD_HALF_WIDTH + STOP_LINE_SETBACK)
-            + right * (ROAD_HALF_WIDTH * 0.5);
-        let size = match e.axis {
-            RoadAxis::X => Vec2::new(STOP_LINE_THICKNESS, stop_len),
-            RoadAxis::Z => Vec2::new(stop_len, STOP_LINE_THICKNESS),
-        };
+        let plan = stop_line_plan(graph, edge_idx, from);
         spawn_flat(
             commands,
             assets,
             chunk,
             format!("stop-line-{edge_idx}-{from}"),
             &assets.stop_white,
-            center.xz(),
-            size,
+            plan.center.xz(),
+            plan.size,
             MARKING_TOP,
             FLAT_THICKNESS,
         );
@@ -801,6 +819,7 @@ pub fn signal_light_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk_bounds;
     use std::collections::HashSet;
 
     #[test]
@@ -961,6 +980,163 @@ mod tests {
             }
         }
         assert_eq!(lamp_count, (GRID - 2) * (GRID - 2) * 4);
+    }
+
+    #[test]
+    fn stop_lines_align_with_lanes_and_clear_npc_bumper() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let lane_len = BLOCK - 2. * ROAD_HALF_WIDTH;
+        // Mirrors world/src/traffic.rs: NPC car length 4.4 m; stopped car centre
+        // is lane_end - 2.7 m, so its front bumper is lane_end - 0.5 m.
+        const NPC_HALF_LENGTH: f32 = 2.2;
+        const NPC_STOP_MARGIN: f32 = NPC_HALF_LENGTH + 0.5;
+        let car_center_progress = lane_len - NPC_STOP_MARGIN;
+        let bumper_progress = car_center_progress + NPC_HALF_LENGTH;
+        assert!((bumper_progress - (lane_len - 0.5)).abs() < 1e-5);
+
+        for edge_idx in 0..graph.edges.len() {
+            let e = graph.edges[edge_idx];
+            for from in [e.a, e.b] {
+                let plan = stop_line_plan(&graph, edge_idx, from);
+                let to = graph.other(edge_idx, from);
+                let from_p = graph.nodes[from];
+                let to_p = graph.nodes[to];
+                let dir = (to_p - from_p).normalize();
+                let right = dir.cross(Vec3::Y);
+
+                // Lateral center sits on the lane centre, not the road half-width.
+                let rel = plan.center - to_p;
+                assert!(
+                    (rel.dot(right) - LANE_OFFSET).abs() < 1e-4,
+                    "stop line lateral offset on edge {edge_idx}"
+                );
+
+                // The near edge (facing the approaching car) must be ahead of the
+                // NPC bumper, and the far edge must not cross the lane end.
+                let lane_start = from_p + dir * ROAD_HALF_WIDTH + right * LANE_OFFSET;
+                let progress = |p: Vec3| (p - lane_start).dot(dir);
+                let center_progress = progress(plan.center);
+                assert!((center_progress - (lane_len - STOP_LINE_SETBACK)).abs() < 1e-4);
+                assert!(center_progress > car_center_progress);
+                let near_progress = center_progress - STOP_LINE_THICKNESS * 0.5;
+                let far_progress = center_progress + STOP_LINE_THICKNESS * 0.5;
+                assert!(
+                    near_progress > bumper_progress + 1e-3,
+                    "edge {edge_idx}: stop line near edge {near_progress} is not ahead of bumper {bumper_progress}"
+                );
+                assert!(far_progress <= lane_len + 1e-4);
+
+                // The painted stripe stays inside the right-hand lane and never
+                // crosses the yellow center line.
+                let lateral_half = STOP_LINE_LENGTH * 0.5;
+                assert!(LANE_OFFSET - lateral_half > 0.);
+                assert!(LANE_OFFSET + lateral_half < ROAD_HALF_WIDTH);
+
+                match e.axis {
+                    RoadAxis::X => {
+                        assert!((plan.size.x - STOP_LINE_THICKNESS).abs() < 1e-5);
+                        assert!((plan.size.y - STOP_LINE_LENGTH).abs() < 1e-5);
+                    }
+                    RoadAxis::Z => {
+                        assert!((plan.size.x - STOP_LINE_LENGTH).abs() < 1e-5);
+                        assert!((plan.size.y - STOP_LINE_THICKNESS).abs() < 1e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_and_road_segments_do_not_straddle_chunk_boundaries() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let buildable = BLOCK * 0.5 - ROAD_HALF_WIDTH - SIDEWALK_WIDTH;
+        let eps = 1e-3;
+        let mut boundary_aligned_edges = 0usize;
+        let mut interior_edges = 0usize;
+
+        // Blocks: the buildable area (and every building footprint) lies strictly
+        // inside the chunk owning the block center. No block is cut by a boundary.
+        for iz in 0..GRID - 1 {
+            for ix in 0..GRID - 1 {
+                let chunk = chunk_for_block(ix, iz);
+                let (cmin, cmax) = chunk_bounds(chunk);
+                let center = block_center(ix, iz).xz();
+                assert!(
+                    center.x - buildable > cmin.x + eps
+                        && center.x + buildable < cmax.x - eps,
+                    "block {ix},{iz} crosses a vertical chunk boundary"
+                );
+                assert!(
+                    center.y - buildable > cmin.y + eps
+                        && center.y + buildable < cmax.y - eps,
+                    "block {ix},{iz} crosses a horizontal chunk boundary"
+                );
+                let plan = plan_block(ix, iz);
+                for b in &plan.buildings {
+                    assert!(b.center.x - b.width * 0.5 > cmin.x + eps);
+                    assert!(b.center.x + b.width * 0.5 < cmax.x - eps);
+                    assert!(b.center.y - b.depth * 0.5 > cmin.y + eps);
+                    assert!(b.center.y + b.depth * 0.5 < cmax.y - eps);
+                }
+            }
+        }
+
+        // Road segments: each edge's longitudinal span (intersection edge to
+        // intersection edge) stays inside the chunk owning its midpoint, so no
+        // boundary cuts a segment across its length. Transversely, a segment
+        // either fits wholly in its chunk or its centerline lies exactly on one
+        // chunk boundary (GRID = 25 puts every other road row/column on a
+        // boundary, shared symmetrically by the two adjacent chunks).
+        let road_half_len = (BLOCK - 2. * ROAD_HALF_WIDTH) * 0.5;
+        let road_half_width = ROAD_HALF_WIDTH + SIDEWALK_WIDTH;
+        for edge_idx in 0..graph.edges.len() {
+            let e = graph.edges[edge_idx];
+            let chunk = chunk_for_edge(&graph, edge_idx);
+            let (cmin, cmax) = chunk_bounds(chunk);
+            let mid = (graph.nodes[e.a] + graph.nodes[e.b]) * 0.5;
+            match e.axis {
+                RoadAxis::X => {
+                    assert!(
+                        mid.x - road_half_len > cmin.x + eps
+                            && mid.x + road_half_len < cmax.x - eps,
+                        "edge {edge_idx} crosses a vertical chunk boundary lengthwise"
+                    );
+                    let on_boundary = (mid.z - cmin.y).abs() < eps || (mid.z - cmax.y).abs() < eps;
+                    if on_boundary {
+                        boundary_aligned_edges += 1;
+                    } else {
+                        interior_edges += 1;
+                        assert!(
+                            mid.z - road_half_width > cmin.y + eps
+                                && mid.z + road_half_width < cmax.y - eps,
+                            "edge {edge_idx} crosses a horizontal chunk boundary"
+                        );
+                    }
+                }
+                RoadAxis::Z => {
+                    assert!(
+                        mid.z - road_half_len > cmin.y + eps
+                            && mid.z + road_half_len < cmax.y - eps,
+                        "edge {edge_idx} crosses a horizontal chunk boundary lengthwise"
+                    );
+                    let on_boundary = (mid.x - cmin.x).abs() < eps || (mid.x - cmax.x).abs() < eps;
+                    if on_boundary {
+                        boundary_aligned_edges += 1;
+                    } else {
+                        interior_edges += 1;
+                        assert!(
+                            mid.x - road_half_width > cmin.x + eps
+                                && mid.x + road_half_width < cmax.x - eps,
+                            "edge {edge_idx} crosses a vertical chunk boundary"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(interior_edges > 0);
+        // GRID = 25 has 13 road rows/columns on chunk boundaries, each with
+        // GRID - 1 segments.
+        assert_eq!(boundary_aligned_edges, 13 * (GRID - 1) * 2);
     }
 
 }

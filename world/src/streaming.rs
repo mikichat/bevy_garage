@@ -30,20 +30,33 @@ pub fn desired_chunks(focus: IVec2, radius: i32, min: Vec2, max: Vec2) -> HashSe
 }
 
 /// Sorted (to_load, to_unload) difference between the active and desired sets.
+/// `to_load` is ordered nearest-first from `focus` (squared chunk distance,
+/// coordinates as a deterministic tie-breaker), so the per-frame load budget
+/// always goes to chunks closest to the player. `to_unload` is sorted by
+/// coordinates for deterministic message order.
 pub fn diff_chunks(
     active: &HashSet<IVec2>,
     desired: &HashSet<IVec2>,
+    focus: IVec2,
 ) -> (Vec<IVec2>, Vec<IVec2>) {
     let mut to_load: Vec<IVec2> = desired.difference(active).copied().collect();
     let mut to_unload: Vec<IVec2> = active.difference(desired).copied().collect();
-    to_load.sort_by_key(|c| (c.x, c.y));
+    to_load.sort_by_key(|&c| {
+        let d = c - focus;
+        (d.x * d.x + d.y * d.y, c.x, c.y)
+    });
     to_unload.sort_by_key(|c| (c.x, c.y));
     (to_load, to_unload)
 }
 
 /// Chunk used as the streaming focus for an optional player position.
-pub fn focus_chunk(player_position: Option<Vec3>) -> IVec2 {
-    player_position.map(chunk_of).unwrap_or(IVec2::ZERO)
+/// With no Player entity, keep the previous focus instead of falling back to
+/// the origin; only a session that never had a player starts at the origin.
+pub fn focus_chunk(player_position: Option<Vec3>, previous: Option<IVec2>) -> IVec2 {
+    match player_position {
+        Some(p) => chunk_of(p),
+        None => previous.unwrap_or(IVec2::ZERO),
+    }
 }
 
 #[derive(Default)]
@@ -66,7 +79,7 @@ pub fn chunk_streaming_system(
     mut cache: Local<StreamCache>,
 ) {
     let player_position = players.iter().next().map(|t| t.translation);
-    let focus = focus_chunk(player_position);
+    let focus = focus_chunk(player_position, cache.focus);
 
     if cache.focus != Some(focus) {
         cache.focus = Some(focus);
@@ -80,7 +93,7 @@ pub fn chunk_streaming_system(
         return;
     }
 
-    let (to_load, to_unload) = diff_chunks(&active.0, &cache.desired);
+    let (to_load, to_unload) = diff_chunks(&active.0, &cache.desired, focus);
 
     if !to_unload.is_empty() {
         let unload_set: HashSet<IVec2> = to_unload.iter().copied().collect();
@@ -106,10 +119,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn focus_defaults_to_origin_without_player() {
-        assert_eq!(focus_chunk(None), IVec2::ZERO);
+    fn focus_defaults_to_origin_without_a_player() {
+        assert_eq!(focus_chunk(None, None), IVec2::ZERO);
         assert_eq!(
-            focus_chunk(Some(Vec3::new(-1., 0., 250.))),
+            focus_chunk(Some(Vec3::new(-1., 0., 250.)), None),
+            IVec2::new(-1, 1)
+        );
+    }
+
+    #[test]
+    fn focus_keeps_last_chunk_when_player_is_absent() {
+        let last = IVec2::new(-3, 2);
+        assert_eq!(focus_chunk(None, Some(last)), last);
+        // A present player still wins over the cached focus.
+        assert_eq!(
+            focus_chunk(Some(Vec3::new(-1., 0., 250.)), Some(last)),
             IVec2::new(-1, 1)
         );
     }
@@ -162,9 +186,49 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (to_load, to_unload) = diff_chunks(&active, &desired);
+        let (to_load, to_unload) = diff_chunks(&active, &desired, IVec2::ZERO);
         assert_eq!(to_load, vec![IVec2::new(-1, 0), IVec2::new(2, 1)]);
         assert_eq!(to_unload, vec![IVec2::new(0, 0), IVec2::new(1, 0)]);
-        assert_eq!(diff_chunks(&desired, &desired), (vec![], vec![]));
+        assert_eq!(
+            diff_chunks(&desired, &desired, IVec2::ZERO),
+            (vec![], vec![])
+        );
+    }
+
+    #[test]
+    fn to_load_is_sorted_nearest_first_with_deterministic_ties() {
+        let active = HashSet::new();
+        let desired: HashSet<IVec2> = [
+            IVec2::new(0, 0),
+            IVec2::new(2, 0),
+            IVec2::new(0, 2),
+            IVec2::new(-1, 0),
+            IVec2::new(0, -1),
+            IVec2::new(1, 1),
+            IVec2::new(1, -1),
+            IVec2::new(-1, 1),
+            IVec2::new(-1, -1),
+        ]
+        .into_iter()
+        .collect();
+        let focus = IVec2::ZERO;
+        let (to_load, _) = diff_chunks(&active, &desired, focus);
+        assert_eq!(
+            to_load,
+            vec![
+                IVec2::new(0, 0),   // distance 0
+                IVec2::new(-1, 0),  // distance 1, coordinate tie-break
+                IVec2::new(0, -1),  // distance 1
+                IVec2::new(-1, -1), // distance 2, coordinate tie-break
+                IVec2::new(-1, 1),
+                IVec2::new(1, -1),
+                IVec2::new(1, 1),
+                IVec2::new(0, 2), // distance 4
+                IVec2::new(2, 0),
+            ]
+        );
+        // The per-frame budget takes the first (nearest) entries.
+        let budget: Vec<IVec2> = to_load.into_iter().take(CHUNKS_PER_FRAME).collect();
+        assert_eq!(budget, vec![focus, IVec2::new(-1, 0)]);
     }
 }
