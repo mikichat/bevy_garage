@@ -836,6 +836,7 @@ dependencies = [
  "bevy_garage_car",
  "bevy_garage_light",
  "bevy_garage_track",
+ "bevy_garage_world",
  "bevy_rapier3d",
  "uuid",
 ]
@@ -867,6 +868,17 @@ dependencies = [
 
 [[package]]
 name = "bevy_garage_track"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "bevy_garage_car",
+ "bevy_rapier3d",
+ "getrandom",
+ "rand",
+]
+
+[[package]]
+name = "bevy_garage_world"
 version = "0.1.0"
 dependencies = [
  "bevy",

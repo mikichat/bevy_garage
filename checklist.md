@@ -1,3 +1,18 @@
+# 오픈월드 1차 작업 체크리스트
+
+목표: 레이스 모드는 그대로 두고, 별도 오픈월드 모드(`cargo run --example open_world`)에 격자 도로망·청크 스트리밍·NPC 교통·차량 탑승/하차를 넣는다.
+
+- [x] 공유 뼈대 `world/` 크레이트 (`RoadGraph`, 청크 좌표, `WorldPlugin`, 시스템 이름 고정) → 테스트 4개 통과
+- [x] `src/lib.rs`를 `common_app` + `car_app`(레이스) + `open_world_app`으로 분리, `examples/open_world.rs`
+- [ ] 도로·스트리밍: `world/src/roads.rs`, `world/src/streaming.rs` (워커 world-roads)
+- [ ] 교통 AI: `world/src/traffic.rs` (워커 world-traffic)
+- [ ] 도보·탑승: `world/src/player.rs` (워커 world-player)
+- [ ] 세 브랜치 병합 후 빌드·테스트
+- [ ] 통합 리뷰 (Haiku)
+- [ ] 리뷰 수정
+- [ ] 실행 확인 (레이스 모드 회귀 없음, 오픈월드 fps·스크린샷)
+- [ ] 푸시
+
 # 도시 맵 작업 체크리스트
 
 목표: 레이스 트랙 주변에 빌딩·신호등·보행자를 배치해 도시처럼 보이게 한다.

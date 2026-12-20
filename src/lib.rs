@@ -42,7 +42,49 @@ fn rapier_config_start_system(mut c: WriteRapierContext) {
     // dbg!(c.integration_parameters);
 }
 
+/// Race mode: closed track with progress tracking.
 pub fn car_app(app: &mut App) -> &mut App {
+    common_app(app)
+        .add_plugins(TrackPlugin)
+        .add_systems(
+            Startup,
+            (
+                car_start_system.after(track_polyline_start_system),
+                spawn_car_start_system.after(car_start_system),
+            ),
+        )
+        .add_systems(Update, spawn_car_system)
+}
+
+/// Open-world mode: streamed street grid with traffic and on-foot player.
+pub fn open_world_app(app: &mut App) -> &mut App {
+    common_app(app)
+        .add_plugins(bevy_garage_world::WorldPlugin)
+        .add_systems(
+            Startup,
+            (
+                car_start_system,
+                spawn_world_car_start_system.after(car_start_system),
+            ),
+        )
+}
+
+fn spawn_world_car_start_system(
+    mut cmd: Commands,
+    car_res: Res<CarRes>,
+    graph: Res<bevy_garage_world::RoadGraph>,
+) {
+    bevy_garage_car::spawn_car(
+        &mut cmd,
+        car_res.car_scene.as_ref().unwrap(),
+        car_res.wheel_scene.as_ref().unwrap(),
+        true,
+        graph.player_spawn_transform(),
+    );
+}
+
+/// Plugins, resources and systems shared by every game mode.
+fn common_app(app: &mut App) -> &mut App {
     #[cfg(feature = "nn")]
     let esp_run_after: CarSet = CarSet::NeuralNetwork;
     #[cfg(not(feature = "nn"))]
@@ -60,7 +102,6 @@ pub fn car_app(app: &mut App) -> &mut App {
         .add_plugins((
             FrameTimeDiagnosticsPlugin::default(),
             RapierPhysicsPlugin::<MyPhysicsHooks>::default(),
-            TrackPlugin,
             RapierDebugRenderPlugin {
                 enabled: false,
                 style: DebugRenderStyle {
@@ -79,8 +120,6 @@ pub fn car_app(app: &mut App) -> &mut App {
         .add_systems(
             Startup,
             (
-                car_start_system.after(track_polyline_start_system),
-                spawn_car_start_system.after(car_start_system),
                 light_start_system,
                 dash_start_system,
                 rapier_config_start_system,
@@ -89,7 +128,6 @@ pub fn car_app(app: &mut App) -> &mut App {
         .add_systems(
             Update,
             (
-                spawn_car_system,
                 aero_system.in_set(CarSet::Input),
                 input_system.in_set(CarSet::Input),
                 esp_system.in_set(CarSet::Esp).after(esp_run_after),
