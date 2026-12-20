@@ -3,6 +3,8 @@ use bevy::prelude::*;
 use bevy_garage_car::{Car, CarWheels, Player, CAR_TRAINING_GROUP, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
 
+use crate::{chunk_of, ChunkMember};
+
 /// Maximum horizontal distance from the on-foot character to a car for entering.
 const ENTER_RANGE: f32 = 4.0;
 /// Sideways offset of the exit spot from the car center (car local +X is left).
@@ -11,6 +13,8 @@ const EXIT_OFFSET: f32 = 2.5;
 const WALK_SPEED: f32 = 4.0;
 /// Sprinting speed in meters per second while Shift is held.
 const RUN_SPEED: f32 = 8.0;
+/// Exiting is refused while the car moves horizontally faster than this (m/s).
+const MAX_EXIT_SPEED: f32 = 3.0;
 /// Tank-style turn rate in radians per second.
 const TURN_SPEED: f32 = 2.5;
 /// Downward acceleration in meters per second squared.
@@ -131,12 +135,18 @@ fn parked_locked_axes() -> LockedAxes {
         | LockedAxes::ROTATION_LOCKED
 }
 
+/// Whether the driver may step out at the given horizontal car speed.
+fn exit_allowed(planar_speed: f32) -> bool {
+    planar_speed <= MAX_EXIT_SPEED
+}
+
 /// Cancels the parked car's planar/angular velocity and its wheels' motion.
 ///
-/// The car model maps `Car::brake = 1` at standstill to reverse torque, so the
-/// required `gas = 0, brake = 1, steering = 0` state keeps driving the wheels
-/// backwards. Holding the car still therefore also needs the horizontal axes
-/// locked and the residual planar/wheel velocities cleared while it is parked.
+/// The pedals are left neutral (`gas = 0, brake = 0, steering = 0`) so the car
+/// model applies no engine or brake torque while the player is on foot. The
+/// player may still exit while the car is rolling slowly, so the parked car
+/// also keeps horizontal motion/rotation locked and its residual planar,
+/// angular and wheel velocities cleared every frame until it is entered again.
 fn stop_parked_car(
     velocities: &mut Query<&mut Velocity>,
     car_entity: Entity,
@@ -191,24 +201,35 @@ pub fn enter_exit_car_system(
         if !f_pressed {
             return;
         }
-        let mut candidates: Vec<(Entity, Vec3, bool)> = Vec::new();
-        for (entity, tf, _car, _player, _wheels, parked) in cars.iter_mut() {
-            candidates.push((entity, tf.translation, parked.is_some()));
+        let mut candidates: Vec<(Entity, Vec3, bool, Option<[Entity; 4]>)> = Vec::new();
+        for (entity, tf, _car, _player, wheels, parked) in cars.iter_mut() {
+            candidates.push((
+                entity,
+                tf.translation,
+                parked.is_some(),
+                wheels.map(|w| w.entities),
+            ));
         }
-        let positions: Vec<Vec3> = candidates.iter().map(|(_, pos, _)| *pos).collect();
+        let positions: Vec<Vec3> = candidates.iter().map(|(_, pos, _, _)| *pos).collect();
         let Some(index) = nearest_car_within(character_tf.translation, &positions, ENTER_RANGE)
         else {
             return;
         };
-        let (car_entity, _, was_parked) = candidates[index];
+        let (car_entity, _, was_parked, wheels) = candidates[index];
         commands.entity(car_entity).insert(Player);
         if was_parked {
             commands.entity(car_entity).remove::<LockedAxes>();
             commands.entity(car_entity).remove::<ParkedCar>();
+            commands.entity(car_entity).remove::<ChunkMember>();
+            if let Some(wheels) = wheels {
+                for wheel in wheels {
+                    commands.entity(wheel).remove::<ChunkMember>();
+                }
+            }
         }
         commands.entity(character_entity).despawn();
         if let Ok((_, _, mut car, _, _, _)) = cars.get_mut(car_entity) {
-            // Release the parking brake so the driver can move right away.
+            // Start driving from neutral controls.
             car.gas = 0.;
             car.brake = 0.;
             car.steering = 0.;
@@ -235,14 +256,32 @@ pub fn enter_exit_car_system(
         return;
     };
 
+    // Refuse to step out of a fast-moving car.
+    let planar_speed = velocities
+        .get_mut(car_entity)
+        .map(|v| v.linear.xz().length())
+        .unwrap_or(0.);
+    if !exit_allowed(planar_speed) {
+        return;
+    }
+
+    let car_chunk = chunk_of(car_tf.translation);
     commands.entity(car_entity).remove::<Player>();
     commands
         .entity(car_entity)
-        .insert((ParkedCar { wheels }, parked_locked_axes()));
+        .insert((ParkedCar { wheels }, parked_locked_axes(), ChunkMember(car_chunk)));
+    if let Some(wheels) = wheels {
+        // Tag the wheels with the same chunk so unloading the parked car's
+        // chunk despawns the body and all four wheels together.
+        for wheel in wheels {
+            commands.entity(wheel).insert(ChunkMember(car_chunk));
+        }
+    }
     if let Ok((_, _, mut car, _, _, _)) = cars.get_mut(car_entity) {
-        // Keep the car parked while the player is on foot.
+        // Leave the pedals neutral while the player is on foot so the car gets
+        // neither engine nor brake torque.
         car.gas = 0.;
-        car.brake = 1.;
+        car.brake = 0.;
         car.steering = 0.;
     }
     stop_parked_car(&mut velocities, car_entity, wheels);
@@ -565,7 +604,7 @@ mod tests {
         {
             let car_comp = app.world().entity(car).get::<Car>().unwrap();
             assert_eq!(car_comp.gas, 0.);
-            assert_eq!(car_comp.brake, 1.);
+            assert_eq!(car_comp.brake, 0.);
             assert_eq!(car_comp.steering, 0.);
         }
         assert!(app.world().entity(car).get::<ParkedCar>().is_some());
@@ -709,7 +748,8 @@ mod tests {
                 Player,
                 wheels,
                 Velocity {
-                    linear: Vec3::new(5., 1., 3.),
+                    // Slow enough to exit (planar speed ~2.24 m/s).
+                    linear: Vec3::new(2., 1., 1.),
                     angular: Vec3::new(1., 2., 3.),
                 },
             ))
@@ -742,5 +782,94 @@ mod tests {
             .get::<Velocity>()
             .unwrap();
         assert_eq!(wheel_velocity.angular, Vec3::ZERO);
+    }
+
+    #[test]
+    fn exit_refused_while_car_moves_fast() {
+        assert!(exit_allowed(0.));
+        assert!(exit_allowed(MAX_EXIT_SPEED));
+        assert!(!exit_allowed(MAX_EXIT_SPEED + 0.01));
+
+        let mut app = test_app();
+        let spawn = Transform::from_xyz(0., 0.47, 0.);
+        let car = app
+            .world_mut()
+            .spawn((
+                Car::new(spawn),
+                spawn,
+                Player,
+                Velocity {
+                    linear: Vec3::new(4., 0., 0.),
+                    angular: Vec3::ZERO,
+                },
+            ))
+            .id();
+        update_idle(&mut app);
+        press_f(&mut app);
+        assert_eq!(player_count(&mut app), 1);
+        assert!(has_player(&app, car));
+        assert!(foot_characters(&mut app).is_empty());
+        assert!(app.world().entity(car).get::<ParkedCar>().is_none());
+        assert!(app.world().entity(car).get::<ChunkMember>().is_none());
+
+        // At the threshold the driver can still get out.
+        app.world_mut()
+            .entity_mut(car)
+            .get_mut::<Velocity>()
+            .unwrap()
+            .linear = Vec3::new(3., 0., 0.);
+        press_f(&mut app);
+        assert_eq!(player_count(&mut app), 1);
+        assert!(!has_player(&app, car));
+        assert_eq!(foot_characters(&mut app).len(), 1);
+        assert!(app.world().entity(car).get::<ParkedCar>().is_some());
+    }
+
+    #[test]
+    fn exit_tags_parked_car_and_wheels_for_chunk_unload_and_enter_clears_it() {
+        let mut app = test_app();
+        let spawn = Transform::from_xyz(-300., 0.47, 20.);
+        let wheel_entities: Vec<Entity> = (0..4)
+            .map(|_| app.world_mut().spawn(Transform::default()).id())
+            .collect();
+        let wheels = CarWheels::new([
+            wheel_entities[0],
+            wheel_entities[1],
+            wheel_entities[2],
+            wheel_entities[3],
+        ]);
+        let car = app
+            .world_mut()
+            .spawn((Car::new(spawn), spawn, Player, wheels))
+            .id();
+        update_idle(&mut app);
+        press_f(&mut app);
+
+        let expected_chunk = chunk_of(spawn.translation);
+        assert_eq!(expected_chunk, IVec2::new(-2, 0));
+        assert_eq!(
+            app.world().entity(car).get::<ChunkMember>().unwrap().0,
+            expected_chunk
+        );
+        for &wheel in &wheel_entities {
+            assert_eq!(
+                app.world().entity(wheel).get::<ChunkMember>().unwrap().0,
+                expected_chunk
+            );
+        }
+
+        // Re-entering removes the chunk tags from the body and the wheels.
+        press_f(&mut app);
+        assert!(app.world().entity(car).get::<ChunkMember>().is_none());
+        for &wheel in &wheel_entities {
+            assert!(app.world().entity(wheel).get::<ChunkMember>().is_none());
+        }
+
+        // Exiting again tags them once more.
+        press_f(&mut app);
+        assert!(app.world().entity(car).get::<ChunkMember>().is_some());
+        for &wheel in &wheel_entities {
+            assert!(app.world().entity(wheel).get::<ChunkMember>().is_some());
+        }
     }
 }
