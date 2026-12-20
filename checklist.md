@@ -4,10 +4,10 @@
 
 - [x] 공유 뼈대 `world/` 크레이트 (`RoadGraph`, 청크 좌표, `WorldPlugin`, 시스템 이름 고정) → 테스트 4개 통과
 - [x] `src/lib.rs`를 `common_app` + `car_app`(레이스) + `open_world_app`으로 분리, `examples/open_world.rs`
-- [ ] 도로·스트리밍: `world/src/roads.rs`, `world/src/streaming.rs` (워커 world-roads)
-- [ ] 교통 AI: `world/src/traffic.rs` (워커 world-traffic)
-- [ ] 도보·탑승: `world/src/player.rs` (워커 world-player)
-- [ ] 세 브랜치 병합 후 빌드·테스트
+- [x] 도로·스트리밍: `world/src/roads.rs`, `world/src/streaming.rs` (워커 world-roads, 522898b)
+- [x] 교통 AI: `world/src/traffic.rs` (워커 world-traffic, 531ea7a)
+- [x] 도보·탑승: `world/src/player.rs` (워커 world-player, d00be0c)
+- [x] 세 브랜치 병합 후 빌드·테스트 (35 passed, 오픈월드 145fps·레이스 모드 스크린샷 정상)
 - [ ] 통합 리뷰 (Haiku)
 - [ ] 리뷰 수정
 - [ ] 실행 확인 (레이스 모드 회귀 없음, 오픈월드 fps·스크린샷)

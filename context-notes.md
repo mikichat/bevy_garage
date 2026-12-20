@@ -14,6 +14,9 @@
 
 - Orca에 `ccds`/`ccm4` 별칭이 설정되어 있지 않아(`agent_unconfigured`) MCode 워커는 `minimax-code` 에이전트로 시작했다.
 
+- 탑승·하차 워커가 기존 버그를 발견했다. `Car.brake = 1`이면 `car/src/esp.rs`가 역토크를 걸어 세워 둔 차가 뒤로 간다. 워커는 범위 밖이라 `player.rs`의 `ParkedCar`(LockedAxes·속도 0)로 우회했다. 원인 수정 여부는 리뷰 후 결정한다.
+- 도로 워커가 조명 보강용 그림자 없는 보조 DirectionalLight 2개를 `world_ground_start_system`에 넣었다(남북 도로 벽면이 너무 어두움). 오픈월드 모드에만 적용된다.
+
 ## 워커 (run_bea95d8fb8ea)
 
 - world-roads: ctx_f69adeee4365
