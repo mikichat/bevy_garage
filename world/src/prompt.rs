@@ -1,4 +1,230 @@
 // 차량 근처에서 탑승·탈취·하차 키 안내 문구를 화면에 표시하는 UI 시스템
+use bevy::prelude::*;
+use bevy::text::FontSize;
+use bevy_garage_car::{Car, Player};
+use bevy_rapier3d::prelude::*;
 
-/// TODO(worker hijack-prompt): show the F key hint, see the task spec.
-pub fn interaction_prompt_system() {}
+use crate::{FootCharacter, NpcCar, ENTER_RANGE};
+
+/// Mirrors the private `MAX_EXIT_SPEED` in `player.rs`; keep both in sync.
+const MAX_EXIT_SPEED: f32 = 3.0;
+const ENTER_PROMPT: &str = "[F] Enter car";
+const STEAL_PROMPT: &str = "[F] Steal car";
+const EXIT_PROMPT: &str = "[F] Exit car";
+/// Marker for the single on-screen key hint text node.
+#[derive(Component)]
+pub struct InteractionPrompt;
+
+/// Whether the player is walking or driving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerState {
+    OnFoot,
+    Driving,
+}
+
+/// Picks the key hint for the current player state and nearby cars.
+///
+/// `nearest_car` and `nearest_npc` are horizontal distances from the on-foot
+/// player; values beyond `ENTER_RANGE` are ignored. On a tie the physical car
+/// wins, matching the entry rule. While driving, `speed` is the horizontal
+/// car speed and exiting is offered only at or below `MAX_EXIT_SPEED`.
+fn prompt_for(
+    state: PlayerState,
+    nearest_car: Option<f32>,
+    nearest_npc: Option<f32>,
+    speed: f32,
+) -> Option<&'static str> {
+    match state {
+        PlayerState::OnFoot => {
+            let car = nearest_car.filter(|d| *d <= ENTER_RANGE);
+            let npc = nearest_npc.filter(|d| *d <= ENTER_RANGE);
+            match (car, npc) {
+                (Some(cd), Some(nd)) if nd < cd => Some(STEAL_PROMPT),
+                (Some(_), _) => Some(ENTER_PROMPT),
+                (None, Some(_)) => Some(STEAL_PROMPT),
+                (None, None) => None,
+            }
+        }
+        PlayerState::Driving => (speed <= MAX_EXIT_SPEED).then_some(EXIT_PROMPT),
+    }
+}
+
+/// Horizontal (x/z) distance between two world positions.
+fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
+    a.xz().distance(b.xz())
+}
+
+/// Lazily spawns the bottom-center hint text node, hidden until a prompt applies.
+fn spawn_prompt(commands: &mut Commands) {
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            right: Val::Px(0.0),
+            bottom: Val::Px(56.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|parent| {
+            parent.spawn((
+                InteractionPrompt,
+                Text::new(""),
+                TextFont {
+                    font_size: FontSize::Px(22.0),
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+                Node {
+                    padding: UiRect::axes(Val::Px(14.0), Val::Px(8.0)),
+                    ..default()
+                },
+                Visibility::Hidden,
+            ));
+        });
+}
+
+/// Shows the F key hint for entering, stealing or exiting a car.
+pub fn interaction_prompt_system(
+    mut commands: Commands,
+    mut prompt: Query<(&mut Text, &mut Visibility), With<InteractionPrompt>>,
+    characters: Query<&Transform, (With<Player>, With<FootCharacter>)>,
+    drivers: Query<(&Transform, Option<&Velocity>), (With<Player>, With<Car>)>,
+    cars: Query<&Transform, With<Car>>,
+    npcs: Query<&Transform, With<NpcCar>>,
+) {
+    let Some((mut text, mut visibility)) = prompt.iter_mut().next() else {
+        spawn_prompt(&mut commands);
+        return;
+    };
+
+    let prompt_text = if let Ok(character) = characters.single() {
+        let origin = character.translation;
+        let nearest_car = cars
+            .iter()
+            .map(|tf| horizontal_distance(origin, tf.translation))
+            .min_by(f32::total_cmp);
+        let nearest_npc = npcs
+            .iter()
+            .map(|tf| horizontal_distance(origin, tf.translation))
+            .min_by(f32::total_cmp);
+        prompt_for(PlayerState::OnFoot, nearest_car, nearest_npc, 0.0)
+    } else if let Ok((_, velocity)) = drivers.single() {
+        let speed = velocity.map_or(0.0, |v| v.linear.xz().length());
+        prompt_for(PlayerState::Driving, None, None, speed)
+    } else {
+        None
+    };
+
+    let desired_visibility = if prompt_text.is_some() {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    if *visibility != desired_visibility {
+        *visibility = desired_visibility;
+    }
+    if let Some(prompt_text) = prompt_text {
+        if text.0 != prompt_text {
+            text.0 = prompt_text.to_string();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_foot_without_nearby_cars_shows_nothing() {
+        assert_eq!(prompt_for(PlayerState::OnFoot, None, None, 0.0), None);
+    }
+
+    #[test]
+    fn on_foot_near_physical_car_prompts_enter() {
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, Some(2.0), None, 0.0),
+            Some("[F] Enter car")
+        );
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, Some(ENTER_RANGE), None, 0.0),
+            Some("[F] Enter car")
+        );
+    }
+
+    #[test]
+    fn on_foot_near_npc_car_prompts_steal() {
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, None, Some(1.5), 0.0),
+            Some("[F] Steal car")
+        );
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, None, Some(ENTER_RANGE), 0.0),
+            Some("[F] Steal car")
+        );
+    }
+
+    #[test]
+    fn on_foot_picks_nearest_and_prefers_physical_car_on_ties() {
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, Some(1.0), Some(2.0), 0.0),
+            Some("[F] Enter car")
+        );
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, Some(2.0), Some(1.0), 0.0),
+            Some("[F] Steal car")
+        );
+        // Tie: the physical car wins, same as the entry rule.
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, Some(2.0), Some(2.0), 0.0),
+            Some("[F] Enter car")
+        );
+    }
+
+    #[test]
+    fn on_foot_ignores_cars_outside_enter_range() {
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, Some(ENTER_RANGE + 0.01), None, 0.0),
+            None
+        );
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, None, Some(ENTER_RANGE + 0.01), 0.0),
+            None
+        );
+        // An out-of-range NPC does not hide a nearby physical car, and vice versa.
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, Some(1.0), Some(ENTER_RANGE + 1.0), 0.0),
+            Some("[F] Enter car")
+        );
+        assert_eq!(
+            prompt_for(PlayerState::OnFoot, Some(ENTER_RANGE + 1.0), Some(1.0), 0.0),
+            Some("[F] Steal car")
+        );
+    }
+
+    #[test]
+    fn driving_prompts_exit_only_at_or_below_max_exit_speed() {
+        assert_eq!(
+            prompt_for(PlayerState::Driving, None, None, 0.0),
+            Some("[F] Exit car")
+        );
+        assert_eq!(
+            prompt_for(PlayerState::Driving, None, None, MAX_EXIT_SPEED),
+            Some("[F] Exit car")
+        );
+        assert_eq!(
+            prompt_for(PlayerState::Driving, None, None, MAX_EXIT_SPEED + 0.01),
+            None
+        );
+        // While driving, nearby car distances never turn the hint into enter/steal.
+        assert_eq!(
+            prompt_for(PlayerState::Driving, Some(0.5), Some(0.5), 1.0),
+            Some("[F] Exit car")
+        );
+        assert_eq!(
+            prompt_for(PlayerState::Driving, Some(0.5), Some(0.5), MAX_EXIT_SPEED + 0.01),
+            None
+        );
+    }
+}
