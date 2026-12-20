@@ -8,8 +8,9 @@
 - [x] 교통 AI: `world/src/traffic.rs` (워커 world-traffic, 531ea7a)
 - [x] 도보·탑승: `world/src/player.rs` (워커 world-player, d00be0c)
 - [x] 세 브랜치 병합 후 빌드·테스트 (35 passed, 오픈월드 145fps·레이스 모드 스크린샷 정상)
-- [ ] 통합 리뷰 (Haiku)
-- [ ] 리뷰 수정
+- [x] 통합 리뷰 (Haiku, 20건: 높음 1·중간 6·낮음 13)
+- [x] 리뷰 수정(공유 파일, 8351e0d): Shift+Space 재스폰, GRID 25, 속도 HUD, 탑승 순서, .serena 제외
+- [ ] 리뷰 수정(워커 후속): roads ctx_aea99e33729c, traffic ctx_9a6f0a2de380, player ctx_8bb6e89b4bb2
 - [ ] 실행 확인 (레이스 모드 회귀 없음, 오픈월드 fps·스크린샷)
 - [ ] 푸시
 
