@@ -26,7 +26,10 @@ use bevy::{
 use bevy_garage::open_world_app;
 use bevy_garage_camera::CarCameraPlugin;
 use bevy_garage_car::Player;
-use bevy_garage_world::{chunk_of, ActiveChunks, ChunkMember, NpcCar, RoadGraph, Signal};
+use bevy_garage_world::{
+    chunk_of, ActiveChunks, ChunkMember, NpcCar, Pedestrian, RoadGraph, Signal,
+    CROSSWALK_WIDTH, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
+};
 use bevy_rapier3d::prelude::Velocity;
 
 const BRAKE_SPEED: f32 = 17.0;
@@ -48,6 +51,10 @@ const STOP_LINE_RANGE: f32 = 4.0;
 const RED_RUN_LOOKBACK: f32 = 1.5;
 const SCREENSHOT_DELAY: f32 = 0.5;
 const SCREENSHOT_QUIET: f32 = 0.3;
+/// Average pedestrian count is measured from this run time onward.
+const PED_AVG_START_TIME: f32 = 5.0;
+/// An NPC car centre this close to a pedestrian counts as a conflict event.
+const NPC_PED_CONFLICT_DISTANCE: f32 = 2.0;
 
 fn main() {
     let mut app = App::new();
@@ -78,6 +85,40 @@ fn spawn_lane(graph: &RoadGraph) -> (Vec3, Vec3, Vec3) {
     let dir = Vec3::new(end.x - start.x, 0.0, end.z - start.z).normalize();
     let right = dir.cross(Vec3::Y);
     (start, dir, right)
+}
+
+/// Identifies a zebra crosswalk: the intersection node it belongs to and the
+/// road edge whose arm it crosses.
+type CrosswalkId = (usize, usize);
+
+/// The crosswalk whose area contains `p`, if any. Each road arm has a
+/// crosswalk centered SIDEWALK_CENTER from the intersection center, within
+/// +/-CROSSWALK_WIDTH/2 along the road and across the road width.
+fn crosswalk_at(graph: &RoadGraph, p: Vec3) -> Option<CrosswalkId> {
+    let node = graph.nearest_node(p);
+    let center = graph.nodes[node];
+    let rel = Vec3::new(p.x - center.x, 0.0, p.z - center.z);
+    for &edge in &graph.node_edges[node] {
+        let other = graph.other(edge, node);
+        let arm = Vec3::new(
+            graph.nodes[other].x - center.x,
+            0.0,
+            graph.nodes[other].z - center.z,
+        )
+        .normalize_or_zero();
+        if arm == Vec3::ZERO {
+            continue;
+        }
+        let along = rel.dot(arm);
+        if (along - SIDEWALK_CENTER).abs() > CROSSWALK_WIDTH * 0.5 {
+            continue;
+        }
+        let lateral = (rel.x * arm.z - rel.z * arm.x).abs();
+        if lateral <= ROAD_HALF_WIDTH {
+            return Some((node, edge));
+        }
+    }
+    None
 }
 
 fn set_key(keys: &mut ButtonInput<KeyCode>, key: KeyCode, pressed: bool) {
@@ -169,6 +210,15 @@ struct CheckState {
     stops_yellow: u32,
     stops_green: u32,
     red_runs: u32,
+    /// Crosswalk currently occupied by each live pedestrian (None = on none).
+    ped_crosswalk: HashMap<Entity, Option<CrosswalkId>>,
+    ped_count_sum: f64,
+    ped_count_samples: u64,
+    ped_crossings: u32,
+    ped_illegal_starts: u32,
+    npc_ped_conflicts: u32,
+    /// NPC/pedestrian pairs currently within the conflict distance.
+    conflict_pairs: HashSet<(Entity, Entity)>,
 }
 
 impl Default for CheckState {
@@ -186,6 +236,13 @@ impl Default for CheckState {
             stops_yellow: 0,
             stops_green: 0,
             red_runs: 0,
+            ped_crosswalk: HashMap::new(),
+            ped_count_sum: 0.0,
+            ped_count_samples: 0,
+            ped_crossings: 0,
+            ped_illegal_starts: 0,
+            npc_ped_conflicts: 0,
+            conflict_pairs: HashSet::new(),
         }
     }
 }
@@ -200,6 +257,7 @@ fn observe_world(
     players: Query<(&Transform, &Velocity), With<Player>>,
     members: Query<(), With<ChunkMember>>,
     npcs: Query<(Entity, &NpcCar, &Transform)>,
+    peds: Query<(Entity, &Transform), With<Pedestrian>>,
     mut state: Local<CheckState>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -274,8 +332,10 @@ fn observe_world(
 
     // NPC stop and red-run checks.
     let mut live: HashSet<Entity> = HashSet::new();
+    let mut npc_positions: Vec<(Entity, Vec3)> = Vec::new();
     for (entity, car, npc_tf) in &npcs {
         live.insert(entity);
+        npc_positions.push((entity, npc_tf.translation));
         let to_node = graph.other(car.edge, car.from);
         let axis = graph.edges[car.edge].axis;
         let mut stop_signal: Option<Signal> = None;
@@ -327,6 +387,59 @@ fn observe_world(
     }
     state.tracks.retain(|entity, _| live.contains(entity));
 
+    // Pedestrian metrics: crosswalk entries and illegal starts.
+    let mut ped_positions: Vec<(Entity, Vec3)> = Vec::new();
+    for (entity, ped_tf) in &peds {
+        let pos = ped_tf.translation;
+        ped_positions.push((entity, pos));
+        let crosswalk = crosswalk_at(&graph, pos);
+        let previous = state.ped_crosswalk.insert(entity, crosswalk).flatten();
+        if let Some((node, edge)) = crosswalk {
+            if previous != Some((node, edge)) {
+                state.ped_crossings += 1;
+                let axis = graph.edges[edge].axis;
+                let allowed_now = graph.crossing_allowed(node, axis, t);
+                let allowed_earlier = graph.crossing_allowed(node, axis, t - 0.5);
+                if !allowed_now && !allowed_earlier {
+                    state.ped_illegal_starts += 1;
+                    println!(
+                        "PED_ILLEGAL_START t={:.2} entity={:?} node={} axis={:?}",
+                        t, entity, node, axis
+                    );
+                }
+            }
+        }
+    }
+    let live_peds: HashSet<Entity> = ped_positions.iter().map(|(e, _)| *e).collect();
+    state.ped_crosswalk.retain(|e, _| live_peds.contains(e));
+    if t >= PED_AVG_START_TIME {
+        state.ped_count_sum += ped_positions.len() as f64;
+        state.ped_count_samples += 1;
+    }
+
+    // NPC/pedestrian proximity: count each pair entering conflict distance
+    // once, not every frame it stays close.
+    let mut near_pairs: HashSet<(Entity, Entity)> = HashSet::new();
+    for &(npc_entity, npc_pos) in &npc_positions {
+        for &(ped_entity, ped_pos) in &ped_positions {
+            let dx = npc_pos.x - ped_pos.x;
+            let dz = npc_pos.z - ped_pos.z;
+            if dx * dx + dz * dz <= NPC_PED_CONFLICT_DISTANCE * NPC_PED_CONFLICT_DISTANCE {
+                near_pairs.insert((npc_entity, ped_entity));
+            }
+        }
+    }
+    for &(npc_entity, ped_entity) in &near_pairs {
+        if !state.conflict_pairs.contains(&(npc_entity, ped_entity)) {
+            state.npc_ped_conflicts += 1;
+            println!(
+                "NPC_PED_CONFLICT t={:.2} npc={:?} ped={:?}",
+                t, npc_entity, ped_entity
+            );
+        }
+    }
+    state.conflict_pairs = near_pairs;
+
     // End condition: 3 boundaries and 60 s, or the 120 s timeout.
     let done = (state.boundaries >= 3
         && t >= MIN_RUN_TIME
@@ -334,14 +447,22 @@ fn observe_world(
         && t >= state.screenshot_quiet_until)
         || t >= TIMEOUT;
     if done {
+        let peds_avg = if state.ped_count_samples > 0 {
+            state.ped_count_sum / state.ped_count_samples as f64
+        } else {
+            0.0
+        };
         let pass = state.boundaries >= 3
             && state.min_y >= MIN_CAR_Y
             && state.max_y <= MAX_CAR_Y
             && state.max_tilt_deg <= MAX_TILT_DEG
             && state.red_runs == 0
-            && state.stops_red > 0;
+            && state.stops_red > 0
+            && state.ped_crossings > 0
+            && state.ped_illegal_starts == 0
+            && state.npc_ped_conflicts == 0;
         println!(
-            "WORLD_CHECK boundaries={} min_y={:.3} max_y={:.3} max_tilt_deg={:.2} npc_stops_red={} npc_stops_yellow={} npc_stops_green={} red_runs={} result={}",
+            "WORLD_CHECK boundaries={} min_y={:.3} max_y={:.3} max_tilt_deg={:.2} npc_stops_red={} npc_stops_yellow={} npc_stops_green={} red_runs={} peds_avg={:.1} ped_crossings={} ped_illegal_starts={} npc_ped_conflicts={} result={}",
             state.boundaries,
             state.min_y,
             state.max_y,
@@ -350,6 +471,10 @@ fn observe_world(
             state.stops_yellow,
             state.stops_green,
             state.red_runs,
+            peds_avg,
+            state.ped_crossings,
+            state.ped_illegal_starts,
+            state.npc_ped_conflicts,
             if pass { "PASS" } else { "FAIL" },
         );
         if pass {
