@@ -1,4 +1,4 @@
-use crate::joint::{build_joint_with_spring, DEFAULT_SPRING_DAMPING, DEFAULT_SPRING_STIFFNESS};
+use crate::joint::build_joint;
 use crate::{spawn_wheel_with_props, CarSpec, WheelSpec};
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::*;
@@ -128,13 +128,10 @@ pub fn spawn_car_with_spec(
     #[cfg(not(feature = "graphics"))]
     let car_id = spawn_car_body_with_spec(cmd, Car::new(transform), spec, mass);
 
-    let spring_stiffness = DEFAULT_SPRING_STIFFNESS * wheel_mass_scale;
-    let spring_damping = DEFAULT_SPRING_DAMPING * wheel_mass_scale;
+    // The wheel joints keep the default spring values: Rapier's
+    // AccelerationBased motor model already scales them by body mass.
     let wheels = CarWheels::new(mounts.map(|mount| {
-        let joint = ImpulseJoint::new(
-            car_id,
-            build_joint_with_spring(mount.anchor, mount.left, spring_stiffness, spring_damping),
-        );
+        let joint = ImpulseJoint::new(car_id, build_joint(mount.anchor, mount.left));
         #[cfg(feature = "graphics")]
         let wheel_id = spawn_wheel_with_props(
             cmd,

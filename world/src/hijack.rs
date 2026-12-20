@@ -23,23 +23,6 @@ const SEDAN_BODY_HH: f32 = 0.35;
 /// sluggish starts without making light cars overpowered.
 const TORQUE_PER_KG: f32 = 1.2;
 
-fn wheel_radius(kind: VehicleKind) -> f32 {
-    match kind {
-        VehicleKind::Sedan | VehicleKind::Hatchback => 0.35,
-        VehicleKind::Suv | VehicleKind::Van => 0.4,
-        VehicleKind::Bus | VehicleKind::Truck => 0.5,
-    }
-}
-
-fn wheel_width(kind: VehicleKind) -> f32 {
-    match kind {
-        VehicleKind::Sedan | VehicleKind::Hatchback => 0.34,
-        VehicleKind::Suv => 0.36,
-        VehicleKind::Van => 0.38,
-        VehicleKind::Bus | VehicleKind::Truck => 0.45,
-    }
-}
-
 fn max_speed(kind: VehicleKind) -> f32 {
     match kind {
         VehicleKind::Sedan | VehicleKind::Hatchback | VehicleKind::Suv => 45.0,
@@ -56,18 +39,23 @@ fn body_half_height(kind: VehicleKind) -> f32 {
 }
 
 /// Physics spec for a hijacked vehicle of `kind`: body half-extents from
-/// `dims()`, kind-specific wheel size, top speed, and mass-proportional torque.
+/// `dims()`, wheel size and axle positions from `wheel_layout()` (the same
+/// values the NPC visual wheels use), top speed, and mass-proportional torque.
+/// The 4-wheel physical rear axle sits at the midpoint of the visual rear
+/// axles, so the 3-axle Truck gets one rear pair between its two rear axles.
 fn vehicle_spec(kind: VehicleKind) -> CarSpec {
     let dims = kind.dims();
+    let wheels = kind.wheel_layout();
     CarSpec::with_body(
         dims.width * 0.5,
         body_half_height(kind),
         dims.length * 0.5,
-        wheel_radius(kind),
-        wheel_width(kind),
+        wheels.radius,
+        wheels.width,
         max_speed(kind),
         kind.mass() * TORQUE_PER_KG,
     )
+    .with_axles(wheels.half_track, wheels.front_z, wheels.physical_rear_z())
 }
 
 /// Spawn height for the body origin of a hijacked `kind`: its resting height
@@ -187,13 +175,11 @@ pub fn hijack_system(
             spec,
             kind.mass(),
         );
-        commands
-            .entity(car)
-            .insert((
-                kind,
-                VehicleColor(request.color_index),
-                HijackMomentum(forward * request.speed),
-            ));
+        commands.entity(car).insert((
+            kind,
+            VehicleColor(request.color_index),
+            HijackMomentum(forward * request.speed),
+        ));
         spawn_vehicle_visual(
             &mut commands,
             car,
@@ -512,7 +498,8 @@ mod tests {
             };
             assert!(body_children > 0, "{kind:?} has body mesh children");
 
-            // Physics wheels use the kind's wheel size and are scaled to it.
+            // Physics wheels use the kind's wheel layout size and are scaled to it.
+            let layout = kind.wheel_layout();
             let wheels = app
                 .world()
                 .entity(car)
@@ -522,14 +509,11 @@ mod tests {
             for wheel in wheels {
                 let entity = app.world().entity(wheel);
                 let wheel_data = entity.get::<bevy_garage_car::Wheel>().expect("Wheel");
-                assert!((wheel_data.radius - wheel_radius(kind)).abs() < 1e-5);
-                assert!((wheel_data.width - wheel_width(kind)).abs() < 1e-5);
+                assert!((wheel_data.radius - layout.radius).abs() < 1e-5);
+                assert!((wheel_data.width - layout.width).abs() < 1e-5);
                 let tf = entity.get::<Transform>().expect("wheel Transform");
-                let expected_scale = Vec3::new(
-                    wheel_radius(kind) * 2.,
-                    wheel_width(kind),
-                    wheel_radius(kind) * 2.,
-                );
+                let expected_scale =
+                    Vec3::new(layout.radius * 2., layout.width, layout.radius * 2.);
                 assert!((tf.scale - expected_scale).length() < 1e-4);
             }
         }
@@ -547,6 +531,217 @@ mod tests {
             .1;
         assert_eq!(sedan_y, 0.47, "Sedan keeps the original spawn height");
         assert!(bus_y > sedan_y);
+    }
+
+    #[test]
+    fn physical_wheels_line_up_with_visual_wheel_layout() {
+        for kind in VehicleKind::ALL {
+            let mut app = hijack_app(loaded_car_res());
+            let car = hijacked_car(&mut app, kind, 0.7);
+            let layout = kind.wheel_layout();
+            let spec = vehicle_spec(kind);
+            let ground_offset = spec.ground_offset();
+
+            // Visual wheel centres in the car body's local frame: the visual
+            // root is at y = -ground_offset and visual wheels sit at y = radius
+            // in the ground plane frame.
+            let mut visual_centers = Vec::new();
+            for z in std::iter::once(layout.front_z).chain(layout.rear_z.iter().copied()) {
+                for side in [-1., 1.] {
+                    visual_centers.push(Vec3::new(
+                        side * layout.half_track,
+                        layout.radius - ground_offset,
+                        z,
+                    ));
+                }
+            }
+
+            // Physical wheel centres in the body's local frame.
+            let car_tf = *app.world().entity(car).get::<Transform>().unwrap();
+            let wheels = app
+                .world()
+                .entity(car)
+                .get::<CarWheels>()
+                .expect("CarWheels")
+                .entities;
+            assert_eq!(wheels.len(), 4, "{kind:?} physical wheel count");
+            let mut physical_centers = Vec::new();
+            for wheel in wheels {
+                let tf = *app.world().entity(wheel).get::<Transform>().unwrap();
+                let local = car_tf.rotation.inverse() * (tf.translation - car_tf.translation);
+                physical_centers.push(local);
+                let wheel_data = app
+                    .world()
+                    .entity(wheel)
+                    .get::<bevy_garage_car::Wheel>()
+                    .expect("Wheel");
+                assert!((wheel_data.radius - layout.radius).abs() < 1e-5);
+                assert!((wheel_data.width - layout.width).abs() < 1e-5);
+            }
+
+            // Front pair sits exactly on the visual front axle.
+            let front: Vec<Vec3> = physical_centers
+                .iter()
+                .copied()
+                .filter(|p| (p.z - layout.front_z).abs() < 1e-4)
+                .collect();
+            assert_eq!(front.len(), 2, "{kind:?} front axle count");
+            for side in [-1., 1.] {
+                let expected = Vec3::new(
+                    side * layout.half_track,
+                    layout.radius - ground_offset,
+                    layout.front_z,
+                );
+                assert!(
+                    front.iter().any(|p| p.distance(expected) < 1e-4),
+                    "{kind:?} front wheel missing at {expected:?}; got {front:?}"
+                );
+            }
+
+            // Rear pair: exact visual rear axle for single-axle kinds; midpoint
+            // of the two visual rear axles for the 3-axle Truck.
+            let expected_rear_z = layout.physical_rear_z();
+            let rear: Vec<Vec3> = physical_centers
+                .iter()
+                .copied()
+                .filter(|p| (p.z - expected_rear_z).abs() < 1e-4)
+                .collect();
+            assert_eq!(rear.len(), 2, "{kind:?} rear axle count");
+            for side in [-1., 1.] {
+                let expected = Vec3::new(
+                    side * layout.half_track,
+                    layout.radius - ground_offset,
+                    expected_rear_z,
+                );
+                assert!(
+                    rear.iter().any(|p| p.distance(expected) < 1e-4),
+                    "{kind:?} rear wheel missing at {expected:?}; got {rear:?}"
+                );
+            }
+
+            if kind == VehicleKind::Truck {
+                assert_eq!(layout.rear_z, &[-1.35, -2.55]);
+                assert!((expected_rear_z - (-1.95)).abs() < 1e-5);
+                assert_eq!(visual_centers.len(), 6, "Truck visual wheels");
+                for center in &visual_centers {
+                    assert!(
+                        physical_centers
+                            .iter()
+                            .any(|p| (p.x - center.x).abs() < 1e-4
+                                && (p.y - center.y).abs() < 1e-4),
+                        "Truck physical wheel column missing for {center:?}"
+                    );
+                }
+            } else {
+                assert_eq!(visual_centers.len(), 4, "{kind:?} visual wheels");
+                // Every physical centre coincides with its visual wheel centre.
+                for center in &visual_centers {
+                    assert!(
+                        physical_centers.iter().any(|p| p.distance(*center) < 1e-4),
+                        "{kind:?} physical/visual wheel mismatch at {center:?}; got {physical_centers:?}"
+                    );
+                }
+            }
+
+            // The body CarSpec carries the same wheel layout.
+            let body_spec = app.world().entity(car).get::<CarSpec>().expect("CarSpec");
+            assert!((body_spec.wheel_radius - layout.radius).abs() < 1e-5);
+            assert!((body_spec.wheel_width - layout.width).abs() < 1e-5);
+            for mount in &body_spec.wheel_mount {
+                assert!((mount.anchor.x.abs() - layout.half_track).abs() < 1e-5);
+                let expected_z = if mount.front {
+                    layout.front_z
+                } else {
+                    expected_rear_z
+                };
+                assert!((mount.anchor.z - expected_z).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn static_load_ride_height_is_similar_for_default_car_and_bus() {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use bevy_rapier3d::prelude::{
+            Friction, NoUserData, RapierPhysicsPlugin, RigidBody, TimestepMode,
+        };
+
+        fn settle(spec: CarSpec, mass: f32) -> (f32, f32) {
+            let ground_offset = spec.ground_offset();
+            let mut app = App::new();
+            app.add_plugins((
+                TransformPlugin,
+                TimePlugin,
+                RapierPhysicsPlugin::<NoUserData>::default(),
+            ));
+            app.insert_resource(TimestepMode::Fixed {
+                dt: 1.0 / 60.0,
+                substeps: 4,
+            });
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(1.0 / 60.0),
+            ));
+            app.world_mut().spawn((
+                Transform::from_xyz(0., -0.5, 0.),
+                RigidBody::Fixed,
+                Collider::cuboid(20., 0.5, 20.),
+                Friction::coefficient(1.0),
+            ));
+            let wheel_scene = Handle::<WorldAsset>::default();
+            let spawn_y = ground_offset + SPAWN_CLEARANCE;
+            let car = {
+                let mut commands = app.world_mut().commands();
+                spawn_car_with_spec(
+                    &mut commands,
+                    None,
+                    &wheel_scene,
+                    true,
+                    Transform::from_xyz(0., spawn_y, 0.),
+                    spec,
+                    mass,
+                )
+            };
+            app.world_mut().flush();
+            app.finish();
+            for _ in 0..240 {
+                app.update();
+            }
+            let y = app
+                .world()
+                .entity(car)
+                .get::<Transform>()
+                .expect("car Transform")
+                .translation
+                .y;
+            (ground_offset, y)
+        }
+
+        let (default_offset, default_y) = settle(CarSpec::default(), 1000.);
+        let bus_spec = vehicle_spec(VehicleKind::Bus);
+        let bus_offset = bus_spec.ground_offset();
+        let (_, bus_y) = settle(bus_spec, VehicleKind::Bus.mass());
+        let default_sag = default_offset - default_y;
+        let bus_sag = bus_offset - bus_y;
+
+        // Both settle just below their geometric resting height (millimetres
+        // of suspension sag, not sinking or floating away).
+        assert!(
+            (0.0..0.01).contains(&default_sag),
+            "default car sag {default_sag} (offset {default_offset}, y {default_y})"
+        );
+        assert!(
+            (0.0..0.01).contains(&bus_sag),
+            "bus sag {bus_sag} (offset {bus_offset}, y {bus_y})"
+        );
+        // Rapier's AccelerationBased motor makes stiffness/damping per-mass, so
+        // the 11x heavier Bus should deflect by about the same amount as the
+        // 1000 kg default car (mass-scaling the spring would shrink the Bus sag
+        // by roughly 11x).
+        let ratio = bus_sag / default_sag;
+        assert!(
+            (0.5..=2.0).contains(&ratio),
+            "bus sag {bus_sag} vs default car sag {default_sag} (ratio {ratio})"
+        );
     }
 
     #[test]

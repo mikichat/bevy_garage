@@ -28,6 +28,33 @@ impl VehicleDims {
     }
 }
 
+/// Positions and size of a kind's wheels in its visual frame: ground plane
+/// y = 0, forward +Z, centred on X. The NPC visual mesh and the physical
+/// (hijacked) car both derive their wheels from this table so they line up
+/// at the moment of hijacking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelLayout {
+    /// Z of the front axle (relative to the vehicle origin).
+    pub front_z: f32,
+    /// Z of each rear axle; the Truck has two rear axles.
+    pub rear_z: &'static [f32],
+    /// Distance from the centreline to each wheel's centre.
+    pub half_track: f32,
+    /// Wheel radius in metres.
+    pub radius: f32,
+    /// Wheel width (thickness along X) in metres.
+    pub width: f32,
+}
+
+impl WheelLayout {
+    /// Z of the single rear axle on the 4-wheel physical car: the midpoint of
+    /// all visual rear axles (identical to the only axle for single-axle kinds).
+    pub fn physical_rear_z(&self) -> f32 {
+        let sum: f32 = self.rear_z.iter().sum();
+        sum / self.rear_z.len() as f32
+    }
+}
+
 impl VehicleKind {
     pub const ALL: [VehicleKind; 6] = [
         VehicleKind::Sedan,
@@ -51,6 +78,29 @@ impl VehicleKind {
             length,
             width,
             height,
+        }
+    }
+
+    /// Wheel centres, radius and width for this kind. Both the visual wheels
+    /// and the hijacked physical car's wheel mounts use these values.
+    pub fn wheel_layout(self) -> WheelLayout {
+        let (front_z, rear_z, radius, width): (f32, &'static [f32], f32, f32) = match self {
+            VehicleKind::Sedan => (1.40, &[-1.45], 0.33, 0.22),
+            VehicleKind::Hatchback => (1.15, &[-1.25], 0.31, 0.20),
+            VehicleKind::Suv => (1.45, &[-1.48], 0.39, 0.24),
+            VehicleKind::Van => (1.65, &[-1.70], 0.40, 0.24),
+            VehicleKind::Bus => (3.60, &[-3.40], 0.50, 0.30),
+            VehicleKind::Truck => (2.35, &[-1.35, -2.55], 0.48, 0.30),
+        };
+        // Keep each wheel's outer face 0.02 m inside the body width, matching
+        // the rule the visual mesh used before the table existed.
+        let half_track = self.dims().width * 0.5 - width * 0.5 - 0.02;
+        WheelLayout {
+            front_z,
+            rear_z,
+            half_track,
+            radius,
+            width,
         }
     }
 
@@ -316,13 +366,13 @@ impl PartBuilder {
         self.block(part, (-outer_x, -inner_x), y, z);
     }
 
-    /// Adds four wheels per axle (left/right), resting on y = 0.
-    fn axle_wheels(&mut self, width: f32, radius: f32, thickness: f32, axles_z: &[f32]) {
-        let half_track = width * 0.5 - thickness * 0.5 - 0.02;
-        for &z in axles_z {
+    /// Adds a left/right pair of wheels per axle from `layout`, resting on y = 0.
+    fn axle_wheels(&mut self, layout: &WheelLayout) {
+        let axles_z = std::iter::once(layout.front_z).chain(layout.rear_z.iter().copied());
+        for z in axles_z {
             for side in [-1., 1.] {
-                let mesh = Mesh::from(Cylinder::new(radius, thickness)).transformed_by(
-                    Transform::from_xyz(side * half_track, radius, z)
+                let mesh = Mesh::from(Cylinder::new(layout.radius, layout.width)).transformed_by(
+                    Transform::from_xyz(side * layout.half_track, layout.radius, z)
                         .with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
                 );
                 self.parts[PART_WHEEL].push(mesh);
@@ -362,7 +412,6 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
                 (0.64, 0.78),
                 (-(l - 0.01), -2.22),
             );
-            b.axle_wheels(d.width, 0.33, 0.22, &[1.40, -1.45]);
         }
         VehicleKind::Hatchback => {
             // Short body with the cabin carried all the way to the rear.
@@ -385,7 +434,6 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
                 (0.68, 0.84),
                 (-(l - 0.01), -1.88),
             );
-            b.axle_wheels(d.width, 0.31, 0.20, &[1.15, -1.25]);
         }
         VehicleKind::Suv => {
             b.block(
@@ -405,7 +453,6 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
             b.block(PART_TRIM, (-w, w), (0.46, 0.72), (-l, -2.28));
             b.mirrored_pair(PART_HEADLIGHT, 0.50, 0.82, (0.78, 0.94), (2.31, 2.37));
             b.mirrored_pair(PART_TAILLIGHT, 0.56, 0.84, (0.80, 0.98), (-2.37, -2.31));
-            b.axle_wheels(d.width, 0.39, 0.24, &[1.45, -1.48]);
         }
         VehicleKind::Van => {
             // Tall cargo box with a short low bonnet in front.
@@ -424,7 +471,6 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
             b.block(PART_TRIM, (-w, w), (0.38, 0.64), (-l, -2.46));
             b.mirrored_pair(PART_HEADLIGHT, 0.52, 0.84, (0.86, 1.02), (2.51, 2.57));
             b.mirrored_pair(PART_TAILLIGHT, 0.72, 0.92, (0.94, 1.24), (-2.59, -2.53));
-            b.axle_wheels(d.width, 0.40, 0.24, &[1.65, -1.70]);
         }
         VehicleKind::Bus => {
             // Long fixed-paint body with window strips, doors and a lit destination sign.
@@ -445,7 +491,6 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
             b.mirrored_pair(PART_HEADLIGHT, 0.55, 0.87, (0.86, 1.04), (5.70, l));
             b.mirrored_pair(PART_TAILLIGHT, 0.81, 1.09, (0.92, 1.18), (-l, -5.70));
             b.block(PART_SIGN, (-0.90, 0.90), (2.86, 3.14), (5.68, 5.73));
-            b.axle_wheels(d.width, 0.50, 0.30, &[3.60, -3.40]);
         }
         VehicleKind::Truck => {
             // Painted driving cab up front, separate light-gray cargo box behind a gap.
@@ -458,9 +503,9 @@ fn build_kind_parts(kind: VehicleKind) -> [Vec<Mesh>; PART_COUNT] {
             b.block(PART_TRIM, (-1.19, 1.19), (0.55, 0.75), (-l, -3.65));
             b.mirrored_pair(PART_HEADLIGHT, 0.52, 0.86, (0.96, 1.14), (3.66, 3.72));
             b.mirrored_pair(PART_TAILLIGHT, 0.68, 0.96, (1.08, 1.24), (-3.74, -3.68));
-            b.axle_wheels(d.width, 0.48, 0.30, &[2.35, -1.35, -2.55]);
         }
     }
+    b.axle_wheels(&kind.wheel_layout());
     b.parts
 }
 
@@ -777,6 +822,73 @@ mod tests {
                     "{kind:?} with_wheels={with_wheels} spawned {count} entities"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn wheel_layout_matches_visual_wheel_meshes() {
+        for kind in VehicleKind::ALL {
+            let layout = kind.wheel_layout();
+            let axles: Vec<f32> = std::iter::once(layout.front_z)
+                .chain(layout.rear_z.iter().copied())
+                .collect();
+            let mut expected = Vec::new();
+            for z in &axles {
+                for side in [-1., 1.] {
+                    expected.push(Vec3::new(side * layout.half_track, layout.radius, *z));
+                }
+            }
+            let parts = build_kind_parts(kind);
+            let wheels = &parts[PART_WHEEL];
+            assert_eq!(wheels.len(), expected.len(), "{kind:?} visual wheel count");
+            let mut centers = Vec::new();
+            for wheel in wheels {
+                let positions = wheel
+                    .attribute(Mesh::ATTRIBUTE_POSITION)
+                    .and_then(|attr| attr.as_float3())
+                    .expect("wheel mesh positions");
+                let mut min = Vec3::splat(f32::INFINITY);
+                let mut max = Vec3::splat(f32::NEG_INFINITY);
+                for p in positions {
+                    let v = Vec3::from_array(*p);
+                    min = min.min(v);
+                    max = max.max(v);
+                }
+                let size = max - min;
+                assert!(
+                    (size.x - layout.width).abs() < 1e-4
+                        && (size.y - layout.radius * 2.).abs() < 1e-4
+                        && (size.z - layout.radius * 2.).abs() < 1e-4,
+                    "{kind:?} wheel size {size:?} vs layout width {} radius {}",
+                    layout.width,
+                    layout.radius
+                );
+                centers.push((min + max) * 0.5);
+            }
+            for e in &expected {
+                assert!(
+                    centers.iter().any(|c| c.distance(*e) < 1e-4),
+                    "{kind:?} visual wheel missing at {e:?}; got {centers:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truck_rear_axles_use_their_midpoint_for_the_physical_axle() {
+        let truck = VehicleKind::Truck.wheel_layout();
+        assert_eq!(truck.rear_z, &[-1.35, -2.55]);
+        assert!((truck.physical_rear_z() - (-1.95)).abs() < 1e-5);
+        for kind in VehicleKind::ALL {
+            let layout = kind.wheel_layout();
+            let expected_rear_axles = if kind == VehicleKind::Truck { 2 } else { 1 };
+            assert_eq!(layout.rear_z.len(), expected_rear_axles, "{kind:?}");
+            if layout.rear_z.len() == 1 {
+                assert!((layout.physical_rear_z() - layout.rear_z[0]).abs() < 1e-6);
+            }
+            assert!(layout.half_track > 0. && layout.radius > 0. && layout.width > 0.);
+            // Wheel outer faces stay inside the kind's half-width.
+            assert!(layout.half_track + layout.width * 0.5 <= kind.dims().width * 0.5);
         }
     }
 
