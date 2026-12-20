@@ -223,7 +223,12 @@ mod tests {
             Some("[F] Exit car")
         );
         assert_eq!(
-            prompt_for(PlayerState::Driving, Some(0.5), Some(0.5), MAX_EXIT_SPEED + 0.01),
+            prompt_for(
+                PlayerState::Driving,
+                Some(0.5),
+                Some(0.5),
+                MAX_EXIT_SPEED + 0.01
+            ),
             None
         );
     }

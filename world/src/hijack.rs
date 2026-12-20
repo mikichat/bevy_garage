@@ -77,10 +77,9 @@ pub fn hijack_system(
             }
         }
 
-        let (Some(car_scene), Some(wheel_scene)) = (
-            car_res.car_scene.as_ref(),
-            car_res.wheel_scene.as_ref(),
-        ) else {
+        let (Some(car_scene), Some(wheel_scene)) =
+            (car_res.car_scene.as_ref(), car_res.wheel_scene.as_ref())
+        else {
             // The world crate does not enable bevy's `bevy_log` feature, so the
             // `warn!` macro is unavailable here; report on stderr instead.
             eprintln!(

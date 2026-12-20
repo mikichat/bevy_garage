@@ -1,7 +1,7 @@
 // 지면·청크별 도로/인도/빌딩/신호등 메시를 생성하고 신호등 색을 갱신하는 시스템
 use crate::{
     chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK, GRID, LANE_OFFSET,
-    ROAD_HALF_WIDTH, SIDEWALK_WIDTH,
+    ROAD_HALF_WIDTH, SIDEWALK_WIDTH, STOP_LINE_OFFSET,
 };
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
@@ -79,7 +79,9 @@ impl WorldAssets {
     }
 }
 
-fn building_materials(materials: &mut Assets<StandardMaterial>) -> [Handle<StandardMaterial>; BUILDING_STYLE_COUNT] {
+fn building_materials(
+    materials: &mut Assets<StandardMaterial>,
+) -> [Handle<StandardMaterial>; BUILDING_STYLE_COUNT] {
     // (hex color, roughness, metallic)
     let palette: [(&str, f32, f32); BUILDING_STYLE_COUNT] = [
         ("c9c4b8", 0.85, 0.0),  // light concrete
@@ -211,10 +213,7 @@ pub fn world_ground_start_system(
     // The main sun light travels in the YZ plane, so vertical walls facing +/-X
     // (the sides of north-south streets) only get weak ambient light. Two soft
     // shadowless fill lights from the sides keep the street canyon readable.
-    for dir in [
-        Vec3::new(-0.8, -0.5, 0.2),
-        Vec3::new(0.8, -0.5, 0.2),
-    ] {
+    for dir in [Vec3::new(-0.8, -0.5, 0.2), Vec3::new(0.8, -0.5, 0.2)] {
         commands.spawn((
             Name::new("world-fill-light"),
             DirectionalLight {
@@ -310,8 +309,8 @@ pub struct BlockPlan {
 
 fn split_largest(parcels: &mut Vec<Parcel>, rng: &mut StdRng, target: usize) {
     while parcels.len() < target {
-        let Some(idx) = (0..parcels.len())
-            .max_by(|&a, &b| parcels[a].area().total_cmp(&parcels[b].area()))
+        let Some(idx) =
+            (0..parcels.len()).max_by(|&a, &b| parcels[a].area().total_cmp(&parcels[b].area()))
         else {
             break;
         };
@@ -523,13 +522,16 @@ fn spawn_signal(commands: &mut Commands, assets: &WorldAssets, chunk: IVec2, pla
         format!("signal-pole-{}", plan.node),
         &assets.pole,
         pole_center,
-        Vec3::new(SIGNAL_POLE_THICKNESS, SIGNAL_POLE_HEIGHT, SIGNAL_POLE_THICKNESS),
+        Vec3::new(
+            SIGNAL_POLE_THICKNESS,
+            SIGNAL_POLE_HEIGHT,
+            SIGNAL_POLE_THICKNESS,
+        ),
     );
 
     // Lamp box on the traffic-facing side of the pole.
-    let lamp_center = plan.base
-        + Vec3::Y * (SIDEWALK_HEIGHT + SIGNAL_POLE_HEIGHT - 0.25)
-        - plan.dir * 0.28;
+    let lamp_center =
+        plan.base + Vec3::Y * (SIDEWALK_HEIGHT + SIGNAL_POLE_HEIGHT - 0.25) - plan.dir * 0.28;
     let lamp = spawn_box(
         commands,
         assets,
@@ -614,9 +616,7 @@ fn stop_line_plan(graph: &RoadGraph, edge_idx: usize, from: usize) -> StopLinePl
     let to_p = graph.nodes[to];
     let dir = (to_p - from_p).normalize();
     let right = dir.cross(Vec3::Y);
-    let center = to_p
-        - dir * (ROAD_HALF_WIDTH + STOP_LINE_SETBACK)
-        + right * LANE_OFFSET;
+    let center = to_p - dir * (STOP_LINE_OFFSET + STOP_LINE_SETBACK) + right * LANE_OFFSET;
     let size = match e.axis {
         RoadAxis::X => Vec2::new(STOP_LINE_THICKNESS, STOP_LINE_LENGTH),
         RoadAxis::Z => Vec2::new(STOP_LINE_LENGTH, STOP_LINE_THICKNESS),
@@ -985,7 +985,7 @@ mod tests {
     #[test]
     fn stop_lines_align_with_lanes_and_clear_npc_bumper() {
         let graph = RoadGraph::grid(GRID, BLOCK);
-        let lane_len = BLOCK - 2. * ROAD_HALF_WIDTH;
+        let lane_len = crate::LANE_LENGTH;
         // Mirrors world/src/traffic.rs: NPC car length 4.4 m; stopped car centre
         // is lane_end - 2.7 m, so its front bumper is lane_end - 0.5 m.
         const NPC_HALF_LENGTH: f32 = 2.2;
@@ -1013,7 +1013,7 @@ mod tests {
 
                 // The near edge (facing the approaching car) must be ahead of the
                 // NPC bumper, and the far edge must not cross the lane end.
-                let lane_start = from_p + dir * ROAD_HALF_WIDTH + right * LANE_OFFSET;
+                let lane_start = from_p + dir * STOP_LINE_OFFSET + right * LANE_OFFSET;
                 let progress = |p: Vec3| (p - lane_start).dot(dir);
                 let center_progress = progress(plan.center);
                 assert!((center_progress - (lane_len - STOP_LINE_SETBACK)).abs() < 1e-4);
@@ -1062,13 +1062,11 @@ mod tests {
                 let (cmin, cmax) = chunk_bounds(chunk);
                 let center = block_center(ix, iz).xz();
                 assert!(
-                    center.x - buildable > cmin.x + eps
-                        && center.x + buildable < cmax.x - eps,
+                    center.x - buildable > cmin.x + eps && center.x + buildable < cmax.x - eps,
                     "block {ix},{iz} crosses a vertical chunk boundary"
                 );
                 assert!(
-                    center.y - buildable > cmin.y + eps
-                        && center.y + buildable < cmax.y - eps,
+                    center.y - buildable > cmin.y + eps && center.y + buildable < cmax.y - eps,
                     "block {ix},{iz} crosses a horizontal chunk boundary"
                 );
                 let plan = plan_block(ix, iz);
@@ -1138,5 +1136,4 @@ mod tests {
         // GRID - 1 segments.
         assert_eq!(boundary_aligned_edges, 13 * (GRID - 1) * 2);
     }
-
 }

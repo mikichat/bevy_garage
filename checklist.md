@@ -43,3 +43,16 @@
 - [x] deskcrew 백그라운드 입력 플레이 확인: F 하차·안내 문구(Exit/Enter/Steal) 정상, F 반복 입력 중 탈취 후 차가 속도를 이어받아 교차로까지 이동·재탑승 확인, 패닉 없음. W 유지 입력은 백그라운드에서 이동이 확인되지 않아 청크 경계 주행·NPC 신호 정지는 미확인
 - [x] 청크 경계 주행·NPC 신호 정지 자동 검증 (`examples/open_world_check.rs`, 337f5a4): 경계 4회 통과(240·480·720·960 m), 차 높이 0.38~0.43 m, 최대 기울기 1.2°, NPC 빨간불 정지 124회, 신호 위반 0회, PASS
 - [x] 푸시
+
+# 오픈월드 3차: 보행자 AI
+
+목표: 오픈월드 인도를 NPC 보행자가 걷고, 교차로 횡단보도에서 신호를 지켜 건넌다. NPC 차는 보행자 앞에서 멈춘다.
+
+- [x] 공유 뼈대: 정지선 6 m → 10 m(`STOP_LINE_OFFSET`, 횡단보도 자리 확보), `LANE_LENGTH` 공용화, `crossing_allowed`, `Pedestrian` 마커, `pedestrian.rs` 스텁 → 59 passed, `open_world_check` PASS
+- [ ] 보행자 생성·보행·횡단: `world/src/pedestrian.rs` (워커 ped-ai)
+- [ ] 횡단보도 표시: `world/src/roads.rs` (워커 ped-crosswalk)
+- [ ] NPC 차의 보행자 양보 + 검증 예제 보행자 지표: `world/src/traffic.rs`, `examples/open_world_check.rs` (워커 ped-traffic)
+- [ ] 병합 후 빌드·테스트·`open_world_check`
+- [ ] 통합 리뷰 (Haiku, 읽기 전용)
+- [ ] 스크린샷 확인
+- [ ] 푸시

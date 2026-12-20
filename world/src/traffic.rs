@@ -6,7 +6,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::collections::HashSet;
 
-use crate::{chunk_of, ActiveChunks, RoadGraph, Signal, BLOCK, ROAD_HALF_WIDTH};
+use crate::{chunk_of, ActiveChunks, RoadGraph, Signal, LANE_LENGTH};
 
 /// Upper bound on simultaneously live NPC cars.
 pub const MAX_NPC: usize = 60;
@@ -50,7 +50,6 @@ const ROOF_LENGTH: f32 = 2.2;
 const ROOF_Z_OFFSET: f32 = -0.2;
 
 /// Length of a directed lane between two intersections (stop line to stop line).
-const LANE_LENGTH: f32 = BLOCK - 2.0 * ROAD_HALF_WIDTH;
 /// Car centre is kept this far before the lane end so the bumper stops at the line.
 const STOP_LINE_MARGIN: f32 = CAR_HALF_LENGTH + 0.5;
 /// Lane progress of the car centre when stopped just behind the stop line.
@@ -216,11 +215,14 @@ pub fn choose_next_edge(
             turns.push(cand);
         }
     }
-    let straight_weight = if straight.is_some() { STRAIGHT_WEIGHT } else { 0.0 };
+    let straight_weight = if straight.is_some() {
+        STRAIGHT_WEIGHT
+    } else {
+        0.0
+    };
     let total = straight_weight + TURN_WEIGHT * turns.len() as f32;
     if total <= 0.0 {
-        return graph
-            .node_edges[to]
+        return graph.node_edges[to]
             .iter()
             .copied()
             .find(|&cand| cand != edge)
@@ -638,10 +640,12 @@ pub fn traffic_spawn_system(
         return;
     }
 
-    let player_pose = player
-        .single()
-        .ok()
-        .map(|tf| (tf.translation, flat(tf.rotation * Vec3::Z).normalize_or_zero()));
+    let player_pose = player.single().ok().map(|tf| {
+        (
+            tf.translation,
+            flat(tf.rotation * Vec3::Z).normalize_or_zero(),
+        )
+    });
 
     let assets_owned: NpcCarAssets;
     let assets: &NpcCarAssets = match &assets {
@@ -905,6 +909,7 @@ pub fn traffic_drive_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BLOCK;
 
     fn lane_dir(graph: &RoadGraph, edge: usize, from: usize) -> Vec3 {
         let (start, end) = graph.lane(edge, from);
@@ -934,7 +939,11 @@ mod tests {
             }
         }
         assert!(straight > 2000, "straight should dominate: {straight}/4000");
-        assert_eq!(turns.len(), 2, "both perpendicular turns should be reachable");
+        assert_eq!(
+            turns.len(),
+            2,
+            "both perpendicular turns should be reachable"
+        );
     }
 
     #[test]
@@ -942,7 +951,12 @@ mod tests {
         let g = RoadGraph::grid(crate::GRID, BLOCK);
         // Corner nodes have degree 2: only the perpendicular edge is legal.
         let last = crate::GRID - 1;
-        for corner in [0usize, last, last * crate::GRID, crate::GRID * crate::GRID - 1] {
+        for corner in [
+            0usize,
+            last,
+            last * crate::GRID,
+            crate::GRID * crate::GRID - 1,
+        ] {
             assert_eq!(g.node_edges[corner].len(), 2);
             let edge = g.node_edges[corner][0];
             let from = g.other(edge, corner);
@@ -1090,7 +1104,11 @@ mod tests {
         assert!(!player_in_path(car, fwd, car + Vec3::new(0.0, 0.0, 10.5)));
         assert!(!player_in_path(car, fwd, car + Vec3::new(0.0, 0.0, -2.0)));
         assert!(player_in_path(car, Vec3::X, car + Vec3::new(8.0, 0.0, 1.5)));
-        assert!(!player_in_path(car, Vec3::X, car + Vec3::new(8.0, 0.0, 2.5)));
+        assert!(!player_in_path(
+            car,
+            Vec3::X,
+            car + Vec3::new(8.0, 0.0, 2.5)
+        ));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // 오픈월드 도시의 공유 도로 그래프·청크 좌표와 하위 시스템(도로·스트리밍·교통·플레이어)을 묶는 플러그인
 pub mod hijack;
+pub mod pedestrian;
 pub mod player;
 pub mod prompt;
 pub mod roads;
@@ -10,6 +11,7 @@ use bevy::prelude::*;
 use std::collections::HashSet;
 
 pub use hijack::*;
+pub use pedestrian::*;
 pub use player::*;
 pub use prompt::*;
 pub use roads::*;
@@ -28,6 +30,21 @@ pub const ROAD_HALF_WIDTH: f32 = 6.;
 pub const LANE_OFFSET: f32 = 2.5;
 /// Sidewalk width on each side of a road.
 pub const SIDEWALK_WIDTH: f32 = 4.;
+/// Pedestrians walk on the sidewalk centerline, this far from a road centerline.
+pub const SIDEWALK_CENTER: f32 = ROAD_HALF_WIDTH + SIDEWALK_WIDTH * 0.5;
+/// Width of a zebra crosswalk along the road. Each road arm has one crosswalk next to
+/// the intersection, centered `SIDEWALK_CENTER` from the intersection center, so it
+/// joins the sidewalk corners on both sides of the road.
+pub const CROSSWALK_WIDTH: f32 = 3.;
+/// Distance from an intersection center to the stop line (= lane end). Behind the
+/// crosswalk so stopped cars leave it free.
+pub const STOP_LINE_OFFSET: f32 = SIDEWALK_CENTER + CROSSWALK_WIDTH * 0.5 + 0.5;
+/// Length of one driving lane between two stop lines.
+pub const LANE_LENGTH: f32 = BLOCK - 2. * STOP_LINE_OFFSET;
+/// Pedestrian walking speed while crossing a road, m/s.
+pub const PED_CROSS_SPEED: f32 = 1.8;
+/// Seconds a pedestrian needs to cross one road (curb to curb).
+pub const PED_CROSS_TIME: f32 = 2. * ROAD_HALF_WIDTH / PED_CROSS_SPEED;
 /// Side length of a streaming chunk (square, aligned to world origin).
 pub const CHUNK_SIZE: f32 = 240.;
 /// Chunks within this Chebyshev distance of the focus chunk stay loaded.
@@ -123,7 +140,7 @@ impl RoadGraph {
     }
 
     /// Right-hand driving lane on `edge` when travelling away from node `from`:
-    /// (start, end), both at y = 0, each trimmed by `ROAD_HALF_WIDTH` from the
+    /// (start, end), both at y = 0, each trimmed by `STOP_LINE_OFFSET` from the
     /// intersection centers, so `end` is the stop line.
     pub fn lane(&self, edge: usize, from: usize) -> (Vec3, Vec3) {
         let a = self.nodes[from];
@@ -131,8 +148,8 @@ impl RoadGraph {
         let dir = (b - a).normalize();
         let right = dir.cross(Vec3::Y);
         (
-            a + dir * ROAD_HALF_WIDTH + right * LANE_OFFSET,
-            b - dir * ROAD_HALF_WIDTH + right * LANE_OFFSET,
+            a + dir * STOP_LINE_OFFSET + right * LANE_OFFSET,
+            b - dir * STOP_LINE_OFFSET + right * LANE_OFFSET,
         )
     }
 
@@ -163,6 +180,19 @@ impl RoadGraph {
         } else {
             Signal::Red
         }
+    }
+
+    /// Whether a pedestrian at intersection `node` may START crossing the road that
+    /// runs along `road_axis` at time `t`. Crossing that road means walking parallel
+    /// to the other axis, so it follows the other axis' light: it must be green now
+    /// and must not turn red before `PED_CROSS_TIME` has passed.
+    pub fn crossing_allowed(&self, node: usize, road_axis: RoadAxis, t: f32) -> bool {
+        let walk_axis = match road_axis {
+            RoadAxis::X => RoadAxis::Z,
+            RoadAxis::Z => RoadAxis::X,
+        };
+        self.signal(node, walk_axis, t) == Signal::Green
+            && self.signal(node, walk_axis, t + PED_CROSS_TIME) != Signal::Red
     }
 
     /// Ground bounds (min, max) in x/z covering the whole grid plus a margin of one block.
@@ -221,6 +251,11 @@ pub struct ChunkLoaded(pub IVec2);
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ChunkUnloaded(pub IVec2);
 
+/// Marks an NPC pedestrian root entity (spawned by `pedestrian_spawn_system`).
+/// NPC cars treat pedestrians as obstacles.
+#[derive(Component, Debug)]
+pub struct Pedestrian;
+
 /// Written by `enter_exit_car_system` when the on-foot player presses F next to an
 /// NPC car (closer than any physical car). The on-foot character is already
 /// despawned; `hijack_system` replaces the NPC with a drivable physical car.
@@ -256,6 +291,8 @@ impl Plugin for WorldPlugin {
                     player_on_foot_system.after(enter_exit_car_system),
                     hijack_system.after(enter_exit_car_system),
                     interaction_prompt_system.after(hijack_system),
+                    pedestrian_spawn_system.after(chunk_streaming_system),
+                    pedestrian_walk_system.after(pedestrian_spawn_system),
                 ),
             );
     }
@@ -289,7 +326,7 @@ mod tests {
         assert!((mid - center).dot(dir.cross(Vec3::Y)) > 0.);
         // Opposite lanes on opposite sides, LANE_OFFSET * 2 apart.
         assert!(((s1 + e1) * 0.5).distance((s2 + e2) * 0.5) - 2. * LANE_OFFSET < 1e-3);
-        assert!((e1 - s1).length() - (BLOCK - 2. * ROAD_HALF_WIDTH) < 1e-3);
+        assert!(((e1 - s1).length() - LANE_LENGTH).abs() < 1e-3);
     }
 
     #[test]
@@ -303,6 +340,33 @@ mod tests {
                 assert!(x == Signal::Red || z == Signal::Red, "node {node} t {t}");
                 t += 0.25;
             }
+        }
+    }
+
+    #[test]
+    fn crossing_only_with_parallel_green_and_enough_time() {
+        let g = RoadGraph::grid(4, BLOCK);
+        assert!(PED_CROSS_TIME < SIGNAL_GREEN + SIGNAL_YELLOW);
+        assert!(STOP_LINE_OFFSET > SIDEWALK_CENTER + CROSSWALK_WIDTH * 0.5);
+        for node in 0..g.nodes.len() {
+            let mut t = 0.;
+            let mut allowed_any = false;
+            while t < SIGNAL_CYCLE * 2. {
+                for (road, walk) in [(RoadAxis::X, RoadAxis::Z), (RoadAxis::Z, RoadAxis::X)] {
+                    if g.crossing_allowed(node, road, t) {
+                        allowed_any = true;
+                        // Cars on the crossed road are stopped for the whole crossing.
+                        let mut s = t;
+                        while s <= t + PED_CROSS_TIME {
+                            assert_ne!(g.signal(node, road, s), Signal::Green, "node {node} t {t}");
+                            s += 0.25;
+                        }
+                        assert_eq!(g.signal(node, walk, t), Signal::Green);
+                    }
+                }
+                t += 0.25;
+            }
+            assert!(allowed_any);
         }
     }
 

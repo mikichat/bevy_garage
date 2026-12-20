@@ -99,12 +99,7 @@ enum EntryTarget {
 
 /// Picks the nearest candidate within `range` across physical cars and NPC
 /// cars, measured horizontally (x/z). A physical car wins a distance tie.
-fn choose_entry(
-    origin: Vec3,
-    cars: &[Vec3],
-    npcs: &[Vec3],
-    range: f32,
-) -> Option<EntryTarget> {
+fn choose_entry(origin: Vec3, cars: &[Vec3], npcs: &[Vec3], range: f32) -> Option<EntryTarget> {
     let nearest_car = nearest_car_within(origin, cars, range);
     let nearest_npc = nearest_car_within(origin, npcs, range);
     match (nearest_car, nearest_npc) {
@@ -125,13 +120,7 @@ fn choose_entry(
 
 /// Tank-style planar step: rotate by `turn_input`, then move along the new
 /// forward direction by `forward_input` at walk or run speed.
-fn foot_step(
-    yaw: f32,
-    forward_input: f32,
-    turn_input: f32,
-    running: bool,
-    dt: f32,
-) -> (f32, Vec3) {
+fn foot_step(yaw: f32, forward_input: f32, turn_input: f32, running: bool, dt: f32) -> (f32, Vec3) {
     let new_yaw = yaw + turn_input.clamp(-1., 1.) * TURN_SPEED * dt;
     let speed = if running { RUN_SPEED } else { WALK_SPEED };
     let forward = Vec3::new(new_yaw.sin(), 0., new_yaw.cos());
@@ -326,9 +315,11 @@ pub fn enter_exit_car_system(
 
     let car_chunk = chunk_of(car_tf.translation);
     commands.entity(car_entity).remove::<Player>();
-    commands
-        .entity(car_entity)
-        .insert((ParkedCar { wheels }, parked_locked_axes(), ChunkMember(car_chunk)));
+    commands.entity(car_entity).insert((
+        ParkedCar { wheels },
+        parked_locked_axes(),
+        ChunkMember(car_chunk),
+    ));
     if let Some(wheels) = wheels {
         // Tag the wheels with the same chunk so unloading the parked car's
         // chunk despawns the body and all four wheels together.
@@ -450,8 +441,7 @@ pub fn player_on_foot_system(
         if grounded && motion.vertical_velocity < 0.0 {
             motion.vertical_velocity = 0.0;
         }
-        motion.vertical_velocity =
-            (motion.vertical_velocity - GRAVITY * dt).max(-TERMINAL_SPEED);
+        motion.vertical_velocity = (motion.vertical_velocity - GRAVITY * dt).max(-TERMINAL_SPEED);
         let vertical = Vec3::Y * motion.vertical_velocity * dt;
         controller.translation = Some(planar + vertical);
     }
@@ -477,7 +467,10 @@ mod tests {
             Vec3::new(1., 0., 0.),
             Vec3::new(5., 0., 0.),
         ];
-        assert_eq!(nearest_car_within(Vec3::ZERO, &positions, ENTER_RANGE), Some(1));
+        assert_eq!(
+            nearest_car_within(Vec3::ZERO, &positions, ENTER_RANGE),
+            Some(1)
+        );
     }
 
     #[test]
@@ -505,11 +498,18 @@ mod tests {
 
     #[test]
     fn exit_transform_follows_car_yaw_only() {
-        let car = Transform::from_xyz(5., 0.47, -3.)
-            .with_rotation(Quat::from_euler(EulerRot::YXZ, PI / 2., 0.35, -0.25));
+        let car = Transform::from_xyz(5., 0.47, -3.).with_rotation(Quat::from_euler(
+            EulerRot::YXZ,
+            PI / 2.,
+            0.35,
+            -0.25,
+        ));
         let exit = exit_transform(&car, 0.);
         let expected = car.translation + car.rotation * Vec3::X * EXIT_OFFSET;
-        assert!(approx_vec(exit.translation, Vec3::new(expected.x, 0.9, expected.z)));
+        assert!(approx_vec(
+            exit.translation,
+            Vec3::new(expected.x, 0.9, expected.z)
+        ));
 
         let exit_forward = exit.rotation * Vec3::Z;
         let car_forward = car.rotation * Vec3::Z;
@@ -679,7 +679,9 @@ mod tests {
             RigidBody::KinematicPositionBased
         );
         assert!(character_ref.get::<Collider>().is_some());
-        assert!(character_ref.get::<KinematicCharacterController>().is_some());
+        assert!(character_ref
+            .get::<KinematicCharacterController>()
+            .is_some());
         assert!(approx_vec(
             character_tf.translation,
             Vec3::new(12.5, 0.9, 20.)
@@ -739,8 +741,7 @@ mod tests {
             .unwrap()
             .translation = Vec3::new(4.5, 0.9, 0.);
         // An NPC-style entity with only a Transform has no Car and is ignored.
-        app.world_mut()
-            .spawn(Transform::from_xyz(4.5, 0., 0.));
+        app.world_mut().spawn(Transform::from_xyz(4.5, 0., 0.));
         press_f(&mut app);
         assert_eq!(player_count(&mut app), 1);
         assert!(!has_player(&app, car));
@@ -769,10 +770,7 @@ mod tests {
 
         // The first car is 2.5 m away; the second one is only 1 m away.
         let other_tf = Transform::from_xyz(3.5, 0.47, 0.);
-        let other_car = app
-            .world_mut()
-            .spawn((Car::new(other_tf), other_tf))
-            .id();
+        let other_car = app.world_mut().spawn((Car::new(other_tf), other_tf)).id();
         press_f(&mut app);
         assert_eq!(player_count(&mut app), 1);
         assert!(has_player(&app, other_car));
@@ -827,7 +825,11 @@ mod tests {
         }
 
         // Further frames keep the parked car and wheels pinned.
-        app.world_mut().entity_mut(car).get_mut::<Velocity>().unwrap().linear = Vec3::new(2., 0., 2.);
+        app.world_mut()
+            .entity_mut(car)
+            .get_mut::<Velocity>()
+            .unwrap()
+            .linear = Vec3::new(2., 0., 2.);
         app.world_mut()
             .entity_mut(wheel_entities[0])
             .get_mut::<Velocity>()
@@ -947,7 +949,12 @@ mod tests {
         );
         assert_eq!(choose_entry(Vec3::ZERO, &[], &[], ENTER_RANGE), None);
         assert_eq!(
-            choose_entry(Vec3::new(0., 100., 0.), &[], &[Vec3::new(4., 0., 0.)], ENTER_RANGE),
+            choose_entry(
+                Vec3::new(0., 100., 0.),
+                &[],
+                &[Vec3::new(4., 0., 0.)],
+                ENTER_RANGE
+            ),
             Some(EntryTarget::Npc(0))
         );
     }
@@ -1040,8 +1047,7 @@ mod tests {
         update_idle(&mut app);
         press_f(&mut app); // character waits at (2.5, 0.9, 0)
 
-        let npc_tf =
-            Transform::from_xyz(3.5, 0.2, 0.).with_rotation(Quat::from_rotation_y(0.75));
+        let npc_tf = Transform::from_xyz(3.5, 0.2, 0.).with_rotation(Quat::from_rotation_y(0.75));
         let npc = app.world_mut().spawn((npc_tf, npc_car(12.5))).id();
 
         press_f(&mut app);
