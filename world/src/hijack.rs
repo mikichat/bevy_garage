@@ -32,6 +32,25 @@ fn max_speed(kind: VehicleKind) -> f32 {
     }
 }
 
+/// Maximum front-wheel steering angle (radians) for `kind`. The car crate's
+/// default of 45° lets a Bus or Truck pivot almost in place, so larger kinds
+/// get smaller angles. Turning radius is `wheelbase / tan(angle)` with
+/// `wheelbase = front_z - physical_rear_z`: about 3.4 m for the Sedan, 2.9 m
+/// Hatchback, 3.8 m Suv, 4.8 m Van, 7.4 m Truck and 13.2 m Bus. Every kind
+/// stays under 20 m, so each can turn through a ROAD intersection of 20 m or
+/// less on a 120 m block. `max_steering_speed` is left unchanged, so esp.rs
+/// keeps the same speed-based steering response.
+fn max_steer_angle(kind: VehicleKind) -> f32 {
+    let degrees = match kind {
+        VehicleKind::Sedan | VehicleKind::Hatchback => 40.0,
+        VehicleKind::Suv => 38.0,
+        VehicleKind::Van => 35.0,
+        VehicleKind::Truck => 30.0,
+        VehicleKind::Bus => 28.0,
+    };
+    f32::to_radians(degrees)
+}
+
 /// Chassis half-height proportional to the kind's outer height, anchored so
 /// the Sedan keeps the original race-car `hh` (0.35 m).
 fn body_half_height(kind: VehicleKind) -> f32 {
@@ -40,13 +59,14 @@ fn body_half_height(kind: VehicleKind) -> f32 {
 
 /// Physics spec for a hijacked vehicle of `kind`: body half-extents from
 /// `dims()`, wheel size and axle positions from `wheel_layout()` (the same
-/// values the NPC visual wheels use), top speed, and mass-proportional torque.
+/// values the NPC visual wheels use), top speed, mass-proportional torque, and
+/// the per-kind maximum steering angle.
 /// The 4-wheel physical rear axle sits at the midpoint of the visual rear
 /// axles, so the 3-axle Truck gets one rear pair between its two rear axles.
 fn vehicle_spec(kind: VehicleKind) -> CarSpec {
     let dims = kind.dims();
     let wheels = kind.wheel_layout();
-    CarSpec::with_body(
+    let mut spec = CarSpec::with_body(
         dims.width * 0.5,
         body_half_height(kind),
         dims.length * 0.5,
@@ -55,7 +75,9 @@ fn vehicle_spec(kind: VehicleKind) -> CarSpec {
         max_speed(kind),
         kind.mass() * TORQUE_PER_KG,
     )
-    .with_axles(wheels.half_track, wheels.front_z, wheels.physical_rear_z())
+    .with_axles(wheels.half_track, wheels.front_z, wheels.physical_rear_z());
+    spec.wheel_max_angle = max_steer_angle(kind);
+    spec
 }
 
 /// Spawn height for the body origin of a hijacked `kind`: its resting height
@@ -754,5 +776,22 @@ mod tests {
         assert!((bus.wheel_max_torque / VehicleKind::Bus.mass() - TORQUE_PER_KG).abs() < 1e-4);
         assert!((sedan.wheel_max_torque / VehicleKind::Sedan.mass() - TORQUE_PER_KG).abs() < 1e-4);
         assert!(bus.wheel_max_torque > sedan.wheel_max_torque);
+    }
+
+    #[test]
+    fn hijack_truck_and_bus_steer_less_than_sedan() {
+        let sedan = vehicle_spec(VehicleKind::Sedan).wheel_max_angle;
+        assert!(vehicle_spec(VehicleKind::Truck).wheel_max_angle < sedan);
+        assert!(vehicle_spec(VehicleKind::Bus).wheel_max_angle < sedan);
+    }
+
+    #[test]
+    fn hijack_turning_radius_under_20m_for_every_kind() {
+        for kind in VehicleKind::ALL {
+            let wheels = kind.wheel_layout();
+            let wheelbase = wheels.front_z - wheels.physical_rear_z();
+            let radius = wheelbase / vehicle_spec(kind).wheel_max_angle.tan();
+            assert!(radius < 20.0, "{kind:?} turning radius {radius} m");
+        }
     }
 }
