@@ -54,7 +54,7 @@ pub enum Side {
 }
 
 impl Side {
-    fn slots<'a>(self, layout: &'a CityLayout) -> &'a [RoadsideSlot] {
+    fn slots(self, layout: &CityLayout) -> &[RoadsideSlot] {
         match self {
             Side::Left => &layout.left,
             Side::Right => &layout.right,
@@ -513,8 +513,8 @@ mod tests {
                     let clear = layout.is_clear(p, CLEAR_RADIUS, CLEAR_MIN_DISTANCE);
                     assert!(
                         !clear
-                            || (nearest_distance >= SIDEWALK_INNER
-                                && nearest_distance <= SIDEWALK_OUTER + 0.6),
+                            || (SIDEWALK_INNER..=SIDEWALK_OUTER + 0.6)
+                                .contains(&nearest_distance),
                         "{side:?} slot {slot} offset {offset}: nearest slot distance {nearest_distance}"
                     );
                     // The point stays near the band points of the two slots it is
@@ -643,8 +643,8 @@ mod tests {
         let walkable = WalkableSlots::from_layout(&layout);
         // Pedestrians stay clear of the traffic light poles at 9.5 m and keep
         // half a metre inside the outer sidewalk edge.
-        assert!(BAND_LOW >= 10.2);
-        assert!(BAND_HIGH <= SIDEWALK_OUTER - 0.5);
+        const _: () = assert!(BAND_LOW >= 10.2);
+        const _: () = assert!(BAND_HIGH <= SIDEWALK_OUTER - 0.5);
         for side in [Side::Left, Side::Right] {
             let slots = side.slots(&layout);
             let flags = walkable.flags(side);

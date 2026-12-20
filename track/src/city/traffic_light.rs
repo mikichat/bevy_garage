@@ -167,14 +167,12 @@ pub fn plan_traffic_lights(layout: &CityLayout) -> Vec<TrafficLightSpot> {
         .sum();
     let slot_count = layout.left.len().max(layout.right.len());
     let mut spots = Vec::new();
-    let mut ordinal = 0usize;
-    for index in (0..slot_count).step_by(SLOT_STRIDE) {
+    for (ordinal, index) in (0..slot_count).step_by(SLOT_STRIDE).enumerate() {
         let (side, along_sign) = if ordinal % 2 == 0 {
             (&layout.left, 1.)
         } else {
             (&layout.right, -1.)
         };
-        ordinal += 1;
         let Some(slot) = side.get(index) else {
             continue;
         };

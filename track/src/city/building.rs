@@ -68,12 +68,12 @@ pub fn plan_buildings(layout: &CityLayout) -> Vec<BuildingPlan> {
             if plans.len() >= MAX_BUILDINGS {
                 return plans;
             }
-            for row in 0..ROW_OFFSETS.len() {
+            for (row, row_chance) in ROW_CHANCE.iter().copied().enumerate() {
                 if plans.len() >= MAX_BUILDINGS {
                     return plans;
                 }
                 let roll: f32 = rng.random_range(0.0..1.0);
-                if roll > ROW_CHANCE[row] {
+                if roll > row_chance {
                     continue;
                 }
                 let plan = make_plan(&mut rng, slot, row);

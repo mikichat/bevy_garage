@@ -772,7 +772,7 @@ impl LaneBuckets {
         let entries = self.buckets.get(&key)?;
         let mut best: Option<AheadCar> = None;
         let mut consider = |distance: f32, other_half: f32| {
-            if distance > 0.0 && best.map_or(true, |b| distance < b.center_distance) {
+            if distance > 0.0 && best.is_none_or(|b| distance < b.center_distance) {
                 best = Some(AheadCar {
                     center_distance: distance,
                     other_half_length: other_half,
@@ -949,6 +949,7 @@ impl ObstacleBuckets {
 
 /// Spawns NPC cars on lanes of loaded chunks up to the density target and despawns
 /// cars whose current chunk is no longer active.
+#[allow(clippy::too_many_arguments)]
 pub fn traffic_spawn_system(
     mut commands: Commands,
     graph: Res<RoadGraph>,
@@ -979,7 +980,7 @@ pub fn traffic_spawn_system(
         return;
     }
 
-    let chunks_changed = cache.as_ref().map_or(true, |c| c.chunks != active.0);
+    let chunks_changed = cache.as_ref().is_none_or(|c| c.chunks != active.0);
     if chunks_changed {
         let (lanes, length) = scan_active_lanes(&graph, &active.0);
         *cache = Some(LoadedLaneCache {
@@ -1112,23 +1113,28 @@ fn spawn_npc_car(
 
 /// Moves NPC cars along lanes, turns at intersections, obeys signals, keeps distance
 /// from the car ahead, and stops for the player or any physical car in front of it.
+/// Player cars, physical cars and pedestrians that NPC traffic must avoid.
+type TrafficObstaclesQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Transform,
+        Option<&'static VehicleKind>,
+        Option<&'static Car>,
+        Option<&'static PedWalker>,
+    ),
+    (
+        Or<(With<Player>, With<Car>, With<Pedestrian>)>,
+        Without<NpcCar>,
+    ),
+>;
+
 pub fn traffic_drive_system(
     time: Res<Time>,
     graph: Res<RoadGraph>,
     corner_graph: Option<Res<CornerGraph>>,
     mut npcs: Query<(Entity, &mut NpcCar, &mut Transform, Option<&VehicleKind>), With<NpcCar>>,
-    obstacles: Query<
-        (
-            &Transform,
-            Option<&VehicleKind>,
-            Option<&Car>,
-            Option<&PedWalker>,
-        ),
-        (
-            Or<(With<Player>, With<Car>, With<Pedestrian>)>,
-            Without<NpcCar>,
-        ),
-    >,
+    obstacles: TrafficObstaclesQuery,
     mut rng: Local<Option<StdRng>>,
     mut scratch: Local<TrafficDriveScratch>,
 ) {

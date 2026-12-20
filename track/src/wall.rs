@@ -10,9 +10,9 @@ pub fn spawn_walls(
     cmd: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     handled_materials: &Res<MaterialHandle>,
-    indices_input: &Vec<u32>,
-    points: &Vec<Vec3>,
-    normals_input: &Vec<Vec3>,
+    indices_input: &[u32],
+    points: &[Vec3],
+    normals_input: &[Vec3],
 ) {
     let points_len = points.len() as u32;
     let material_lengh = 20.;
@@ -80,7 +80,7 @@ pub fn spawn_walls(
     }
 
     let mut indices: Vec<u32> = vec![];
-    indices.extend(indices_input.clone());
+    indices.extend_from_slice(indices_input);
     indices.extend(indices_input.iter().map(|ind| ind + points_len * 2));
     indices.extend(indices_input.iter().map(|ind| ind + points_len * 4));
 
@@ -110,7 +110,6 @@ pub fn spawn_walls(
         Friction {
             combine_rule: CoefficientCombineRule::Min,
             coefficient: 0.1,
-            ..default()
         },
         Collider::trimesh(collider_vertices, collider_indices).unwrap(),
         ColliderScale::Absolute(Vec3::ONE),

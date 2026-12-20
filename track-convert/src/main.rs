@@ -10,7 +10,7 @@ fn main() {
         .indentor("  ".to_string())
         .new_line("\n".to_string());
     let pos_ron = ron::ser::to_string_pretty(&model.positions, pretty_config).unwrap();
-    File::create(format!("assets/track-positions.ron"))
+    File::create("assets/track-positions.ron")
         .and_then(|mut file| file.write(pos_ron.as_bytes()))
         .expect("Error while writing scene to file");
     // let positions = model.positions;

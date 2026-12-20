@@ -28,7 +28,7 @@ impl FromWorld for MaterialHandle {
     fn from_world(world: &mut World) -> Self {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let quality = 2;
-        #[cfg(any(target_arch = "wasm32"))]
+        #[cfg(target_arch = "wasm32")]
         let quality = 5;
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         let quality = 10;

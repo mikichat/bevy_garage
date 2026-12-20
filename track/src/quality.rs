@@ -6,13 +6,16 @@ use bevy::prelude::*;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 const VISIBILITY: f32 = 200.;
-#[cfg(any(target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 const VISIBILITY: f32 = 400.;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 const VISIBILITY: f32 = 750.;
 
 const VISIBILITY_COLOR: f32 = VISIBILITY * 0.4;
 
+// The ParamSet type cannot be factored into a type alias here: doing so triggers
+// a higher-ranked lifetime error when Bevy converts the system in the plugin.
+#[allow(clippy::type_complexity)]
 pub fn far_culling(
     mut cmd: Commands,
     handled_materials: Res<MaterialHandle>,

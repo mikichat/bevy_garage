@@ -359,8 +359,8 @@ mod tests {
     #[test]
     fn crossing_only_with_parallel_green_and_enough_time() {
         let g = RoadGraph::grid(4, BLOCK);
-        assert!(PED_CROSS_TIME < SIGNAL_GREEN + SIGNAL_YELLOW);
-        assert!(STOP_LINE_OFFSET > SIDEWALK_CENTER + CROSSWALK_WIDTH * 0.5);
+        const _: () = assert!(PED_CROSS_TIME < SIGNAL_GREEN + SIGNAL_YELLOW);
+        const _: () = assert!(STOP_LINE_OFFSET > SIDEWALK_CENTER + CROSSWALK_WIDTH * 0.5);
         for node in 0..g.nodes.len() {
             let mut t = 0.;
             let mut allowed_any = false;

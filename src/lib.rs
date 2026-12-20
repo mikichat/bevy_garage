@@ -5,7 +5,6 @@ mod input;
 #[cfg(feature = "virtual_joystick")]
 pub mod joystick;
 mod spawn;
-use std::num::NonZeroUsize;
 
 use bevy::{
     diagnostic::FrameTimeDiagnosticsPlugin, ecs::system::SystemParam,
@@ -82,16 +81,21 @@ const FOOT_CAMERA_SCALE: f32 = 0.45;
 /// Vehicle length that keeps the default chase distance (about a sedan).
 const CAMERA_BASE_VEHICLE_LENGTH: f32 = 4.6;
 
+/// Newly added player vehicles whose chase camera distance follows their size.
+type ScaleVehiclesQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static bevy_garage_world::VehicleKind),
+    (
+        Added<bevy_garage_world::VehicleKind>,
+        With<bevy_garage_car::Car>,
+    ),
+>;
+
 fn camera_follow_scale_system(
     mut cmd: Commands,
     feet: Query<Entity, Added<bevy_garage_world::FootCharacter>>,
-    vehicles: Query<
-        (Entity, &bevy_garage_world::VehicleKind),
-        (
-            Added<bevy_garage_world::VehicleKind>,
-            With<bevy_garage_car::Car>,
-        ),
-    >,
+    vehicles: ScaleVehiclesQuery,
 ) {
     for entity in &feet {
         cmd.entity(entity)
@@ -223,7 +227,7 @@ impl BevyPhysicsHooks for MyPhysicsHooks {
         // let manifold = manifold.manifold;
         // manifold.data;
         // println!("solver_contacts={:?}", &manifold.solver_contacts);
-        for solver_contact in &mut *manifold.solver_contacts {
+        for _solver_contact in &mut *manifold.solver_contacts {
             // println!("solver {:?}", solver_contact.tangent_velocity);
             // solver_contact.warmstart_impulse = 0.0;
             // solver_contact.warmstart_tangent_impulse =

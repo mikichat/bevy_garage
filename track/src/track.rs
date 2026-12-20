@@ -91,7 +91,13 @@ impl Track {
             normals.push(Vec3::Y.into());
             normals.push(Vec3::Y.into());
         }
-        return (vertices, normals);
+        (vertices, normals)
+    }
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -68,6 +68,7 @@ pub struct StreamCache {
 /// Keeps `ActiveChunks` equal to the chunks within `LOAD_RADIUS` of the `Player`,
 /// writes `ChunkLoaded` / `ChunkUnloaded`, and despawns `ChunkMember` entities of
 /// unloaded chunks.
+#[allow(clippy::too_many_arguments)]
 pub fn chunk_streaming_system(
     mut commands: Commands,
     players: Query<&Transform, With<Player>>,

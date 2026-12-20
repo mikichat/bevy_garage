@@ -1,11 +1,6 @@
 use bevy::prelude::*;
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub struct Config {
     // pub cars_count: usize,
-}
-impl Default for Config {
-    fn default() -> Self {
-        Self {}
-    }
 }

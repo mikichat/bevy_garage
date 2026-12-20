@@ -30,12 +30,9 @@ pub fn spawn_road(
 ) -> Aabb {
     let mut blocks_indexes: Vec<Vec<usize>> = vec![];
     for i in 0..track.points.len() {
-        let block_i = i % BLOCK_SPAN;
-        if block_i == 0 {
-            if i + 1 < track.points.len() {
-                let ilast = i + 1 + BLOCK_SPAN;
-                blocks_indexes.push((i..ilast).collect());
-            }
+        if i + 1 < track.points.len() {
+            let ilast = i + 1 + BLOCK_SPAN;
+            blocks_indexes.push((i..ilast).collect());
         }
     }
     // dbg!(&blocks_indexes);
@@ -152,7 +149,6 @@ pub fn spawn_road(
         Friction {
             combine_rule: CoefficientCombineRule::Average,
             coefficient: 5.,
-            ..default()
         },
         Restitution::coefficient(0.1),
     ));

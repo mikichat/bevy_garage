@@ -52,7 +52,7 @@ pub fn dash_start_system(mut cmd: Commands, asset_server: Res<AssetServer>) {
 
     cmd.spawn(Node {
         width: Val::Percent(100.),
-        height: height.clone(),
+        height,
         justify_content: JustifyContent::Center,
         align_items: AlignItems::Center,
         ..default()
@@ -63,7 +63,7 @@ pub fn dash_start_system(mut cmd: Commands, asset_server: Res<AssetServer>) {
             .spawn((
                 Node {
                     width,
-                    height: height.clone(),
+                    height,
                     padding: UiRect::all(Val::Px(4.0)),
                     justify_content: JustifyContent::End,
                     align_items: AlignItems::End,
@@ -226,6 +226,9 @@ pub fn dash_start_system(mut cmd: Commands, asset_server: Res<AssetServer>) {
     });
 }
 
+// The ParamSet type cannot be factored into a type alias here: doing so triggers
+// a higher-ranked lifetime error when Bevy converts the system in the plugin.
+#[allow(clippy::type_complexity)]
 pub fn dash_speed_update_system(
     // mut texts: ParamSet<(
     //     Query<Query<&mut Text,mut Text, With<LapText>>,

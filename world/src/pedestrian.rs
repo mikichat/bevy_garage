@@ -118,8 +118,7 @@ impl CornerGraph {
     pub fn build(graph: &RoadGraph) -> Self {
         let node_count = graph.nodes.len();
         let mut corners = Vec::with_capacity(node_count * 4);
-        for node in 0..node_count {
-            let p = graph.nodes[node];
+        for &p in &graph.nodes {
             for sz in [-1i8, 1] {
                 for sx in [-1i8, 1] {
                     corners.push(
@@ -179,11 +178,11 @@ impl CornerGraph {
             (-1, 1, 1, 1, 2, RoadAxis::Z),
             (-1, -1, 1, -1, 3, RoadAxis::Z),
         ];
-        for node in 0..node_count {
+        for (node, node_arms) in arms.iter().enumerate() {
             for (sx0, sz0, sx1, sz1, arm, axis) in sides {
                 let a = Self::corner_index(node, sx0, sz0);
                 let b = Self::corner_index(node, sx1, sz1);
-                let kind = if arms[node][arm] {
+                let kind = if node_arms[arm] {
                     PedLinkKind::Crossing {
                         node,
                         road_axis: axis,
@@ -526,6 +525,7 @@ pub fn advance_walker(
 
 /// Spawns pedestrians on sidewalk links of active chunks up to the per-chunk
 /// target and despawns pedestrians whose current chunk is no longer active.
+#[allow(clippy::too_many_arguments)]
 pub fn pedestrian_spawn_system(
     mut commands: Commands,
     roads: Res<RoadGraph>,
@@ -541,7 +541,7 @@ pub fn pedestrian_spawn_system(
 ) {
     let graph_owned: CornerGraph;
     let cg: &CornerGraph = match &corner_graph {
-        Some(existing) => &**existing,
+        Some(existing) => existing,
         None => {
             graph_owned = CornerGraph::build(&roads);
             commands.insert_resource(graph_owned.clone());
@@ -563,7 +563,7 @@ pub fn pedestrian_spawn_system(
         return;
     }
 
-    let chunks_changed = cache.as_ref().map_or(true, |c| c.chunks != active.0);
+    let chunks_changed = cache.as_ref().is_none_or(|c| c.chunks != active.0);
     if chunks_changed {
         let sidewalk_links: Vec<usize> = (0..cg.links.len())
             .filter(|&i| cg.links[i].kind == PedLinkKind::Sidewalk)
@@ -585,7 +585,7 @@ pub fn pedestrian_spawn_system(
 
     let assets_owned: PedestrianAssets;
     let assets: &PedestrianAssets = match &assets {
-        Some(existing) => &**existing,
+        Some(existing) => existing,
         None => {
             assets_owned = PedestrianAssets::build(&mut meshes, &mut materials);
             commands.insert_resource(assets_owned.clone());
@@ -854,36 +854,61 @@ fn advance_knockdown(
 /// Walks pedestrians along the corner graph, obeys crossing signals, and swings
 /// their legs. Uses the same Res<Time> base as traffic_drive_system. Also knocks
 /// down pedestrians caught inside a moving player-driven car's rotated footprint.
+/// Pedestrians advanced by the walking system.
+type PedestrianWalkPedsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut PedWalker,
+        &'static PedLegs,
+        &'static mut Transform,
+        Option<&'static mut PedKnockdown>,
+    ),
+    (With<Pedestrian>, Without<NpcCar>),
+>;
+/// Leg transforms swung by the walking system.
+type PedestrianLegsQuery<'w, 's> = Query<
+    'w,
+    's,
+    &'static mut Transform,
+    (With<PedLeg>, Without<Pedestrian>, Without<NpcCar>),
+>;
+/// NPC cars that can knock down pedestrians.
+type PedestrianCarsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Transform, Option<&'static VehicleKind>),
+    (With<NpcCar>, Without<Pedestrian>, Without<PedLeg>),
+>;
+/// Player-driven cars that can knock down pedestrians.
+type PedestrianPlayerCarsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Transform,
+        Option<&'static Velocity>,
+        Option<&'static VehicleKind>,
+    ),
+    (
+        With<Car>,
+        With<Player>,
+        Without<Pedestrian>,
+        Without<NpcCar>,
+        Without<PedLeg>,
+    ),
+>;
+
+#[allow(clippy::too_many_arguments)]
 pub fn pedestrian_walk_system(
     mut commands: Commands,
     time: Res<Time>,
     roads: Res<RoadGraph>,
     corner_graph: Option<Res<CornerGraph>>,
-    mut peds: Query<
-        (
-            Entity,
-            &mut PedWalker,
-            &PedLegs,
-            &mut Transform,
-            Option<&mut PedKnockdown>,
-        ),
-        (With<Pedestrian>, Without<NpcCar>),
-    >,
-    mut legs: Query<&mut Transform, (With<PedLeg>, Without<Pedestrian>, Without<NpcCar>)>,
-    cars: Query<
-        (&Transform, Option<&VehicleKind>),
-        (With<NpcCar>, Without<Pedestrian>, Without<PedLeg>),
-    >,
-    player_cars: Query<
-        (&Transform, Option<&Velocity>, Option<&VehicleKind>),
-        (
-            With<Car>,
-            With<Player>,
-            Without<Pedestrian>,
-            Without<NpcCar>,
-            Without<PedLeg>,
-        ),
-    >,
+    mut peds: PedestrianWalkPedsQuery,
+    mut legs: PedestrianLegsQuery,
+    cars: PedestrianCarsQuery,
+    player_cars: PedestrianPlayerCarsQuery,
     mut rng: Local<Option<StdRng>>,
 ) {
     // Same real-time clock as the signals: no dt clamp, so slow frames move

@@ -5,7 +5,7 @@ use bevy_garage_track::SpawnCarOnTrackEvent;
 
 pub fn input_system(
     input: Res<ButtonInput<KeyCode>>,
-    mut camera_config: ResMut<CameraConfig>,
+    _camera_config: ResMut<CameraConfig>,
     mut cars: Query<(&mut Car, &mut CarWheels, Entity, &Transform), With<Player>>,
     mut cmd: Commands,
     mut car_spawn_events: MessageWriter<SpawnCarOnTrackEvent>,

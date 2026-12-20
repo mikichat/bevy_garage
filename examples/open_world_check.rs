@@ -322,6 +322,7 @@ fn kind_label(kind: VehicleKind) -> &'static str {
 
 /// Samples the world after all Update systems: tracks chunk crossings, car
 /// attitude and NPC signal stops/red runs, then decides when to stop the run.
+#[allow(clippy::too_many_arguments)]
 fn observe_world(
     mut commands: Commands,
     time: Res<Time>,

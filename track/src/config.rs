@@ -36,7 +36,7 @@ impl TrackConfig {
         let meters = rng.random_range(0.0..self.track_length);
         let (translate, quat) = self.get_transform_by_meter(meters);
         let transform = Transform::from_translation(translate).with_rotation(quat);
-        return (transform, meters);
+        (transform, meters)
     }
     pub fn get_transform_by_meter(&self, meters: f32) -> (Vec3, Quat) {
         let polyline = self.polyline.as_ref().unwrap();
@@ -51,8 +51,8 @@ impl TrackConfig {
             if new_seg_meters < shift {
                 seg_meters = new_seg_meters;
             } else {
-                let a: Vec3 = segment.a.into();
-                let dir: Vec3 = segment.direction().unwrap().into();
+                let a: Vec3 = segment.a;
+                let dir: Vec3 = segment.direction().unwrap();
                 let mut pos: Vec3 = a + dir * (shift - seg_meters);
                 pos.y = 0.47;
 

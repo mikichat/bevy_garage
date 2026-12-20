@@ -36,8 +36,8 @@ fn rapier_config_start_system(mut c: WriteRapierContext) {
 fn spawn_car_system(mut cmd: Commands, car_res: Res<CarRes>) {
     spawn_car(
         &mut cmd,
-        &car_res.car_scene.as_ref().unwrap(),
-        &car_res.wheel_scene.as_ref().unwrap(),
+        car_res.car_scene.as_ref().unwrap(),
+        car_res.wheel_scene.as_ref().unwrap(),
         true,
         Transform::from_translation(Vec3 {
             x: 0.,
