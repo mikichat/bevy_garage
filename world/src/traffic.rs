@@ -1,6 +1,6 @@
 // 도로 그래프 차선을 따라 달리며 신호를 지키는 NPC 차량(키네마틱)을 스폰·구동하는 시스템
 use bevy::prelude::*;
-use bevy_garage_car::{Player, STATIC_GROUP};
+use bevy_garage_car::{Car, Player, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -269,20 +269,42 @@ pub fn spawn_position_clear(
         .all(|p| (p - spawn_progress).abs() >= min_gap)
 }
 
-/// True when `player_pos` lies in the corridor ahead of a car at `car_pos` facing
+/// True when an obstacle (the player in a car or on foot, or any physical car)
+/// at `obstacle_pos` lies in the corridor ahead of a car at `car_pos` facing
 /// `forward`: up to 10 m ahead and within +/-2 m laterally (horizontal plane).
-pub fn player_in_path(car_pos: Vec3, forward: Vec3, player_pos: Vec3) -> bool {
+pub fn player_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3) -> bool {
     let fwd = flat(forward).normalize_or_zero();
     if fwd == Vec3::ZERO {
         return false;
     }
-    let rel = flat(player_pos - car_pos);
+    let rel = flat(obstacle_pos - car_pos);
     let along = rel.dot(fwd);
     if !(0.0..=PLAYER_BLOCK_DISTANCE).contains(&along) {
         return false;
     }
     let lateral = rel.x * fwd.z - rel.z * fwd.x;
     lateral.abs() <= PLAYER_BLOCK_HALF_WIDTH
+}
+
+/// Nearest room (metres the car centre may still advance) among obstacles inside
+/// the forward corridor. Smaller values come from the obstacle closest ahead.
+fn blocking_obstacle_room(car_pos: Vec3, forward: Vec3, obstacles: &[Vec3]) -> Option<f32> {
+    let fwd = flat(forward).normalize_or_zero();
+    if fwd == Vec3::ZERO {
+        return None;
+    }
+    let mut nearest: Option<f32> = None;
+    for &obstacle_pos in obstacles {
+        if player_in_path(car_pos, forward, obstacle_pos) {
+            let along = flat(obstacle_pos - car_pos).dot(fwd).max(0.0);
+            let room = (along - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+            nearest = Some(match nearest {
+                Some(current) => current.min(room),
+                None => room,
+            });
+        }
+    }
+    nearest
 }
 
 /// True when a spawn point is too close to the player or sits in the forward view
@@ -496,7 +518,7 @@ fn car_pose(graph: &RoadGraph, car: &NpcCar) -> (Vec3, Vec3) {
 
 /// Centre-to-centre path distance to the closest car ahead of `index`.
 /// Covers the same lane, cars turning off that lane, the front of the next lane for
-/// a turning car, and cars ahead on the same turn curve.
+/// a turning car, and other NPCs still turning into the same exit lane.
 fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<f32> {
     let me = &snapshots[index];
     let mut best: Option<f32> = None;
@@ -526,12 +548,15 @@ fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<f32> {
                 }
             }
             (Some(my_turn), Some(other_turn)) => {
-                if other.edge == me.edge
-                    && other.from == me.from
-                    && other_turn.next_edge == my_turn.next_edge
-                    && other_turn.distance > my_turn.distance
+                // Another NPC turning into the same exit lane, whether it came from our
+                // lane or another approach, is ahead while it is closer to the lane start.
+                let my_remaining = my_turn.curve.length - my_turn.distance;
+                let other_remaining = other_turn.curve.length - other_turn.distance;
+                if other_turn.next_edge == my_turn.next_edge
+                    && other_turn.to == my_turn.to
+                    && other_remaining < my_remaining - 1e-4
                 {
-                    consider(other_turn.distance - my_turn.distance);
+                    consider(my_remaining - other_remaining);
                 }
             }
         }
@@ -539,8 +564,10 @@ fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<f32> {
     best
 }
 
-/// Smallest progress among cars currently on lane `(edge, from)`.
-fn nearest_on_lane(
+/// Smallest along-lane coordinate among NPCs occupying or about to enter lane
+/// `(edge, from)`: cars already on it at `progress`, and cars still turning into it
+/// at `-(remaining curve distance)`.
+fn nearest_entering_lane(
     snapshots: &[NpcSnapshot],
     index: usize,
     edge: usize,
@@ -549,10 +576,18 @@ fn nearest_on_lane(
     snapshots
         .iter()
         .enumerate()
-        .filter(|(i, other)| {
-            *i != index && other.turn.is_none() && other.edge == edge && other.from == from
+        .filter_map(|(i, other)| {
+            if i == index {
+                return None;
+            }
+            match other.turn {
+                None if other.edge == edge && other.from == from => Some(other.progress),
+                Some(turn) if turn.next_edge == edge && turn.to == from => {
+                    Some(-(turn.curve.length - turn.distance))
+                }
+                _ => None,
+            }
         })
-        .map(|(_, other)| other.progress)
         .min_by(|a, b| a.total_cmp(b))
 }
 
@@ -712,12 +747,12 @@ fn spawn_npc_car(
 }
 
 /// Moves NPC cars along lanes, turns at intersections, obeys signals, keeps distance
-/// from the car ahead, and stops for the player in front of it.
+/// from the car ahead, and stops for the player or any physical car in front of it.
 pub fn traffic_drive_system(
     time: Res<Time>,
     graph: Res<RoadGraph>,
     mut npcs: Query<(Entity, &mut NpcCar, &mut Transform), With<NpcCar>>,
-    player: Query<&Transform, (With<Player>, Without<NpcCar>)>,
+    obstacles: Query<&Transform, (Or<(With<Player>, With<Car>)>, Without<NpcCar>)>,
     mut rng: Local<Option<StdRng>>,
 ) {
     let dt = time.delta_secs().min(0.1);
@@ -726,10 +761,8 @@ pub fn traffic_drive_system(
     }
     let now = time.elapsed_secs();
     let rng = rng.get_or_insert_with(|| StdRng::seed_from_u64(DRIVE_SEED));
-    let player_pose = player
-        .single()
-        .ok()
-        .map(|tf| (tf.translation, flat(tf.rotation * Vec3::Z).normalize_or_zero()));
+    // Player in a car or on foot, plus every physical car including parked ones.
+    let obstacle_positions: Vec<Vec3> = obstacles.iter().map(|tf| tf.translation).collect();
 
     let snapshots: Vec<NpcSnapshot> = npcs
         .iter()
@@ -765,10 +798,11 @@ pub fn traffic_drive_system(
                 stop_cap = stop_cap.min(STOP_POSITION);
             }
 
-            // Wait before the stop line when the planned exit lane has no room yet.
+            // Wait before the stop line when the planned exit lane has no room yet:
+            // a car still on its first stretch, or another NPC still turning into it.
             if dist_to_stop > 0.0 {
                 if let Some(next_edge) = car.next_edge {
-                    if let Some(p) = nearest_on_lane(&snapshots, index, next_edge, to) {
+                    if let Some(p) = nearest_entering_lane(&snapshots, index, next_edge, to) {
                         if p < CAR_LENGTH + MIN_FOLLOW_GAP {
                             target_speed = target_speed.min(speed_limit_for_distance(dist_to_stop));
                             stop_cap = stop_cap.min(STOP_POSITION);
@@ -777,13 +811,9 @@ pub fn traffic_drive_system(
                 }
             }
 
-            if let Some((player_pos, _)) = player_pose {
-                if player_in_path(my_pos, my_forward, player_pos) {
-                    target_speed = 0.0;
-                    let along = flat(player_pos - my_pos).dot(my_forward).max(0.0);
-                    let room = (along - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
-                    stop_cap = stop_cap.min(car.progress + room);
-                }
+            if let Some(room) = blocking_obstacle_room(my_pos, my_forward, &obstacle_positions) {
+                target_speed = 0.0;
+                stop_cap = stop_cap.min(car.progress + room);
             }
 
             target_speed = target_speed.clamp(0.0, car.cruise);
@@ -826,7 +856,7 @@ pub fn traffic_drive_system(
             }
         } else if let Some(mut turn) = car.turn {
             // Inside the intersection: signals no longer apply, keep following the
-            // next lane's front and the player.
+            // next lane's front (including other merging turners) and obstacles.
             let to = graph.other(car.edge, car.from);
             let mut stop_distance = f32::INFINITY;
             if let Some(center_dist) = nearest_ahead(&snapshots, index) {
@@ -834,13 +864,9 @@ pub fn traffic_drive_system(
                 target_speed = target_speed.min(speed_limit_for_distance(room));
                 stop_distance = stop_distance.min(turn.distance + room.max(0.0));
             }
-            if let Some((player_pos, _)) = player_pose {
-                if player_in_path(my_pos, my_forward, player_pos) {
-                    target_speed = 0.0;
-                    let along = flat(player_pos - my_pos).dot(my_forward).max(0.0);
-                    let room = (along - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
-                    stop_distance = stop_distance.min(turn.distance + room);
-                }
+            if let Some(room) = blocking_obstacle_room(my_pos, my_forward, &obstacle_positions) {
+                target_speed = 0.0;
+                stop_distance = stop_distance.min(turn.distance + room);
             }
 
             target_speed = target_speed.clamp(0.0, car.cruise);
@@ -887,8 +913,8 @@ mod tests {
 
     #[test]
     fn straight_is_preferred_but_turns_happen_at_interior_nodes() {
-        let g = RoadGraph::grid(5, BLOCK);
-        let node = 12; // interior node
+        let g = RoadGraph::grid(crate::GRID, BLOCK);
+        let node = (crate::GRID / 2) * crate::GRID + crate::GRID / 2; // interior node
         assert_eq!(g.node_edges[node].len(), 4);
         let edge = g.node_edges[node][0];
         let from = g.other(edge, node);
@@ -913,9 +939,10 @@ mod tests {
 
     #[test]
     fn border_intersections_never_choose_u_turn() {
-        let g = RoadGraph::grid(5, BLOCK);
+        let g = RoadGraph::grid(crate::GRID, BLOCK);
         // Corner nodes have degree 2: only the perpendicular edge is legal.
-        for corner in [0usize, 4, 20, 24] {
+        let last = crate::GRID - 1;
+        for corner in [0usize, last, last * crate::GRID, crate::GRID * crate::GRID - 1] {
             assert_eq!(g.node_edges[corner].len(), 2);
             let edge = g.node_edges[corner][0];
             let from = g.other(edge, corner);
@@ -949,8 +976,8 @@ mod tests {
 
     #[test]
     fn turn_curve_matches_lane_endpoints_and_tangents() {
-        let g = RoadGraph::grid(5, BLOCK);
-        let node = 12;
+        let g = RoadGraph::grid(crate::GRID, BLOCK);
+        let node = (crate::GRID / 2) * crate::GRID + crate::GRID / 2;
         let edge = g.node_edges[node][0];
         let from = g.other(edge, node);
         let (_, end) = g.lane(edge, from);
@@ -1128,7 +1155,7 @@ mod tests {
 
     #[test]
     fn loaded_lanes_only_cover_active_chunks() {
-        let g = RoadGraph::grid(5, BLOCK);
+        let g = RoadGraph::grid(crate::GRID, BLOCK);
         let (lanes, length) = scan_active_lanes(&g, &HashSet::new());
         assert!(lanes.is_empty());
         assert_eq!(length, 0.0);
@@ -1144,5 +1171,97 @@ mod tests {
             assert!(edge < g.edges.len());
             assert!(from == g.edges[edge].a || from == g.edges[edge].b);
         }
+    }
+
+    #[test]
+    fn blocking_obstacles_use_nearest_car_or_person_ahead() {
+        let car = Vec3::new(0.0, CAR_CENTER_Y, 0.0);
+        let fwd = Vec3::Z;
+        // A parked car 9 m ahead and an on-foot player 6 m ahead: the nearer wins.
+        let room_near = (6.0 - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        let room_far = (9.0 - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        let obstacles = [
+            car + Vec3::new(0.0, 0.0, 9.0),
+            car + Vec3::new(1.0, 0.0, 6.0),
+        ];
+        let room = blocking_obstacle_room(car, fwd, &obstacles).unwrap();
+        assert!((room - room_near).abs() < 1e-4);
+        assert!(room_near < room_far);
+        // Obstacles behind or outside the lateral corridor do not block the car.
+        let ignored = [
+            car + Vec3::new(0.0, 0.0, -4.0),
+            car + Vec3::new(3.0, 0.0, 5.0),
+            car + Vec3::new(0.0, 0.0, 12.0),
+        ];
+        assert!(blocking_obstacle_room(car, fwd, &ignored).is_none());
+        assert!(blocking_obstacle_room(car, fwd, &[]).is_none());
+    }
+
+    fn snapshot_turning(
+        edge: usize,
+        from: usize,
+        next_edge: usize,
+        to: usize,
+        distance: f32,
+        length: f32,
+    ) -> NpcSnapshot {
+        let curve = TurnCurve {
+            p0: Vec3::ZERO,
+            p1: Vec3::new(0.0, 0.0, length * 0.5),
+            p2: Vec3::new(0.0, 0.0, length),
+            length,
+        };
+        NpcSnapshot {
+            entity: Entity::PLACEHOLDER,
+            edge,
+            from,
+            progress: LANE_LENGTH,
+            turn: Some(TurnSnapshot {
+                next_edge,
+                to,
+                distance,
+                curve,
+            }),
+        }
+    }
+
+    fn snapshot_on_lane(edge: usize, from: usize, progress: f32) -> NpcSnapshot {
+        NpcSnapshot {
+            entity: Entity::PLACEHOLDER,
+            edge,
+            from,
+            progress,
+            turn: None,
+        }
+    }
+
+    #[test]
+    fn merging_turners_count_as_cars_ahead() {
+        // Two NPCs turning from different approaches into the same exit lane (20, 5).
+        let me = snapshot_turning(10, 1, 20, 5, 2.0, 10.0); // 8 m left to the exit lane
+        let other = snapshot_turning(11, 2, 20, 5, 7.0, 10.0); // 3 m left: ahead
+        let snapshots = [me, other];
+        let dist = nearest_ahead(&snapshots, 0).unwrap();
+        assert!((dist - 5.0).abs() < 1e-4);
+        // The trailing car does not see the one further from the exit lane start.
+        assert!(nearest_ahead(&snapshots, 1).is_none());
+
+        // A car still turning into the planned exit lane blocks the stop-line approach.
+        let snapshots = [
+            snapshot_on_lane(10, 1, 80.0),
+            snapshot_turning(12, 3, 20, 5, 8.0, 10.0), // 2 m left to enter lane (20, 5)
+            snapshot_on_lane(20, 5, 4.0),
+        ];
+        let coord = nearest_entering_lane(&snapshots, 0, 20, 5).unwrap();
+        assert!((coord - (-2.0)).abs() < 1e-4);
+        assert!(coord < CAR_LENGTH + MIN_FOLLOW_GAP);
+
+        // Once the turner has joined and moved clear of the first stretch, it is ok.
+        let cleared = [
+            snapshot_on_lane(10, 1, 80.0),
+            snapshot_on_lane(20, 5, CAR_LENGTH + MIN_FOLLOW_GAP),
+        ];
+        let coord = nearest_entering_lane(&cleared, 0, 20, 5).unwrap();
+        assert!(coord >= CAR_LENGTH + MIN_FOLLOW_GAP);
     }
 }
