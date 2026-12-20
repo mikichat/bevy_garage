@@ -42,9 +42,10 @@ pub const STOP_LINE_OFFSET: f32 = SIDEWALK_CENTER + CROSSWALK_WIDTH * 0.5 + 0.5;
 /// Length of one driving lane between two stop lines.
 pub const LANE_LENGTH: f32 = BLOCK - 2. * STOP_LINE_OFFSET;
 /// Pedestrian walking speed while crossing a road, m/s.
-pub const PED_CROSS_SPEED: f32 = 1.8;
-/// Seconds a pedestrian needs to cross one road (curb to curb).
-pub const PED_CROSS_TIME: f32 = 2. * ROAD_HALF_WIDTH / PED_CROSS_SPEED;
+pub const PED_CROSS_SPEED: f32 = 2.;
+/// Seconds a pedestrian needs for a whole crossing link, sidewalk corner to sidewalk
+/// corner (`2 * SIDEWALK_CENTER`), so the road part is covered with margin.
+pub const PED_CROSS_TIME: f32 = 2. * SIDEWALK_CENTER / PED_CROSS_SPEED;
 /// Side length of a streaming chunk (square, aligned to world origin).
 pub const CHUNK_SIZE: f32 = 240.;
 /// Chunks within this Chebyshev distance of the focus chunk stay loaded.
