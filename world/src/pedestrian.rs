@@ -1,11 +1,12 @@
 // 오픈월드 인도를 걷고 횡단보도에서 신호를 지켜 건너는 NPC 보행자 시스템
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
-use bevy_garage_car::Player;
+use bevy_garage_car::{Car, Player};
+use bevy_rapier3d::prelude::Velocity;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::collections::HashSet;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{
     chunk_of, ActiveChunks, NpcCar, Pedestrian, RoadAxis, RoadGraph, VehicleKind,
@@ -39,6 +40,24 @@ const CROSSWALK_CAR_CLEARANCE: f32 = 0.5;
 const STRIDE_LENGTH: f32 = 1.4;
 /// Maximum leg swing angle (radians).
 const LEG_SWING: f32 = 0.45;
+
+/// Minimum horizontal speed (m/s) of a player-driven car that knocks a pedestrian down.
+const KNOCK_SPEED_THRESHOLD: f32 = 1.5;
+/// Seconds the pedestrian takes to tip over sideways after being hit.
+const KNOCK_FALL_TIME: f32 = 0.4;
+/// Seconds the pedestrian stays lying on the ground before getting back up.
+const KNOCK_LIE_TIME: f32 = 4.0;
+/// Seconds the pedestrian takes to stand back up.
+const KNOCK_RISE_TIME: f32 = 0.4;
+/// Knock-back displacement per m/s of car speed (metres).
+const KNOCK_PUSH_PER_SPEED: f32 = 0.35;
+/// Upper limit on knock-back displacement (metres) so the pedestrian only slides a short way.
+const KNOCK_PUSH_MAX: f32 = 3.0;
+/// Footprint length/width (metres) of a player car without `VehicleKind` (base sedan 4.6 x 1.8).
+const DEFAULT_CAR_LENGTH: f32 = 4.6;
+const DEFAULT_CAR_WIDTH: f32 = 1.8;
+/// Extra slack (metres) on the broad-phase distance filter around a car rectangle.
+const KNOCK_FILTER_PAD: f32 = 0.05;
 
 // Humanoid dimensions (metres). The root transform sits at the feet.
 const TORSO_RADIUS: f32 = 0.22;
@@ -267,6 +286,32 @@ pub struct PedLegs {
 
 #[derive(Component, Debug)]
 pub struct PedLeg;
+
+/// Knock-down state of a pedestrian hit by a moving player-driven car. While this
+/// component is present the pedestrian ignores further hits, stops following the
+/// walk graph and is posed by the fall, lie and rise phases.
+#[derive(Component, Clone, Debug)]
+pub struct PedKnockdown {
+    /// Seconds elapsed since the hit.
+    pub elapsed: f32,
+    /// Feet position at the moment of the hit.
+    hit_position: Vec3,
+    /// Horizontal travel direction of the hitting car.
+    push_dir: Vec3,
+    /// Total knock-back distance, proportional to the car speed and capped.
+    push_distance: f32,
+    /// +1 to fall onto the pedestrian's local +X side, -1 for -X.
+    fall_side: f32,
+    /// Upright (yaw-only) root rotation at the moment of the hit.
+    upright_rotation: Quat,
+    /// Root position where the rise starts (lying push end) and ends (walkway).
+    rise_from: Vec3,
+    rise_to: Vec3,
+    /// Upright root rotation at the end of the rise.
+    rise_rotation_to: Quat,
+    /// True once the rise has been initialised.
+    rising: bool,
+}
 
 /// Shared meshes and materials for pedestrians, built lazily on first spawn.
 #[derive(Resource, Clone)]
@@ -671,18 +716,174 @@ fn spawn_pedestrian(
     commands.entity(root).insert((walker, PedLegs { left, right }));
 }
 
+/// Broad-phase footprint and knock-back values of one moving player-driven car.
+struct PlayerCarFootprint {
+    position: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    half_length: f32,
+    half_width: f32,
+    /// Squared radius of the rectangle's bounding circle plus a small pad.
+    filter_radius_sq: f32,
+    push_dir: Vec3,
+    push_distance: f32,
+}
+
+impl PedKnockdown {
+    fn new(transform: &Transform, footprint: &PlayerCarFootprint, lateral: f32) -> Self {
+        Self {
+            elapsed: 0.0,
+            hit_position: transform.translation,
+            push_dir: footprint.push_dir,
+            push_distance: footprint.push_distance,
+            fall_side: if lateral >= 0.0 { 1.0 } else { -1.0 },
+            upright_rotation: transform.rotation,
+            rise_from: Vec3::ZERO,
+            rise_to: Vec3::ZERO,
+            rise_rotation_to: transform.rotation,
+            rising: false,
+        }
+    }
+}
+
+fn flat_xz(v: Vec3) -> Vec3 {
+    Vec3::new(v.x, 0.0, v.z)
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Horizontal forward and right axes of a car rotation. Pitch and roll are
+/// projected away so the footprint stays a flat rotated rectangle.
+fn horizontal_car_axes(transform: &Transform) -> (Vec3, Vec3) {
+    let forward = flat_xz(transform.rotation * Vec3::Z)
+        .try_normalize()
+        .unwrap_or(Vec3::Z);
+    let right = flat_xz(transform.rotation * Vec3::X)
+        .try_normalize()
+        .unwrap_or_else(|| forward.cross(Vec3::Y).normalize_or_zero());
+    let right = (right - forward * right.dot(forward))
+        .try_normalize()
+        .unwrap_or_else(|| forward.cross(Vec3::Y).normalize_or_zero());
+    (forward, right)
+}
+
+/// First moving car rectangle containing the foot point `ped_pos`, with the
+/// pedestrian's lateral coordinate in that rectangle. A squared-distance broad
+/// phase rejects pedestrians far from the car before any rectangle work.
+fn player_car_overlapping(
+    footprints: &[PlayerCarFootprint],
+    ped_pos: Vec3,
+) -> Option<(&PlayerCarFootprint, f32)> {
+    for footprint in footprints {
+        let dx = ped_pos.x - footprint.position.x;
+        let dz = ped_pos.z - footprint.position.z;
+        if dx * dx + dz * dz > footprint.filter_radius_sq {
+            continue;
+        }
+        let offset = Vec3::new(dx, 0.0, dz);
+        let along = offset.dot(footprint.forward);
+        let lateral = offset.dot(footprint.right);
+        if along.abs() <= footprint.half_length && lateral.abs() <= footprint.half_width {
+            return Some((footprint, lateral));
+        }
+    }
+    None
+}
+
+/// Advances one knocked-down pedestrian through fall, lie and rise. Returns true
+/// on the frame the pedestrian is upright again and the component can be removed.
+fn advance_knockdown(
+    walker: &mut PedWalker,
+    down: &mut PedKnockdown,
+    transform: &mut Transform,
+    cg: &CornerGraph,
+    dt: f32,
+) -> bool {
+    down.elapsed += dt;
+    let fall_end = KNOCK_FALL_TIME;
+    let lie_end = fall_end + KNOCK_LIE_TIME;
+    let rise_end = lie_end + KNOCK_RISE_TIME;
+    let lying_rotation = down.upright_rotation * Quat::from_rotation_z(-down.fall_side * FRAC_PI_2);
+    // Raise the root by the torso radius while horizontal so the body rests on
+    // the pavement instead of sinking half a torso below it.
+    let pushed = down.hit_position + down.push_dir * down.push_distance + Vec3::Y * TORSO_RADIUS;
+
+    if down.elapsed < fall_end {
+        let t = smoothstep(down.elapsed / KNOCK_FALL_TIME);
+        transform.translation = down.hit_position.lerp(pushed, t);
+        transform.rotation = down.upright_rotation.slerp(lying_rotation, t);
+        return false;
+    }
+    if down.elapsed < lie_end {
+        transform.translation = pushed;
+        transform.rotation = lying_rotation;
+        return false;
+    }
+    if !down.rising {
+        down.rising = true;
+        down.rise_from = pushed;
+        // While getting up, slide back onto the walkway and re-anchor the walker
+        // there so the next walking frame continues without a teleport. A walker
+        // waiting at a corner keeps its end-of-link progress and stays waiting.
+        let link = &cg.links[walker.link];
+        if !walker.waiting {
+            let (start_corner, end_corner) = if walker.forward {
+                (link.a, link.b)
+            } else {
+                (link.b, link.a)
+            };
+            let a = cg.corners[start_corner];
+            let b = cg.corners[end_corner];
+            let ab = flat_xz(b - a);
+            let t = (flat_xz(pushed - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
+            walker.progress = t * link.length;
+        }
+        let pose = walker_pose(cg, walker);
+        down.rise_to = pose.position;
+        down.rise_rotation_to = yaw_rotation(pose.forward);
+    }
+    let t = smoothstep(((down.elapsed - lie_end) / KNOCK_RISE_TIME).clamp(0.0, 1.0));
+    transform.translation = down.rise_from.lerp(down.rise_to, t);
+    transform.rotation = lying_rotation.slerp(down.rise_rotation_to, t);
+    down.elapsed >= rise_end
+}
+
 /// Walks pedestrians along the corner graph, obeys crossing signals, and swings
-/// their legs. Uses the same Res<Time> base as traffic_drive_system.
+/// their legs. Uses the same Res<Time> base as traffic_drive_system. Also knocks
+/// down pedestrians caught inside a moving player-driven car's rotated footprint.
 pub fn pedestrian_walk_system(
+    mut commands: Commands,
     time: Res<Time>,
     roads: Res<RoadGraph>,
     corner_graph: Option<Res<CornerGraph>>,
     mut peds: Query<
-        (&mut PedWalker, &PedLegs, &mut Transform),
+        (
+            Entity,
+            &mut PedWalker,
+            &PedLegs,
+            &mut Transform,
+            Option<&mut PedKnockdown>,
+        ),
         (With<Pedestrian>, Without<NpcCar>),
     >,
     mut legs: Query<&mut Transform, (With<PedLeg>, Without<Pedestrian>, Without<NpcCar>)>,
-    cars: Query<(&Transform, Option<&VehicleKind>), (With<NpcCar>, Without<Pedestrian>, Without<PedLeg>)>,
+    cars: Query<
+        (&Transform, Option<&VehicleKind>),
+        (With<NpcCar>, Without<Pedestrian>, Without<PedLeg>),
+    >,
+    player_cars: Query<
+        (&Transform, Option<&Velocity>, Option<&VehicleKind>),
+        (
+            With<Car>,
+            With<Player>,
+            Without<Pedestrian>,
+            Without<NpcCar>,
+            Without<PedLeg>,
+        ),
+    >,
     mut rng: Local<Option<StdRng>>,
 ) {
     // Same real-time clock as the signals: no dt clamp, so slow frames move
@@ -697,7 +898,50 @@ pub fn pedestrian_walk_system(
     let now = time.elapsed_secs();
     let rng = rng.get_or_insert_with(|| StdRng::seed_from_u64(WALK_SEED));
 
-    for (mut walker, ped_legs, mut transform) in &mut peds {
+    // Only moving player-driven cars (including hijacked ones) can hit anyone.
+    // The footprint is rebuilt once per frame; pedestrians are filtered by
+    // squared distance before the rotated rectangle test.
+    let mut footprints: Vec<PlayerCarFootprint> = Vec::new();
+    for (car_transform, velocity, kind) in &player_cars {
+        let Some(velocity) = velocity else {
+            continue;
+        };
+        let horizontal = flat_xz(velocity.linear);
+        let speed = horizontal.length();
+        if speed < KNOCK_SPEED_THRESHOLD {
+            continue;
+        }
+        let (length, width) = match kind {
+            Some(kind) => {
+                let dims = kind.dims();
+                (dims.length, dims.width)
+            }
+            None => (DEFAULT_CAR_LENGTH, DEFAULT_CAR_WIDTH),
+        };
+        let half_length = length * 0.5;
+        let half_width = width * 0.5;
+        let (forward, right) = horizontal_car_axes(car_transform);
+        footprints.push(PlayerCarFootprint {
+            position: car_transform.translation,
+            forward,
+            right,
+            half_length,
+            half_width,
+            filter_radius_sq: half_length * half_length
+                + half_width * half_width
+                + KNOCK_FILTER_PAD,
+            push_dir: horizontal / speed,
+            push_distance: (speed * KNOCK_PUSH_PER_SPEED).min(KNOCK_PUSH_MAX),
+        });
+    }
+
+    for (entity, mut walker, ped_legs, mut transform, knockdown) in &mut peds {
+        if let Some(mut down) = knockdown {
+            if advance_knockdown(&mut walker, &mut down, &mut transform, &cg, dt) {
+                commands.entity(entity).remove::<PedKnockdown>();
+            }
+            continue;
+        }
         let previous = transform.translation;
         let pose = advance_walker(
             &cg,
@@ -754,6 +998,24 @@ pub fn pedestrian_walk_system(
             if let Ok(mut leg) = legs.get_mut(ped_legs.right) {
                 set_leg_transform(&mut leg, -HIP_X, -walker.swing);
             }
+        }
+
+        if footprints.is_empty() {
+            continue;
+        }
+        if let Some((footprint, lateral)) =
+            player_car_overlapping(&footprints, transform.translation)
+        {
+            walker.swing = 0.0;
+            if let Ok(mut leg) = legs.get_mut(ped_legs.left) {
+                set_leg_transform(&mut leg, HIP_X, 0.0);
+            }
+            if let Ok(mut leg) = legs.get_mut(ped_legs.right) {
+                set_leg_transform(&mut leg, -HIP_X, 0.0);
+            }
+            commands
+                .entity(entity)
+                .insert(PedKnockdown::new(&transform, footprint, lateral));
         }
     }
 }
@@ -1327,5 +1589,217 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 2 * PEDS_PER_CHUNK);
+    }
+
+    fn knockdown_app(
+        speed: f32,
+        kind: Option<VehicleKind>,
+        car_offset: Vec3,
+        car_yaw: f32,
+    ) -> (App, Entity, Entity) {
+        use bevy::app::App;
+
+        let (roads, cg) = test_graph();
+        let sidewalk = cg
+            .links
+            .iter()
+            .position(|l| l.kind == PedLinkKind::Sidewalk)
+            .expect("sidewalk link");
+        let len = cg.links[sidewalk].length;
+        let walker = test_walker(sidewalk, true, len * 0.5);
+        let pose = walker_pose(&cg, &walker);
+        let car_pos = pose.position + car_offset;
+        let forward = Quat::from_rotation_y(car_yaw) * Vec3::Z;
+        let mut app = App::new();
+        app.insert_resource(roads)
+            .insert_resource(cg)
+            .insert_resource(Time::<()>::default());
+        let left = app.world_mut().spawn((PedLeg, Transform::default())).id();
+        let right = app.world_mut().spawn((PedLeg, Transform::default())).id();
+        let ped = app
+            .world_mut()
+            .spawn((
+                Pedestrian,
+                Transform::from_translation(pose.position)
+                    .with_rotation(yaw_rotation(pose.forward)),
+                walker,
+                PedLegs { left, right },
+            ))
+            .id();
+        let mut car = app.world_mut().spawn((
+            Car::default(),
+            Player,
+            Transform::from_translation(Vec3::new(car_pos.x, 0.47, car_pos.z))
+                .with_rotation(Quat::from_rotation_y(car_yaw)),
+            Velocity {
+                linear: forward * speed,
+                angular: Vec3::ZERO,
+            },
+        ));
+        if let Some(kind) = kind {
+            car.insert(kind);
+        }
+        let car = car.id();
+        app.add_systems(Update, pedestrian_walk_system);
+        (app, ped, car)
+    }
+
+    fn step(app: &mut App, dt: f32) {
+        use std::time::Duration;
+        app.world_mut()
+            .resource_mut::<Time<()>>()
+            .advance_by(Duration::from_secs_f32(dt));
+        app.update();
+    }
+
+    /// Advances one frame and moves the car root by its linear velocity first,
+    /// standing in for the physics step so the car really passes over the pedestrian.
+    fn step_car(app: &mut App, car: Entity, dt: f32) {
+        let velocity = app.world().entity(car).get::<Velocity>().unwrap().linear;
+        app.world_mut()
+            .entity_mut(car)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation += velocity * dt;
+        step(app, dt);
+    }
+
+    #[test]
+    fn fast_player_car_knocks_pedestrian_down_and_pedestrian_recovers() {
+        let dt = 1.0 / 60.0;
+        let (mut app, ped, car) = knockdown_app(3.0, None, Vec3::ZERO, 0.0);
+        step_car(&mut app, car, dt);
+        assert!(
+            app.world().entity(ped).get::<PedKnockdown>().is_some(),
+            "3 m/s car inside the footprint must knock the pedestrian down"
+        );
+        let hit = *app.world().entity(ped).get::<Transform>().unwrap();
+
+        // 0.5 s after the hit: lying sideways after sliding in the car's travel direction (+Z).
+        // The car keeps moving through the pedestrian; the knockdown ignores further hits.
+        for _ in 0..29 {
+            step_car(&mut app, car, dt);
+        }
+        let lying = *app.world().entity(ped).get::<Transform>().unwrap();
+        let body_up = lying.rotation * Vec3::Y;
+        assert!(
+            body_up.y.abs() < 0.05,
+            "pedestrian lies sideways: up={body_up:?}"
+        );
+        assert!(
+            lying.translation.z - hit.translation.z > 0.5,
+            "pedestrian is pushed along car travel: hit={:?} lying={:?}",
+            hit.translation,
+            lying.translation
+        );
+        assert!(
+            (lying.translation.y - (hit.translation.y + TORSO_RADIUS)).abs() < 0.05,
+            "lying body rests on the ground: y={}",
+            lying.translation.y
+        );
+
+        // Around 4 s of lying: position and rotation stay put, the walk system does
+        // not overwrite them and the knockdown timer keeps running.
+        for _ in 0..60 {
+            step_car(&mut app, car, dt);
+        }
+        let still = *app.world().entity(ped).get::<Transform>().unwrap();
+        assert!(still.translation.abs_diff_eq(lying.translation, 1e-4));
+        assert!(still.rotation.abs_diff_eq(lying.rotation, 1e-4));
+        let down = app.world().entity(ped).get::<PedKnockdown>().unwrap();
+        assert!(
+            (down.elapsed - 1.5).abs() < 0.05,
+            "elapsed {}",
+            down.elapsed
+        );
+
+        // After fall + lie + rise (4.8 s) has passed, the pedestrian stands up and walks again.
+        for _ in 0..240 {
+            step_car(&mut app, car, dt);
+        }
+        assert!(
+            app.world().entity(ped).get::<PedKnockdown>().is_none(),
+            "pedestrian gets back up after about 4 s"
+        );
+        let upright = *app.world().entity(ped).get::<Transform>().unwrap();
+        assert!(
+            (upright.rotation * Vec3::Y).y > 0.999,
+            "upright root rotation restored: {:?}",
+            upright.rotation * Vec3::Y
+        );
+        let before_walk = upright.translation;
+        for _ in 0..30 {
+            step_car(&mut app, car, dt);
+        }
+        let after_walk = app
+            .world()
+            .entity(ped)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
+        assert!(
+            after_walk.distance(before_walk) > 0.4,
+            "walking resumes: before={before_walk:?} after={after_walk:?}"
+        );
+        assert!(
+            after_walk.y < hit.translation.y + 0.05,
+            "feet back on the walkway: y={}",
+            after_walk.y
+        );
+    }
+
+    #[test]
+    fn slow_player_car_does_not_knock_pedestrian_down() {
+        let dt = 1.0 / 60.0;
+        let (mut app, ped, car) = knockdown_app(0.5, None, Vec3::ZERO, 0.0);
+        let start = app
+            .world()
+            .entity(ped)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
+        for _ in 0..120 {
+            step_car(&mut app, car, dt);
+            assert!(
+                app.world().entity(ped).get::<PedKnockdown>().is_none(),
+                "0.5 m/s car must not knock the pedestrian down"
+            );
+        }
+        let end = *app.world().entity(ped).get::<Transform>().unwrap();
+        assert!((end.rotation * Vec3::Y).y > 0.999);
+        assert!(
+            end.translation.distance(start) > 1.0,
+            "pedestrian keeps walking: start={start:?} end={:?}",
+            end.translation
+        );
+    }
+
+    #[test]
+    fn knockdown_uses_rotated_footprint_and_vehicle_kind_length() {
+        let dt = 1.0 / 60.0;
+        // Sedan rotated 90 degrees (forward +X), pedestrian 2.0 m ahead of center:
+        // inside the 4.6 m length (2.3 half) only when rotation is applied.
+        let (mut rotated, ped, _) = knockdown_app(3.0, None, Vec3::new(-2.0, 0.0, 0.0), FRAC_PI_2);
+        step(&mut rotated, dt);
+        assert!(
+            rotated.world().entity(ped).get::<PedKnockdown>().is_some(),
+            "rotated car footprint must hit"
+        );
+
+        // 4.0 m ahead: outside the default 4.6 m car, inside an 11.5 m Bus.
+        let (mut sedan, ped, _) = knockdown_app(5.0, None, Vec3::new(-4.0, 0.0, 0.0), FRAC_PI_2);
+        step(&mut sedan, dt);
+        assert!(sedan.world().entity(ped).get::<PedKnockdown>().is_none());
+        let (mut bus, ped, _) = knockdown_app(
+            5.0,
+            Some(VehicleKind::Bus),
+            Vec3::new(-4.0, 0.0, 0.0),
+            FRAC_PI_2,
+        );
+        step(&mut bus, dt);
+        assert!(
+            bus.world().entity(ped).get::<PedKnockdown>().is_some(),
+            "Bus footprint uses VehicleKind::dims()"
+        );
     }
 }
