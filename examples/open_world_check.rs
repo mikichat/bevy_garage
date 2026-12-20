@@ -27,7 +27,7 @@ use bevy_garage::open_world_app;
 use bevy_garage_camera::CarCameraPlugin;
 use bevy_garage_car::Player;
 use bevy_garage_world::{
-    chunk_of, ActiveChunks, ChunkMember, NpcCar, Pedestrian, RoadGraph, Signal,
+    chunk_of, ActiveChunks, ChunkMember, NpcCar, Pedestrian, RoadGraph, Signal, VehicleKind,
     CROSSWALK_WIDTH, PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
 };
 use bevy_rapier3d::prelude::Velocity;
@@ -53,8 +53,12 @@ const SCREENSHOT_DELAY: f32 = 0.5;
 const SCREENSHOT_QUIET: f32 = 0.3;
 /// Average pedestrian count is measured from this run time onward.
 const PED_AVG_START_TIME: f32 = 5.0;
-/// An NPC car centre this close to a pedestrian counts as a conflict event.
-const NPC_PED_CONFLICT_DISTANCE: f32 = 2.0;
+/// A pedestrian inside the NPC body footprint expanded by this margin counts as
+/// a conflict event. Kept below the traffic system's 0.4 m bumper stop clearance
+/// so a car that stops legally short of a pedestrian is not flagged.
+const NPC_PED_CONFLICT_MARGIN: f32 = 0.2;
+/// Gap between a stopped NPC's front bumper and the stop line.
+const STOP_LINE_BUMPER_GAP: f32 = 0.5;
 /// Lookback window for a legal crossing start when a pedestrian first enters the
 /// asphalt: walking time from the sidewalk corner to the road edge plus 0.5 s.
 const PED_START_LOOKBACK: f32 =
@@ -228,6 +232,10 @@ struct CheckState {
     npc_ped_conflicts: u32,
     /// NPC/pedestrian pairs currently within the conflict distance.
     conflict_pairs: HashSet<(Entity, Entity)>,
+    /// NPC cars already counted in `spawned_kinds`.
+    seen_npcs: HashSet<Entity>,
+    /// Cumulative number of NPC cars spawned per vehicle kind.
+    spawned_kinds: HashMap<VehicleKind, u32>,
 }
 
 impl Default for CheckState {
@@ -254,7 +262,33 @@ impl Default for CheckState {
             ped_green_counted: HashSet::new(),
             npc_ped_conflicts: 0,
             conflict_pairs: HashSet::new(),
+            seen_npcs: HashSet::new(),
+            spawned_kinds: HashMap::new(),
         }
+    }
+}
+
+/// Horizontal footprint test for an NPC car of `kind` centered at `npc_pos` and
+/// rotated by `rotation`: a pedestrian within the body plus
+/// `NPC_PED_CONFLICT_MARGIN` is a conflict. Larger kinds therefore reach farther
+/// than the old fixed centre-distance circle.
+fn npc_ped_conflict(npc_pos: Vec3, rotation: Quat, kind: VehicleKind, ped_pos: Vec3) -> bool {
+    let dims = kind.dims();
+    let rel = ped_pos - npc_pos;
+    let local = rotation.inverse() * Vec3::new(rel.x, 0.0, rel.z);
+    local.x.abs() <= dims.width * 0.5 + NPC_PED_CONFLICT_MARGIN
+        && local.z.abs() <= dims.half_length() + NPC_PED_CONFLICT_MARGIN
+}
+
+/// Metric label for `kind` in the `kinds=` summary field.
+fn kind_label(kind: VehicleKind) -> &'static str {
+    match kind {
+        VehicleKind::Sedan => "sedan",
+        VehicleKind::Hatchback => "hatchback",
+        VehicleKind::Suv => "suv",
+        VehicleKind::Van => "van",
+        VehicleKind::Bus => "bus",
+        VehicleKind::Truck => "truck",
     }
 }
 
@@ -267,7 +301,7 @@ fn observe_world(
     active: Res<ActiveChunks>,
     players: Query<(&Transform, &Velocity), With<Player>>,
     members: Query<(), With<ChunkMember>>,
-    npcs: Query<(Entity, &NpcCar, &Transform)>,
+    npcs: Query<(Entity, &NpcCar, &Transform, Option<&VehicleKind>)>,
     peds: Query<(Entity, &Transform), With<Pedestrian>>,
     mut state: Local<CheckState>,
     mut exit: MessageWriter<AppExit>,
@@ -343,10 +377,15 @@ fn observe_world(
 
     // NPC stop and red-run checks.
     let mut live: HashSet<Entity> = HashSet::new();
-    let mut npc_positions: Vec<(Entity, Vec3)> = Vec::new();
-    for (entity, car, npc_tf) in &npcs {
+    let mut npc_positions: Vec<(Entity, Vec3, Quat, VehicleKind)> = Vec::new();
+    for (entity, car, npc_tf, kind) in &npcs {
+        let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
+        let half_length = kind.dims().half_length();
         live.insert(entity);
-        npc_positions.push((entity, npc_tf.translation));
+        if state.seen_npcs.insert(entity) {
+            *state.spawned_kinds.entry(kind).or_insert(0) += 1;
+        }
+        npc_positions.push((entity, npc_tf.translation, npc_tf.rotation, kind));
         let to_node = graph.other(car.edge, car.from);
         let axis = graph.edges[car.edge].axis;
         let mut stop_signal: Option<Signal> = None;
@@ -368,7 +407,10 @@ fn observe_world(
                 let (_, lane_end) = graph.lane(car.edge, car.from);
                 let dx = npc_tf.translation.x - lane_end.x;
                 let dz = npc_tf.translation.z - lane_end.z;
-                if (dx * dx + dz * dz).sqrt() < STOP_LINE_RANGE {
+                // The centre stops half a body length plus the bumper gap before
+                // the lane end, so the stop zone must follow the vehicle kind.
+                let dist = (dx * dx + dz * dz).sqrt();
+                if dist < half_length + STOP_LINE_BUMPER_GAP + STOP_LINE_RANGE {
                     track.stop_counted = true;
                     stop_signal = Some(graph.signal(to_node, axis, t));
                 }
@@ -376,9 +418,14 @@ fn observe_world(
 
             let turn_now_some = car.turn.is_some();
             if !track.turn_was_some && turn_now_some {
-                let now_signal = graph.signal(to_node, axis, t);
-                let earlier_signal = graph.signal(to_node, axis, t - RED_RUN_LOOKBACK);
-                red_run = now_signal == Signal::Red && earlier_signal == Signal::Red;
+                // Long vehicles cross the stop line with the front bumper half a
+                // body length before their centre reaches the lane end (turn
+                // start); judge the light at the moment the bumper actually crossed.
+                let cross_time = t - half_length / car.speed.max(0.1);
+                let cross_signal = graph.signal(to_node, axis, cross_time);
+                let earlier_signal =
+                    graph.signal(to_node, axis, cross_time - RED_RUN_LOOKBACK);
+                red_run = cross_signal == Signal::Red && earlier_signal == Signal::Red;
             }
             track.turn_was_some = turn_now_some;
         }
@@ -451,11 +498,9 @@ fn observe_world(
     // NPC/pedestrian proximity: count each pair entering conflict distance
     // once, not every frame it stays close.
     let mut near_pairs: HashSet<(Entity, Entity)> = HashSet::new();
-    for &(npc_entity, npc_pos) in &npc_positions {
+    for &(npc_entity, npc_pos, npc_rot, kind) in &npc_positions {
         for &(ped_entity, ped_pos) in &ped_positions {
-            let dx = npc_pos.x - ped_pos.x;
-            let dz = npc_pos.z - ped_pos.z;
-            if dx * dx + dz * dz <= NPC_PED_CONFLICT_DISTANCE * NPC_PED_CONFLICT_DISTANCE {
+            if npc_ped_conflict(npc_pos, npc_rot, kind, ped_pos) {
                 near_pairs.insert((npc_entity, ped_entity));
             }
         }
@@ -493,8 +538,19 @@ fn observe_world(
             && state.ped_illegal_starts == 0
             && state.ped_on_green_road == 0
             && state.npc_ped_conflicts == 0;
+        let kinds_metric = VehicleKind::ALL
+            .iter()
+            .map(|kind| {
+                format!(
+                    "{}:{}",
+                    kind_label(*kind),
+                    state.spawned_kinds.get(kind).copied().unwrap_or(0)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         println!(
-            "WORLD_CHECK boundaries={} min_y={:.3} max_y={:.3} max_tilt_deg={:.2} npc_stops_red={} npc_stops_yellow={} npc_stops_green={} red_runs={} peds_avg={:.1} ped_crossings={} ped_illegal_starts={} ped_on_green_road={} npc_ped_conflicts={} result={}",
+            "WORLD_CHECK boundaries={} min_y={:.3} max_y={:.3} max_tilt_deg={:.2} npc_stops_red={} npc_stops_yellow={} npc_stops_green={} red_runs={} peds_avg={:.1} ped_crossings={} ped_illegal_starts={} ped_on_green_road={} npc_ped_conflicts={} kinds={} result={}",
             state.boundaries,
             state.min_y,
             state.max_y,
@@ -508,6 +564,7 @@ fn observe_world(
             state.ped_illegal_starts,
             state.ped_on_green_road,
             state.npc_ped_conflicts,
+            kinds_metric,
             if pass { "PASS" } else { "FAIL" },
         );
         if pass {

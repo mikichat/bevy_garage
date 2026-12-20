@@ -6,7 +6,10 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::collections::HashSet;
 
-use crate::{chunk_of, ActiveChunks, Pedestrian, RoadGraph, Signal, LANE_LENGTH};
+use crate::{
+    chunk_of, spawn_vehicle_visual, ActiveChunks, Pedestrian, RoadGraph, Signal, VehicleKind,
+    VehicleModels, LANE_LENGTH,
+};
 
 /// Upper bound on simultaneously live NPC cars.
 pub const MAX_NPC: usize = 60;
@@ -25,9 +28,6 @@ const PLAYER_FRONT_CLEARANCE: f32 = 80.0;
 const PLAYER_FRONT_HALF_WIDTH: f32 = 12.0;
 /// Minimum along-lane gap between a new spawn and any other NPC.
 const SPAWN_LANE_CLEARANCE: f32 = 12.0;
-/// Cruise speed range (m/s); each car picks a value in this range.
-const CRUISE_MIN: f32 = 11.0;
-const CRUISE_MAX: f32 = 14.0;
 /// The next edge is chosen once a car is this close to the end of its lane, early
 /// enough to check the exit lane before entering the intersection.
 const NEXT_EDGE_LOOKAHEAD: f32 = 28.0;
@@ -35,27 +35,12 @@ const NEXT_EDGE_LOOKAHEAD: f32 = 28.0;
 const SPAWN_SEED: u64 = 0x5eed_7aff_1c00_0001;
 const DRIVE_SEED: u64 = 0x5eed_7aff_1c00_0002;
 
-// Car body dimensions (metres). The root transform sits at the body centre.
-const CAR_LENGTH: f32 = 4.4;
-const CAR_WIDTH: f32 = 1.8;
-const CAR_HEIGHT: f32 = 1.4;
-const CAR_HALF_LENGTH: f32 = CAR_LENGTH * 0.5;
-const CAR_CENTER_Y: f32 = CAR_HEIGHT * 0.5;
-const CHASSIS_HEIGHT: f32 = 0.85;
-const CHASSIS_CENTER_Y: f32 = CHASSIS_HEIGHT * 0.5;
-const ROOF_HEIGHT: f32 = 0.55;
-const ROOF_CENTER_Y: f32 = CHASSIS_HEIGHT + ROOF_HEIGHT * 0.5;
-const ROOF_WIDTH: f32 = 1.45;
-const ROOF_LENGTH: f32 = 2.2;
-const ROOF_Z_OFFSET: f32 = -0.2;
-
-/// Car centre is kept this far before the lane end so the bumper stops at the line.
-const STOP_LINE_MARGIN: f32 = CAR_HALF_LENGTH + 0.5;
-/// Lane progress of the car centre when stopped just behind the stop line.
-const STOP_POSITION: f32 = LANE_LENGTH - STOP_LINE_MARGIN;
+/// Gap kept between a car's front bumper and the stop line when stopped at a signal.
+const STOP_LINE_BUMPER_GAP: f32 = 0.5;
 /// Spawn progress is kept away from both intersection corners.
 const SPAWN_PROGRESS_MIN: f32 = 6.0;
-const SPAWN_PROGRESS_MAX: f32 = STOP_POSITION - 14.0;
+/// Spawn progress stays at least this far before the stop position (car centre).
+const SPAWN_STOP_CLEARANCE: f32 = 14.0;
 
 /// Minimum bumper-to-bumper gap kept behind the car ahead (metres).
 const MIN_FOLLOW_GAP: f32 = 8.0;
@@ -65,9 +50,8 @@ const MAX_ACCEL: f32 = 3.0;
 const MAX_BRAKE: f32 = 6.0;
 /// Comfortable deceleration used to decide whether a yellow light can be stopped for.
 const COMFORT_BRAKE: f32 = 4.0;
-/// Player blocking corridor ahead of the car: within 10 m forward and +/-2 m lateral.
+/// Player blocking corridor ahead of the car's front bumper, metres.
 const PLAYER_BLOCK_DISTANCE: f32 = 10.0;
-const PLAYER_BLOCK_HALF_WIDTH: f32 = 2.0;
 /// Extra clearance kept between the bumper and a blocking player when clamped.
 const PLAYER_STOP_CLEARANCE: f32 = 0.4;
 /// Minimum obstacle look-ahead ahead of a car, metres.
@@ -85,10 +69,31 @@ const TURN_CORRIDOR_STEP: f32 = 0.5;
 const STRAIGHT_WEIGHT: f32 = 0.7;
 const TURN_WEIGHT: f32 = 0.15;
 
-const BODY_COLORS: [&str; 7] = [
-    "c0392b", "2e86de", "ecf0f1", "2d3436", "27ae60", "f39c12", "8e44ad",
-];
-const ROOF_COLOR: &str = "1b2029";
+/// Lane progress of the car centre when its front bumper is `STOP_LINE_BUMPER_GAP`
+/// metres before the stop line (lane end).
+fn stop_position(kind: VehicleKind) -> f32 {
+    LANE_LENGTH - kind.dims().half_length() - STOP_LINE_BUMPER_GAP
+}
+
+/// Allowed spawn progress range (min, max) for `kind`, keeping the whole body
+/// clear of both lane corners and the stop line.
+fn spawn_progress_range(kind: VehicleKind) -> (f32, f32) {
+    let half = kind.dims().half_length();
+    let min = SPAWN_PROGRESS_MIN.max(half + STOP_LINE_BUMPER_GAP);
+    let max = (stop_position(kind) - SPAWN_STOP_CLEARANCE).max(min);
+    (min, max)
+}
+
+/// Centre-to-centre gap minus both body half lengths and `MIN_FOLLOW_GAP`:
+/// metres the trailing car centre may still advance behind `other_half`.
+fn follow_room(center_distance: f32, my_half: f32, other_half: f32) -> f32 {
+    center_distance - my_half - other_half - MIN_FOLLOW_GAP
+}
+
+/// Lateral half width of the obstacle corridor: body half width plus bumper clearance.
+fn obstacle_half_width(kind: VehicleKind) -> f32 {
+    kind.dims().width * 0.5 + PLAYER_STOP_CLEARANCE
+}
 
 /// Kinematic NPC car state: which lane it is on and how far along it has driven.
 #[derive(Component, Debug)]
@@ -248,8 +253,9 @@ pub fn choose_next_edge(
     turns[idx]
 }
 
-/// Whether a car still on its lane, `distance_to_stop` metres from `STOP_POSITION`
-/// (negative = already past it), must stop for `signal` at its current `speed`.
+/// Whether a car still on its lane, `distance_to_stop` metres from its kind's stop
+/// position (front bumper `STOP_LINE_BUMPER_GAP` before the line; negative = bumper
+/// already past it), must stop for `signal` at its current `speed`.
 /// Red always stops while the stop position is still ahead; yellow stops only when
 /// the car can comfortably brake to the line; cars already in the intersection pass.
 pub fn should_stop_for_signal(signal: Signal, distance_to_stop: f32, speed: f32) -> bool {
@@ -268,50 +274,71 @@ pub fn npc_target(loaded_lane_length: f32) -> usize {
     ((loaded_lane_length.max(0.0) / METERS_PER_NPC).round() as usize).min(MAX_NPC)
 }
 
-/// True when no other NPC along-lane coordinate lies within `min_gap` metres of
-/// `spawn_progress` (either ahead or behind).
+/// True when every other NPC along-lane coordinate is far enough from
+/// `spawn_progress` (ahead or behind): the required centre distance is `min_gap`
+/// plus the new car's half length and the other car's half length.
 pub fn spawn_position_clear(
     spawn_progress: f32,
-    others: impl IntoIterator<Item = f32>,
+    spawn_half_length: f32,
+    others: impl IntoIterator<Item = (f32, f32)>,
     min_gap: f32,
 ) -> bool {
-    others
-        .into_iter()
-        .all(|p| (p - spawn_progress).abs() >= min_gap)
+    others.into_iter().all(|(p, other_half)| {
+        (p - spawn_progress).abs() >= min_gap + spawn_half_length + other_half
+    })
 }
 
 /// True when an obstacle at `obstacle_pos` lies in the corridor ahead of a car
-/// at `car_pos` facing `forward`: up to `lookahead` metres ahead and within
-/// +/-2 m laterally (horizontal plane).
-fn obstacle_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3, lookahead: f32) -> bool {
+/// at `car_pos` facing `forward`, judged from its front bumper: anything from
+/// the car centre forward up to `lookahead` metres beyond the front bumper, and
+/// within +/- `half_width` laterally (horizontal plane).
+fn obstacle_in_path(
+    car_pos: Vec3,
+    forward: Vec3,
+    obstacle_pos: Vec3,
+    lookahead: f32,
+    half_length: f32,
+    half_width: f32,
+) -> bool {
     let fwd = flat(forward).normalize_or_zero();
     if fwd == Vec3::ZERO {
         return false;
     }
     let rel = flat(obstacle_pos - car_pos);
     let along = rel.dot(fwd);
-    if !(0.0..=lookahead).contains(&along) {
+    if along < 0.0 || along - half_length > lookahead {
         return false;
     }
     let lateral = rel.x * fwd.z - rel.z * fwd.x;
-    lateral.abs() <= PLAYER_BLOCK_HALF_WIDTH
+    lateral.abs() <= half_width
 }
 
 /// True when an obstacle (the player in a car or on foot, any physical car, or a
-/// pedestrian) at `obstacle_pos` lies in the short corridor ahead of a car at
-/// `car_pos` facing `forward`: up to 10 m ahead and within +/-2 m laterally.
+/// pedestrian) at `obstacle_pos` lies in the short corridor ahead of a sedan at
+/// `car_pos` facing `forward`: up to `PLAYER_BLOCK_DISTANCE` metres beyond the
+/// front bumper and within the sedan's lateral corridor.
 pub fn player_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3) -> bool {
-    obstacle_in_path(car_pos, forward, obstacle_pos, PLAYER_BLOCK_DISTANCE)
+    let kind = VehicleKind::Sedan;
+    obstacle_in_path(
+        car_pos,
+        forward,
+        obstacle_pos,
+        PLAYER_BLOCK_DISTANCE,
+        kind.dims().half_length(),
+        obstacle_half_width(kind),
+    )
 }
 
 /// Nearest room (metres the car centre may still advance) among obstacles inside
-/// the forward corridor of `lookahead` metres. Smaller values come from the
-/// obstacle closest ahead.
+/// the forward corridor of `lookahead` metres beyond the front bumper. Smaller
+/// values come from the obstacle closest ahead.
 fn blocking_obstacle_room(
     car_pos: Vec3,
     forward: Vec3,
     obstacles: &[Vec3],
     lookahead: f32,
+    half_length: f32,
+    half_width: f32,
 ) -> Option<f32> {
     let fwd = flat(forward).normalize_or_zero();
     if fwd == Vec3::ZERO {
@@ -319,9 +346,17 @@ fn blocking_obstacle_room(
     }
     let mut nearest: Option<f32> = None;
     for &obstacle_pos in obstacles {
-        if obstacle_in_path(car_pos, forward, obstacle_pos, lookahead) {
-            let along = flat(obstacle_pos - car_pos).dot(fwd).max(0.0);
-            let room = (along - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        if obstacle_in_path(
+            car_pos,
+            forward,
+            obstacle_pos,
+            lookahead,
+            half_length,
+            half_width,
+        ) {
+            let along = flat(obstacle_pos - car_pos).dot(fwd);
+            let along_bumper = along - half_length;
+            let room = (along_bumper - PLAYER_STOP_CLEARANCE).max(0.0);
             nearest = Some(match nearest {
                 Some(current) => current.min(room),
                 None => room,
@@ -332,14 +367,17 @@ fn blocking_obstacle_room(
 }
 
 /// Arc distance the car may still advance along a turn curve before its front
-/// bumper reaches an obstacle inside the swept corridor, or None when the
-/// remaining curve is clear. Samples the curve forward along its tangent so a
-/// turning car stops for obstacles on the crosswalk it is about to pass.
+/// bumper reaches an obstacle inside the swept corridor (`half_width` to either
+/// side of the path), or None when the remaining curve is clear. Samples the
+/// curve forward along its tangent so a turning car stops for obstacles on the
+/// crosswalk it is about to pass.
 fn turn_obstacle_room(
     curve: &TurnCurve,
     distance: f32,
     obstacles: &[Vec3],
     lookahead: f32,
+    half_length: f32,
+    half_width: f32,
 ) -> Option<f32> {
     let length = curve.length;
     if length <= 1e-3 {
@@ -358,7 +396,7 @@ fn turn_obstacle_room(
         for &obstacle in obstacles {
             let rel = flat(obstacle - p);
             let lateral = rel.x * dir.z - rel.z * dir.x;
-            if lateral.abs() > PLAYER_BLOCK_HALF_WIDTH {
+            if lateral.abs() > half_width {
                 continue;
             }
             let along = rel.dot(dir);
@@ -369,7 +407,7 @@ fn turn_obstacle_room(
             if station < start {
                 continue;
             }
-            let room = (station - start - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+            let room = (station - start - half_length - PLAYER_STOP_CLEARANCE).max(0.0);
             nearest = Some(nearest.map_or(room, |current: f32| current.min(room)));
         }
     }
@@ -439,46 +477,7 @@ fn stop_position_after(progress: f32, advance: f32, stop_cap: f32) -> f32 {
     (progress + advance).min(stop_cap)
 }
 
-/// Shared mesh/material handles for NPC cars, built lazily on first spawn.
-#[derive(Resource, Clone)]
-pub struct NpcCarAssets {
-    chassis_mesh: Handle<Mesh>,
-    roof_mesh: Handle<Mesh>,
-    body_colors: Vec<Handle<StandardMaterial>>,
-    roof_material: Handle<StandardMaterial>,
-}
-
-impl NpcCarAssets {
-    fn build(meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>) -> Self {
-        let chassis_mesh = meshes.add(Cuboid::new(CAR_WIDTH, CHASSIS_HEIGHT, CAR_LENGTH));
-        let roof_mesh = meshes.add(Cuboid::new(ROOF_WIDTH, ROOF_HEIGHT, ROOF_LENGTH));
-        let body_colors = BODY_COLORS
-            .iter()
-            .map(|hex| {
-                materials.add(StandardMaterial {
-                    base_color: Srgba::hex(hex).unwrap().into(),
-                    perceptual_roughness: 0.45,
-                    metallic: 0.3,
-                    ..default()
-                })
-            })
-            .collect();
-        let roof_material = materials.add(StandardMaterial {
-            base_color: Srgba::hex(ROOF_COLOR).unwrap().into(),
-            perceptual_roughness: 0.2,
-            metallic: 0.5,
-            ..default()
-        });
-        Self {
-            chassis_mesh,
-            roof_mesh,
-            body_colors,
-            roof_material,
-        }
-    }
-}
-
-/// One NPC's along-lane position used to keep spawns spaced apart.
+/// One NPC's along-lane position and body half length used to keep spawns spaced apart.
 struct LaneOccupancy {
     edge: usize,
     from: usize,
@@ -486,28 +485,32 @@ struct LaneOccupancy {
     /// car turning off it, and a negative remaining-curve coordinate for the lane it
     /// is about to enter.
     coord: f32,
+    half_length: f32,
 }
 
 impl LaneOccupancy {
-    fn push_for_car(graph: &RoadGraph, car: &NpcCar, out: &mut Vec<Self>) {
+    fn push_for_car(graph: &RoadGraph, car: &NpcCar, half_length: f32, out: &mut Vec<Self>) {
         match car.turn {
             Some(turn) => {
                 out.push(Self {
                     edge: car.edge,
                     from: car.from,
                     coord: LANE_LENGTH + turn.distance,
+                    half_length,
                 });
                 let to = graph.other(car.edge, car.from);
                 out.push(Self {
                     edge: turn.next_edge,
                     from: to,
                     coord: -(turn.curve.length - turn.distance),
+                    half_length,
                 });
             }
             None => out.push(Self {
                 edge: car.edge,
                 from: car.from,
                 coord: car.progress,
+                half_length,
             }),
         }
     }
@@ -560,11 +563,13 @@ struct NpcSnapshot {
     edge: usize,
     from: usize,
     progress: f32,
+    /// Body half length of this car's `VehicleKind`.
+    half_length: f32,
     turn: Option<TurnSnapshot>,
 }
 
 impl NpcSnapshot {
-    fn new(entity: Entity, graph: &RoadGraph, car: &NpcCar) -> Self {
+    fn new(entity: Entity, graph: &RoadGraph, car: &NpcCar, half_length: f32) -> Self {
         let turn = car.turn.map(|turn| TurnSnapshot {
             next_edge: turn.next_edge,
             to: graph.other(car.edge, car.from),
@@ -576,6 +581,7 @@ impl NpcSnapshot {
             edge: car.edge,
             from: car.from,
             progress: car.progress,
+            half_length,
             turn,
         }
     }
@@ -605,15 +611,26 @@ fn car_pose(graph: &RoadGraph, car: &NpcCar) -> (Vec3, Vec3) {
     }
 }
 
+/// Closest car ahead of a snapshot: centre-to-centre path distance plus that
+/// car's body half length, so following gaps subtract both half lengths.
+#[derive(Clone, Copy, Debug)]
+struct AheadCar {
+    center_distance: f32,
+    other_half_length: f32,
+}
+
 /// Centre-to-centre path distance to the closest car ahead of `index`.
 /// Covers the same lane, cars turning off that lane, the front of the next lane for
 /// a turning car, and other NPCs still turning into the same exit lane.
-fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<f32> {
+fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<AheadCar> {
     let me = &snapshots[index];
-    let mut best: Option<f32> = None;
-    let mut consider = |distance: f32| {
-        if distance > 0.0 && best.map_or(true, |b| distance < b) {
-            best = Some(distance);
+    let mut best: Option<AheadCar> = None;
+    let mut consider = |distance: f32, other_half: f32| {
+        if distance > 0.0 && best.map_or(true, |b| distance < b.center_distance) {
+            best = Some(AheadCar {
+                center_distance: distance,
+                other_half_length: other_half,
+            });
         }
     };
     for (i, other) in snapshots.iter().enumerate() {
@@ -623,17 +640,23 @@ fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<f32> {
         match (me.turn, other.turn) {
             (None, None) => {
                 if other.edge == me.edge && other.from == me.from && other.progress > me.progress {
-                    consider(other.progress - me.progress);
+                    consider(other.progress - me.progress, other.half_length);
                 }
             }
             (None, Some(other_turn)) => {
                 if other.edge == me.edge && other.from == me.from {
-                    consider((LANE_LENGTH - me.progress) + other_turn.distance);
+                    consider(
+                        (LANE_LENGTH - me.progress) + other_turn.distance,
+                        other.half_length,
+                    );
                 }
             }
             (Some(my_turn), None) => {
                 if other.edge == my_turn.next_edge && other.from == my_turn.to {
-                    consider((my_turn.curve.length - my_turn.distance) + other.progress);
+                    consider(
+                        (my_turn.curve.length - my_turn.distance) + other.progress,
+                        other.half_length,
+                    );
                 }
             }
             (Some(my_turn), Some(other_turn)) => {
@@ -645,7 +668,7 @@ fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<f32> {
                     && other_turn.to == my_turn.to
                     && other_remaining < my_remaining - 1e-4
                 {
-                    consider(my_remaining - other_remaining);
+                    consider(my_remaining - other_remaining, other.half_length);
                 }
             }
         }
@@ -654,14 +677,14 @@ fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<f32> {
 }
 
 /// Smallest along-lane coordinate among NPCs occupying or about to enter lane
-/// `(edge, from)`: cars already on it at `progress`, and cars still turning into it
-/// at `-(remaining curve distance)`.
+/// `(edge, from)` together with that car's half length: cars already on it at
+/// `progress`, and cars still turning into it at `-(remaining curve distance)`.
 fn nearest_entering_lane(
     snapshots: &[NpcSnapshot],
     index: usize,
     edge: usize,
     from: usize,
-) -> Option<f32> {
+) -> Option<(f32, f32)> {
     snapshots
         .iter()
         .enumerate()
@@ -669,15 +692,16 @@ fn nearest_entering_lane(
             if i == index {
                 return None;
             }
-            match other.turn {
-                None if other.edge == edge && other.from == from => Some(other.progress),
+            let coord = match other.turn {
+                None if other.edge == edge && other.from == from => other.progress,
                 Some(turn) if turn.next_edge == edge && turn.to == from => {
-                    Some(-(turn.curve.length - turn.distance))
+                    -(turn.curve.length - turn.distance)
                 }
-                _ => None,
-            }
+                _ => return None,
+            };
+            Some((coord, other.half_length))
         })
-        .min_by(|a, b| a.total_cmp(b))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
 /// Spawns NPC cars on lanes of loaded chunks up to the density target and despawns
@@ -686,11 +710,9 @@ pub fn traffic_spawn_system(
     mut commands: Commands,
     graph: Res<RoadGraph>,
     active: Res<ActiveChunks>,
-    npcs: Query<(Entity, &NpcCar, &Transform), With<NpcCar>>,
+    npcs: Query<(Entity, &NpcCar, &Transform, Option<&VehicleKind>), With<NpcCar>>,
     player: Query<&Transform, (With<Player>, Without<NpcCar>)>,
-    assets: Option<Res<NpcCarAssets>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    models: Option<Res<VehicleModels>>,
     mut cache: Local<Option<LoadedLaneCache>>,
     mut rng: Local<Option<StdRng>>,
 ) {
@@ -698,13 +720,14 @@ pub fn traffic_spawn_system(
 
     let mut occupancy: Vec<LaneOccupancy> = Vec::new();
     let mut alive = 0usize;
-    for (entity, car, transform) in &npcs {
+    for (entity, car, transform, kind) in &npcs {
         if !active.0.contains(&chunk_of(transform.translation)) {
             commands.entity(entity).despawn();
             continue;
         }
         alive += 1;
-        LaneOccupancy::push_for_car(&graph, car, &mut occupancy);
+        let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
+        LaneOccupancy::push_for_car(&graph, car, kind.dims().half_length(), &mut occupancy);
     }
     if alive >= MAX_NPC {
         return;
@@ -734,14 +757,8 @@ pub fn traffic_spawn_system(
         )
     });
 
-    let assets_owned: NpcCarAssets;
-    let assets: &NpcCarAssets = match &assets {
-        Some(existing) => &**existing,
-        None => {
-            assets_owned = NpcCarAssets::build(&mut meshes, &mut materials);
-            commands.insert_resource(assets_owned.clone());
-            &assets_owned
-        }
+    let Some(models) = models.as_deref() else {
+        return;
     };
 
     let mut spawned = 0usize;
@@ -750,7 +767,10 @@ pub fn traffic_spawn_system(
             break;
         }
         let &(edge, from) = &cache.lanes[rng.random_range(0..cache.lanes.len())];
-        let progress = rng.random_range(SPAWN_PROGRESS_MIN..=SPAWN_PROGRESS_MAX);
+        let kind = VehicleKind::from_roll(rng.random_range(0.0..1.0_f32));
+        let half_length = kind.dims().half_length();
+        let (progress_min, progress_max) = spawn_progress_range(kind);
+        let progress = rng.random_range(progress_min..=progress_max);
         let (start, end) = graph.lane(edge, from);
         let dir = flat(end - start).normalize_or_zero();
         let ground = start + dir * progress;
@@ -764,21 +784,25 @@ pub fn traffic_spawn_system(
         }
         let clear = spawn_position_clear(
             progress,
+            half_length,
             occupancy
                 .iter()
                 .filter(|o| o.edge == edge && o.from == from)
-                .map(|o| o.coord),
+                .map(|o| (o.coord, o.half_length)),
             SPAWN_LANE_CLEARANCE,
         );
         if !clear {
             continue;
         }
-        let color = assets.body_colors[rng.random_range(0..assets.body_colors.len())].clone();
-        let cruise = rng.random_range(CRUISE_MIN..=CRUISE_MAX);
+        let color_index = rng.random_range(0..models.color_count());
+        let (cruise_min, cruise_max) = kind.cruise_range();
+        let cruise = rng.random_range(cruise_min..=cruise_max);
+        let center_y = kind.dims().height * 0.5;
         spawn_npc_car(
             &mut commands,
-            assets,
-            &color,
+            models,
+            kind,
+            color_index,
             NpcCar {
                 edge,
                 from,
@@ -788,52 +812,54 @@ pub fn traffic_spawn_system(
                 next_edge: None,
                 turn: None,
             },
-            ground + Vec3::Y * CAR_CENTER_Y,
+            ground + Vec3::Y * center_y,
             yaw_rotation(dir),
         );
         occupancy.push(LaneOccupancy {
             edge,
             from,
             coord: progress,
+            half_length,
         });
         alive += 1;
         spawned += 1;
     }
 }
 
-/// Builds the kinematic car body (chassis + roof mesh children) and its collider.
+/// Builds the kinematic car body of `kind` (visual children via the shared
+/// `VehicleModels` resource) and its collider matching the body dimensions.
 fn spawn_npc_car(
     commands: &mut Commands,
-    assets: &NpcCarAssets,
-    body_material: &Handle<StandardMaterial>,
+    models: &VehicleModels,
+    kind: VehicleKind,
+    color_index: usize,
     car: NpcCar,
     position: Vec3,
     rotation: Quat,
 ) -> Entity {
+    let dims = kind.dims();
     let parent = commands
         .spawn((
             Name::new("npc-car"),
             car,
+            kind,
             Transform::from_translation(position).with_rotation(rotation),
             Visibility::Inherited,
             RigidBody::KinematicPositionBased,
-            Collider::cuboid(CAR_WIDTH * 0.5, CAR_HEIGHT * 0.5, CAR_LENGTH * 0.5),
+            Collider::cuboid(dims.width * 0.5, dims.height * 0.5, dims.length * 0.5),
             ColliderScale::Absolute(Vec3::ONE),
             CollisionGroups::new(STATIC_GROUP, Group::ALL),
         ))
         .id();
-    commands.spawn((
-        Mesh3d(assets.chassis_mesh.clone()),
-        MeshMaterial3d(body_material.clone()),
-        Transform::from_xyz(0.0, CHASSIS_CENTER_Y - CAR_CENTER_Y, 0.0),
-        ChildOf(parent),
-    ));
-    commands.spawn((
-        Mesh3d(assets.roof_mesh.clone()),
-        MeshMaterial3d(assets.roof_material.clone()),
-        Transform::from_xyz(0.0, ROOF_CENTER_Y - CAR_CENTER_Y, ROOF_Z_OFFSET),
-        ChildOf(parent),
-    ));
+    spawn_vehicle_visual(
+        commands,
+        parent,
+        models,
+        kind,
+        color_index,
+        dims.height * 0.5,
+        true,
+    );
     parent
 }
 
@@ -842,7 +868,7 @@ fn spawn_npc_car(
 pub fn traffic_drive_system(
     time: Res<Time>,
     graph: Res<RoadGraph>,
-    mut npcs: Query<(Entity, &mut NpcCar, &mut Transform), With<NpcCar>>,
+    mut npcs: Query<(Entity, &mut NpcCar, &mut Transform, Option<&VehicleKind>), With<NpcCar>>,
     obstacles: Query<
         &Transform,
         (
@@ -863,13 +889,21 @@ pub fn traffic_drive_system(
 
     let snapshots: Vec<NpcSnapshot> = npcs
         .iter()
-        .map(|(entity, car, _)| NpcSnapshot::new(entity, &graph, car))
+        .map(|(entity, car, _, kind)| {
+            let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
+            NpcSnapshot::new(entity, &graph, car, kind.dims().half_length())
+        })
         .collect();
 
-    for (entity, mut car, mut transform) in npcs.iter_mut() {
+    for (entity, mut car, mut transform, kind) in npcs.iter_mut() {
         let Some(index) = snapshots.iter().position(|s| s.entity == entity) else {
             continue;
         };
+        let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
+        let dims = kind.dims();
+        let my_half_length = dims.half_length();
+        let my_half_width = obstacle_half_width(kind);
+        let center_y = dims.height * 0.5;
         let me = &snapshots[index];
         let (my_pos, my_forward) = me.pose(&graph);
         // Only obstacles within the filter radius can block this car this frame.
@@ -891,37 +925,49 @@ pub fn traffic_drive_system(
             }
             let mut stop_cap = f32::INFINITY;
 
-            if let Some(center_dist) = nearest_ahead(&snapshots, index) {
-                let room = center_dist - CAR_LENGTH - MIN_FOLLOW_GAP;
+            if let Some(ahead) = nearest_ahead(&snapshots, index) {
+                let room = follow_room(
+                    ahead.center_distance,
+                    my_half_length,
+                    ahead.other_half_length,
+                );
                 target_speed = target_speed.min(speed_limit_for_distance(room));
                 stop_cap = stop_cap.min(car.progress + room.max(0.0));
             }
 
-            let dist_to_stop = STOP_POSITION - car.progress;
+            let stop_pos = stop_position(kind);
+            let dist_to_stop = stop_pos - car.progress;
             let axis = graph.edges[car.edge].axis;
             let signal = graph.signal(to, axis, now);
             if should_stop_for_signal(signal, dist_to_stop, car.speed) {
                 target_speed = target_speed.min(speed_limit_for_distance(dist_to_stop.max(0.0)));
-                stop_cap = stop_cap.min(STOP_POSITION);
+                stop_cap = stop_cap.min(stop_pos);
             }
 
             // Wait before the stop line when the planned exit lane has no room yet:
             // a car still on its first stretch, or another NPC still turning into it.
             if dist_to_stop > 0.0 {
                 if let Some(next_edge) = car.next_edge {
-                    if let Some(p) = nearest_entering_lane(&snapshots, index, next_edge, to) {
-                        if p < CAR_LENGTH + MIN_FOLLOW_GAP {
+                    if let Some((p, other_half)) =
+                        nearest_entering_lane(&snapshots, index, next_edge, to)
+                    {
+                        if p < my_half_length + other_half + MIN_FOLLOW_GAP {
                             target_speed = target_speed.min(speed_limit_for_distance(dist_to_stop));
-                            stop_cap = stop_cap.min(STOP_POSITION);
+                            stop_cap = stop_cap.min(stop_pos);
                         }
                     }
                 }
             }
 
             let mut obstacle_limit = f32::INFINITY;
-            if let Some(room) =
-                blocking_obstacle_room(my_pos, my_forward, &nearby_obstacles, lookahead)
-            {
+            if let Some(room) = blocking_obstacle_room(
+                my_pos,
+                my_forward,
+                &nearby_obstacles,
+                lookahead,
+                my_half_length,
+                my_half_width,
+            ) {
                 obstacle_limit = obstacle_speed_limit(room);
                 target_speed = target_speed.min(obstacle_limit);
                 stop_cap = stop_cap.min(car.progress + room);
@@ -976,8 +1022,12 @@ pub fn traffic_drive_system(
             // next lane's front (including other merging turners) and obstacles.
             let to = graph.other(car.edge, car.from);
             let mut stop_distance = f32::INFINITY;
-            if let Some(center_dist) = nearest_ahead(&snapshots, index) {
-                let room = center_dist - CAR_LENGTH - MIN_FOLLOW_GAP;
+            if let Some(ahead) = nearest_ahead(&snapshots, index) {
+                let room = follow_room(
+                    ahead.center_distance,
+                    my_half_length,
+                    ahead.other_half_length,
+                );
                 target_speed = target_speed.min(speed_limit_for_distance(room));
                 stop_distance = stop_distance.min(turn.distance + room.max(0.0));
             }
@@ -985,13 +1035,21 @@ pub fn traffic_drive_system(
             // corridor swept by the rest of the curve (e.g. a pedestrian on the
             // crosswalk the car is turning across).
             let mut obstacle_limit = f32::INFINITY;
-            let straight_room =
-                blocking_obstacle_room(my_pos, my_forward, &nearby_obstacles, lookahead);
+            let straight_room = blocking_obstacle_room(
+                my_pos,
+                my_forward,
+                &nearby_obstacles,
+                lookahead,
+                my_half_length,
+                my_half_width,
+            );
             let curve_room = turn_obstacle_room(
                 &turn.curve,
                 turn.distance,
                 &nearby_obstacles,
                 lookahead,
+                my_half_length,
+                my_half_width,
             );
             let room = match (straight_room, curve_room) {
                 (Some(straight), Some(curve)) => Some(straight.min(curve)),
@@ -1035,7 +1093,7 @@ pub fn traffic_drive_system(
         }
 
         let (ground_pos, forward) = car_pose(&graph, &car);
-        transform.translation = ground_pos + Vec3::Y * CAR_CENTER_Y;
+        transform.translation = ground_pos + Vec3::Y * center_y;
         transform.rotation = yaw_rotation(forward);
     }
 }
@@ -1184,11 +1242,14 @@ mod tests {
 
     #[test]
     fn red_signal_stop_never_crosses_stop_line() {
-        let mut progress = STOP_POSITION - 25.0;
+        let kind = VehicleKind::Sedan;
+        let half = kind.dims().half_length();
+        let stop_pos = stop_position(kind);
+        let mut progress = stop_pos - 25.0;
         let mut speed = 12.0;
         let dt = 1.0 / 60.0;
         for _ in 0..600 {
-            let distance = STOP_POSITION - progress;
+            let distance = stop_pos - progress;
             let target = if should_stop_for_signal(Signal::Red, distance, speed) {
                 speed_limit_for_distance(distance.max(0.0))
             } else {
@@ -1196,52 +1257,111 @@ mod tests {
             };
             speed = approach_speed_with_brake(speed, target, dt, MAX_BRAKE);
             if should_stop_for_signal(Signal::Red, distance, speed) {
-                progress = stop_position_after(progress, speed * dt, STOP_POSITION);
+                progress = stop_position_after(progress, speed * dt, stop_pos);
             } else {
                 progress += speed * dt;
             }
         }
-        assert!(progress <= STOP_POSITION + 1e-4);
-        assert!((progress - STOP_POSITION).abs() < 1e-3);
+        assert!(progress <= stop_pos + 1e-4);
+        assert!((progress - stop_pos).abs() < 1e-3);
         assert!(speed < 1e-3, "car should be stopped, speed={speed}");
         // The front bumper stays behind the stop line (lane end) with clearance.
-        let bumper = STOP_POSITION + CAR_HALF_LENGTH;
+        let bumper = stop_pos + half;
         assert!(bumper < LANE_LENGTH);
-        assert!((LANE_LENGTH - bumper - 0.5).abs() < 1e-4);
+        assert!((LANE_LENGTH - bumper - STOP_LINE_BUMPER_GAP).abs() < 1e-4);
     }
 
     #[test]
     fn spawn_spacing_rejects_nearby_cars() {
-        assert!(!spawn_position_clear(50.0, [44.0], SPAWN_LANE_CLEARANCE));
-        assert!(!spawn_position_clear(50.0, [57.5], SPAWN_LANE_CLEARANCE));
-        assert!(!spawn_position_clear(50.0, [50.0], SPAWN_LANE_CLEARANCE));
+        let sedan = VehicleKind::Sedan.dims().half_length();
+        let bus = VehicleKind::Bus.dims().half_length();
+        assert!(!spawn_position_clear(
+            50.0,
+            sedan,
+            [(44.0, sedan)],
+            SPAWN_LANE_CLEARANCE
+        ));
+        assert!(!spawn_position_clear(
+            50.0,
+            sedan,
+            [(57.5, sedan)],
+            SPAWN_LANE_CLEARANCE
+        ));
+        assert!(!spawn_position_clear(
+            50.0,
+            sedan,
+            [(50.0, sedan)],
+            SPAWN_LANE_CLEARANCE
+        ));
+        // 12 m centre spacing is enough for two sedans (12 + 2.3 + 2.3 = 16.6).
         assert!(spawn_position_clear(
             50.0,
-            [38.0, 62.0],
+            sedan,
+            [(30.0, sedan), (70.0, sedan)],
             SPAWN_LANE_CLEARANCE
         ));
         assert!(spawn_position_clear(
             50.0,
-            [10.0, 90.0],
+            sedan,
+            [(10.0, sedan), (90.0, sedan)],
             SPAWN_LANE_CLEARANCE
         ));
-        assert!(spawn_position_clear(50.0, [], SPAWN_LANE_CLEARANCE));
+        assert!(spawn_position_clear(50.0, sedan, [], SPAWN_LANE_CLEARANCE));
+        // The same 18 m spacing is too close when one car is a bus (needs 20.05).
+        assert!(spawn_position_clear(
+            50.0,
+            sedan,
+            [(68.0, sedan)],
+            SPAWN_LANE_CLEARANCE
+        ));
+        assert!(!spawn_position_clear(
+            50.0,
+            sedan,
+            [(68.0, bus)],
+            SPAWN_LANE_CLEARANCE
+        ));
+        assert!(!spawn_position_clear(
+            50.0,
+            bus,
+            [(68.0, sedan)],
+            SPAWN_LANE_CLEARANCE
+        ));
     }
 
     #[test]
     fn player_blocks_car_in_front_corridor() {
-        let car = Vec3::new(10.0, CAR_CENTER_Y, 10.0);
+        let kind = VehicleKind::Sedan;
+        let half = kind.dims().half_length();
+        let corridor = obstacle_half_width(kind);
+        let car = Vec3::new(10.0, kind.dims().height * 0.5, 10.0);
         let fwd = Vec3::Z;
         assert!(player_in_path(car, fwd, car + Vec3::new(0.0, 0.0, 5.0)));
-        assert!(player_in_path(car, fwd, car + Vec3::new(1.9, 0.0, 10.0)));
-        assert!(!player_in_path(car, fwd, car + Vec3::new(2.1, 0.0, 5.0)));
-        assert!(!player_in_path(car, fwd, car + Vec3::new(0.0, 0.0, 10.5)));
+        assert!(player_in_path(
+            car,
+            fwd,
+            car + Vec3::new(corridor - 0.1, 0.0, half + PLAYER_BLOCK_DISTANCE - 0.1)
+        ));
+        assert!(!player_in_path(
+            car,
+            fwd,
+            car + Vec3::new(corridor + 0.1, 0.0, 5.0)
+        ));
+        // Beyond the front-bumper look-ahead.
+        assert!(!player_in_path(
+            car,
+            fwd,
+            car + Vec3::new(0.0, 0.0, half + PLAYER_BLOCK_DISTANCE + 0.1)
+        ));
         assert!(!player_in_path(car, fwd, car + Vec3::new(0.0, 0.0, -2.0)));
-        assert!(player_in_path(car, Vec3::X, car + Vec3::new(8.0, 0.0, 1.5)));
+        assert!(player_in_path(
+            car,
+            Vec3::X,
+            car + Vec3::new(8.0, 0.0, corridor - 0.1)
+        ));
         assert!(!player_in_path(
             car,
             Vec3::X,
-            car + Vec3::new(8.0, 0.0, 2.5)
+            car + Vec3::new(8.0, 0.0, corridor + 0.1)
         ));
     }
 
@@ -1327,29 +1447,41 @@ mod tests {
 
     #[test]
     fn blocking_obstacles_use_nearest_car_or_person_ahead() {
-        let car = Vec3::new(0.0, CAR_CENTER_Y, 0.0);
+        let kind = VehicleKind::Sedan;
+        let half = kind.dims().half_length();
+        let corridor = obstacle_half_width(kind);
+        let car = Vec3::new(0.0, kind.dims().height * 0.5, 0.0);
         let fwd = Vec3::Z;
         // A parked car 9 m ahead and an on-foot player 6 m ahead: the nearer wins.
-        let room_near = (6.0 - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
-        let room_far = (9.0 - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        let room_near = (6.0 - half - PLAYER_STOP_CLEARANCE).max(0.0);
+        let room_far = (9.0 - half - PLAYER_STOP_CLEARANCE).max(0.0);
         let obstacles = [
             car + Vec3::new(0.0, 0.0, 9.0),
             car + Vec3::new(1.0, 0.0, 6.0),
         ];
-        let room = blocking_obstacle_room(car, fwd, &obstacles, PLAYER_BLOCK_DISTANCE).unwrap();
+        let room =
+            blocking_obstacle_room(car, fwd, &obstacles, PLAYER_BLOCK_DISTANCE, half, corridor)
+                .unwrap();
         assert!((room - room_near).abs() < 1e-4);
         assert!(room_near < room_far);
-        // Obstacles behind or outside the lateral corridor do not block the car.
+        // Obstacles behind, outside the lateral corridor, or beyond the front-bumper
+        // look-ahead do not block the car.
+        let far_ahead = half + PLAYER_BLOCK_DISTANCE + 1.0;
         let ignored = [
             car + Vec3::new(0.0, 0.0, -4.0),
-            car + Vec3::new(3.0, 0.0, 5.0),
-            car + Vec3::new(0.0, 0.0, 12.0),
+            car + Vec3::new(corridor + 1.0, 0.0, 5.0),
+            car + Vec3::new(0.0, 0.0, far_ahead),
         ];
-        assert!(blocking_obstacle_room(car, fwd, &ignored, PLAYER_BLOCK_DISTANCE).is_none());
-        assert!(blocking_obstacle_room(car, fwd, &[], PLAYER_BLOCK_DISTANCE).is_none());
-        // The longer obstacle look-ahead does see the obstacle 12 m ahead.
+        assert!(
+            blocking_obstacle_room(car, fwd, &ignored, PLAYER_BLOCK_DISTANCE, half, corridor)
+                .is_none()
+        );
+        assert!(
+            blocking_obstacle_room(car, fwd, &[], PLAYER_BLOCK_DISTANCE, half, corridor).is_none()
+        );
+        // The longer obstacle look-ahead does see that obstacle beyond the short corridor.
         let long = PLAYER_BLOCK_DISTANCE.max(20.0);
-        assert!(blocking_obstacle_room(car, fwd, &ignored, long).is_some());
+        assert!(blocking_obstacle_room(car, fwd, &ignored, long, half, corridor).is_some());
     }
 
     fn snapshot_turning(
@@ -1371,6 +1503,7 @@ mod tests {
             edge,
             from,
             progress: LANE_LENGTH,
+            half_length: VehicleKind::Sedan.dims().half_length(),
             turn: Some(TurnSnapshot {
                 next_edge,
                 to,
@@ -1381,11 +1514,21 @@ mod tests {
     }
 
     fn snapshot_on_lane(edge: usize, from: usize, progress: f32) -> NpcSnapshot {
+        snapshot_on_lane_kind(edge, from, progress, VehicleKind::Sedan)
+    }
+
+    fn snapshot_on_lane_kind(
+        edge: usize,
+        from: usize,
+        progress: f32,
+        kind: VehicleKind,
+    ) -> NpcSnapshot {
         NpcSnapshot {
             entity: Entity::PLACEHOLDER,
             edge,
             from,
             progress,
+            half_length: kind.dims().half_length(),
             turn: None,
         }
     }
@@ -1396,8 +1539,9 @@ mod tests {
         let me = snapshot_turning(10, 1, 20, 5, 2.0, 10.0); // 8 m left to the exit lane
         let other = snapshot_turning(11, 2, 20, 5, 7.0, 10.0); // 3 m left: ahead
         let snapshots = [me, other];
-        let dist = nearest_ahead(&snapshots, 0).unwrap();
-        assert!((dist - 5.0).abs() < 1e-4);
+        let ahead = nearest_ahead(&snapshots, 0).unwrap();
+        assert!((ahead.center_distance - 5.0).abs() < 1e-4);
+        assert!((ahead.other_half_length - VehicleKind::Sedan.dims().half_length()).abs() < 1e-4);
         // The trailing car does not see the one further from the exit lane start.
         assert!(nearest_ahead(&snapshots, 1).is_none());
 
@@ -1407,17 +1551,19 @@ mod tests {
             snapshot_turning(12, 3, 20, 5, 8.0, 10.0), // 2 m left to enter lane (20, 5)
             snapshot_on_lane(20, 5, 4.0),
         ];
-        let coord = nearest_entering_lane(&snapshots, 0, 20, 5).unwrap();
+        let (coord, other_half) = nearest_entering_lane(&snapshots, 0, 20, 5).unwrap();
         assert!((coord - (-2.0)).abs() < 1e-4);
-        assert!(coord < CAR_LENGTH + MIN_FOLLOW_GAP);
+        assert!((other_half - VehicleKind::Sedan.dims().half_length()).abs() < 1e-4);
+        let sedan_follow = 2.0 * VehicleKind::Sedan.dims().half_length() + MIN_FOLLOW_GAP;
+        assert!(coord < sedan_follow);
 
         // Once the turner has joined and moved clear of the first stretch, it is ok.
         let cleared = [
             snapshot_on_lane(10, 1, 80.0),
-            snapshot_on_lane(20, 5, CAR_LENGTH + MIN_FOLLOW_GAP),
+            snapshot_on_lane(20, 5, sedan_follow),
         ];
-        let coord = nearest_entering_lane(&cleared, 0, 20, 5).unwrap();
-        assert!(coord >= CAR_LENGTH + MIN_FOLLOW_GAP);
+        let (coord, _) = nearest_entering_lane(&cleared, 0, 20, 5).unwrap();
+        assert!(coord >= sedan_follow);
     }
 
     fn turning_curve(edge: usize, from: usize, next_edge: usize, g: &RoadGraph) -> TurnCurve {
@@ -1453,20 +1599,20 @@ mod tests {
         let from = g.other(edge, node);
         let in_dir = lane_dir(&g, edge, from);
         // A perpendicular exit edge gives a turn curve through the intersection.
-        let next_edge = g
-            .node_edges[node]
+        let next_edge = g.node_edges[node]
             .iter()
             .copied()
             .find(|&e| e != edge && in_dir.dot(lane_dir(&g, e, node)).abs() < 0.5)
             .unwrap();
         let out_dir = lane_dir(&g, next_edge, node);
         let curve = turning_curve(edge, from, next_edge, &g);
+        let kind = VehicleKind::Sedan;
+        let half = kind.dims().half_length();
+        let corridor = obstacle_half_width(kind);
 
         // A pedestrian on the exit arm's crosswalk, near the lane the car joins.
         let right = out_dir.cross(Vec3::Y);
-        let ped = g.nodes[node]
-            + out_dir * crate::SIDEWALK_CENTER
-            + right * crate::LANE_OFFSET;
+        let ped = g.nodes[node] + out_dir * crate::SIDEWALK_CENTER + right * crate::LANE_OFFSET;
         let station = station_of(&curve, ped);
         let lateral = {
             let t = (station / curve.length).clamp(0.0, 1.0);
@@ -1474,26 +1620,32 @@ mod tests {
             let dir = curve.tangent(t);
             (rel.x * dir.z - rel.z * dir.x).abs()
         };
-        assert!(lateral < PLAYER_BLOCK_HALF_WIDTH, "lateral={lateral}");
+        assert!(lateral < corridor, "lateral={lateral}");
 
         // A short 10 m corridor misses the crosswalk from the start of the turn,
         // while the longer obstacle look-ahead sees it immediately.
-        assert!(turn_obstacle_room(&curve, 0.0, &[ped], PLAYER_BLOCK_DISTANCE).is_none());
-        let lookahead = obstacle_lookahead(CRUISE_MIN);
+        assert!(
+            turn_obstacle_room(&curve, 0.0, &[ped], PLAYER_BLOCK_DISTANCE, half, corridor)
+                .is_none()
+        );
+        let lookahead = obstacle_lookahead(kind.cruise_range().0);
         assert!(lookahead >= crate::SIDEWALK_CENTER);
-        let early_room = turn_obstacle_room(&curve, 0.0, &[ped], lookahead)
+        let early_room = turn_obstacle_room(&curve, 0.0, &[ped], lookahead, half, corridor)
             .expect("long look-ahead must see the crosswalk from the turn start");
-        let early_expected = (station - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        let early_expected = (station - half - PLAYER_STOP_CLEARANCE).max(0.0);
         assert!(
             (early_room - early_expected).abs() <= TURN_CORRIDOR_STEP,
             "early_room={early_room} expected={early_expected}"
         );
 
         let approach = (station - 6.0).max(0.0);
-        let room = turn_obstacle_room(&curve, approach, &[ped], lookahead)
+        let room = turn_obstacle_room(&curve, approach, &[ped], lookahead, half, corridor)
             .expect("turning car must see the pedestrian on the crosswalk ahead");
-        let expected = (station - approach - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
-        assert!((room - expected).abs() <= TURN_CORRIDOR_STEP, "room={room} expected={expected}");
+        let expected = (station - approach - half - PLAYER_STOP_CLEARANCE).max(0.0);
+        assert!(
+            (room - expected).abs() <= TURN_CORRIDOR_STEP,
+            "room={room} expected={expected}"
+        );
 
         // The straight corridor along the initial tangent alone would miss the
         // crosswalk on the exit arm: the curve-aware check is what catches it.
@@ -1504,15 +1656,19 @@ mod tests {
         // Once the car has passed the pedestrian it no longer blocks the turn.
         let passed = (station + 3.0).min(curve.length - 1e-3);
         if passed > station {
-            assert!(turn_obstacle_room(&curve, passed, &[ped], lookahead).is_none());
+            assert!(
+                turn_obstacle_room(&curve, passed, &[ped], lookahead, half, corridor).is_none()
+            );
         }
 
         // A pedestrian off the swept corridor (beyond the lateral half width) is ignored.
         let t = (station / curve.length).clamp(0.0, 1.0);
         let side = curve.tangent(t).cross(Vec3::Y);
-        let off_path = ped + side * (PLAYER_BLOCK_HALF_WIDTH + 0.5);
-        assert!(turn_obstacle_room(&curve, approach, &[off_path], lookahead).is_none());
-        assert!(turn_obstacle_room(&curve, approach, &[], lookahead).is_none());
+        let off_path = ped + side * (corridor + 0.5);
+        assert!(
+            turn_obstacle_room(&curve, approach, &[off_path], lookahead, half, corridor).is_none()
+        );
+        assert!(turn_obstacle_room(&curve, approach, &[], lookahead, half, corridor).is_none());
     }
 
     #[test]
@@ -1522,8 +1678,7 @@ mod tests {
         let edge = g.node_edges[node][0];
         let from = g.other(edge, node);
         let in_dir = lane_dir(&g, edge, from);
-        let next_edge = g
-            .node_edges[node]
+        let next_edge = g.node_edges[node]
             .iter()
             .copied()
             .find(|&e| e != edge && in_dir.dot(lane_dir(&g, e, node)).abs() < 0.5)
@@ -1531,13 +1686,14 @@ mod tests {
         let out_dir = lane_dir(&g, next_edge, node);
         let curve = turning_curve(edge, from, next_edge, &g);
         let right = out_dir.cross(Vec3::Y);
-        let ped = g.nodes[node]
-            + out_dir * crate::SIDEWALK_CENTER
-            + right * crate::LANE_OFFSET;
+        let ped = g.nodes[node] + out_dir * crate::SIDEWALK_CENTER + right * crate::LANE_OFFSET;
         let station = station_of(&curve, ped);
 
         // Drive the turn branch's stopping logic: the front bumper must stop
         // before the pedestrian on the crosswalk.
+        let kind = VehicleKind::Sedan;
+        let half = kind.dims().half_length();
+        let corridor = obstacle_half_width(kind);
         let cruise = 8.0;
         let lookahead = obstacle_lookahead(cruise);
         let mut distance = 0.0;
@@ -1545,7 +1701,7 @@ mod tests {
         let dt = 1.0 / 60.0;
         let mut passed_curve_end = false;
         for _ in 0..600 {
-            let room = turn_obstacle_room(&curve, distance, &[ped], lookahead);
+            let room = turn_obstacle_room(&curve, distance, &[ped], lookahead, half, corridor);
             let mut target_speed = cruise;
             let mut stop_distance = f32::INFINITY;
             let mut obstacle_limit = f32::INFINITY;
@@ -1576,10 +1732,13 @@ mod tests {
                 break;
             }
         }
-        assert!(!passed_curve_end, "turning car must not drive past the pedestrian");
+        assert!(
+            !passed_curve_end,
+            "turning car must not drive past the pedestrian"
+        );
         assert!(speed < 1e-3, "speed={speed}");
         assert!(distance > 0.0, "turning car should have advanced");
-        let bumper = distance + CAR_HALF_LENGTH;
+        let bumper = distance + half;
         assert!(bumper < station, "bumper={bumper} station={station}");
         // The curve corridor samples every TURN_CORRIDOR_STEP metres, so the
         // estimated clearance can be off by up to one step.
@@ -1587,7 +1746,7 @@ mod tests {
             bumper <= station - PLAYER_STOP_CLEARANCE + TURN_CORRIDOR_STEP + 1e-3,
             "bumper={bumper} station={station}"
         );
-        assert!(distance < station - CAR_HALF_LENGTH);
+        assert!(distance < station - half);
     }
 
     #[test]
@@ -1598,7 +1757,10 @@ mod tests {
         let from = g.other(edge, node);
         let (start, end) = g.lane(edge, from);
         let dir = flat(end - start).normalize();
-        let cruise = CRUISE_MIN;
+        let kind = VehicleKind::Sedan;
+        let half = kind.dims().half_length();
+        let corridor = obstacle_half_width(kind);
+        let cruise = kind.cruise_range().0;
         let ahead = 18.0;
         let start_progress = 20.0;
         let ped_pos = start + dir * (start_progress + ahead);
@@ -1620,7 +1782,9 @@ mod tests {
             let mut target_speed = cruise;
             let mut stop_cap = f32::INFINITY;
             let mut obstacle_limit = f32::INFINITY;
-            if let Some(room) = blocking_obstacle_room(car_pos, dir, &[ped_pos], lookahead) {
+            if let Some(room) =
+                blocking_obstacle_room(car_pos, dir, &[ped_pos], lookahead, half, corridor)
+            {
                 obstacle_limit = obstacle_speed_limit(room);
                 target_speed = target_speed.min(obstacle_limit);
                 stop_cap = stop_cap.min(progress + room);
@@ -1654,12 +1818,194 @@ mod tests {
         }
         assert!(decelerated, "car should slow down for the pedestrian");
         assert!(stopped, "car should come to a stop, speed={speed}");
-        let bumper = progress + CAR_HALF_LENGTH;
+        let bumper = progress + half;
         let ped_along = start_progress + ahead;
         assert!(
             bumper <= ped_along - PLAYER_STOP_CLEARANCE + 1e-3,
             "bumper={bumper} ped={ped_along}"
         );
         assert!(progress < ped_along, "car must stay behind the pedestrian");
+    }
+
+    /// A large bus must stop with its front bumper 0.5 m before the stop line,
+    /// which puts its centre much farther back than a sedan's.
+    #[test]
+    fn bus_stops_at_stop_line_by_front_bumper() {
+        let kind = VehicleKind::Bus;
+        let half = kind.dims().half_length();
+        let stop_pos = stop_position(kind);
+        let sedan_stop = stop_position(VehicleKind::Sedan);
+        assert!(
+            stop_pos < sedan_stop - 3.0,
+            "bus stop {stop_pos} must sit well behind sedan stop {sedan_stop}"
+        );
+
+        let mut progress = (stop_pos - 30.0).max(0.0);
+        let mut speed = kind.cruise_range().1;
+        let dt = 1.0 / 60.0;
+        for _ in 0..900 {
+            let distance = stop_pos - progress;
+            let target = if should_stop_for_signal(Signal::Red, distance, speed) {
+                speed_limit_for_distance(distance.max(0.0))
+            } else {
+                speed
+            };
+            speed = approach_speed_with_brake(speed, target, dt, MAX_BRAKE);
+            if should_stop_for_signal(Signal::Red, distance, speed) {
+                progress = stop_position_after(progress, speed * dt, stop_pos);
+            } else {
+                progress += speed * dt;
+            }
+        }
+
+        assert!(
+            progress <= stop_pos + 1e-4,
+            "progress={progress} stop={stop_pos}"
+        );
+        assert!(
+            (progress - stop_pos).abs() < 1e-3,
+            "progress={progress} stop={stop_pos}"
+        );
+        assert!(speed < 1e-3, "bus should be stopped, speed={speed}");
+        // Front bumper, not the centre, ends up STOP_LINE_BUMPER_GAP before the line.
+        let front_bumper = progress + half;
+        assert!(
+            (LANE_LENGTH - front_bumper - STOP_LINE_BUMPER_GAP).abs() < 1e-3,
+            "front_bumper={front_bumper} lane_end={LANE_LENGTH}"
+        );
+        assert!(front_bumper < LANE_LENGTH);
+    }
+
+    /// A sedan behind a bus must leave room for both the bus's half length and
+    /// its own: the follow gap is MIN_FOLLOW_GAP between the two bumpers.
+    #[test]
+    fn sedan_behind_bus_follow_gap_uses_both_half_lengths() {
+        let bus = VehicleKind::Bus;
+        let sedan = VehicleKind::Sedan;
+        let bus_half = bus.dims().half_length();
+        let sedan_half = sedan.dims().half_length();
+
+        let bus_progress = 60.0;
+        let snapshots = [
+            snapshot_on_lane_kind(0, 0, 30.0, sedan),
+            snapshot_on_lane_kind(0, 0, bus_progress, bus),
+        ];
+        let ahead = nearest_ahead(&snapshots, 0).expect("bus ahead of sedan");
+        assert!((ahead.center_distance - (bus_progress - 30.0)).abs() < 1e-4);
+        assert!((ahead.other_half_length - bus_half).abs() < 1e-4);
+
+        let center_distance = ahead.center_distance;
+        let room = follow_room(center_distance, sedan_half, ahead.other_half_length);
+        // Compared with the old sedan-only rule (one 4.4 m car + gap), the bus
+        // half length removes another (bus_half - 2.2) metres of room.
+        let old_rule_room = center_distance - 4.4 - MIN_FOLLOW_GAP;
+        assert!(
+            (old_rule_room - room - (bus_half + sedan_half - 4.4)).abs() < 1e-4,
+            "room={room} old={old_rule_room}"
+        );
+
+        // At the exact stopping centre distance the bumper-to-bumper gap is MIN_FOLLOW_GAP.
+        let stop_center = MIN_FOLLOW_GAP + bus_half + sedan_half;
+        let stop_room = follow_room(stop_center, sedan_half, bus_half);
+        assert!(stop_room.abs() < 1e-4, "stop_room={stop_room}");
+        let bumper_gap = stop_center - bus_half - sedan_half;
+        assert!((bumper_gap - MIN_FOLLOW_GAP).abs() < 1e-4);
+        // The same centre distance would have been too close for a sedan-only rule.
+        assert!(stop_center > MIN_FOLLOW_GAP + 2.0 * 2.2);
+
+        // The bus's own stop position and spawn range leave its whole body on-lane.
+        let (min_p, max_p) = spawn_progress_range(bus);
+        assert!(min_p >= bus_half);
+        assert!(max_p < stop_position(bus));
+        assert!(max_p > min_p);
+    }
+
+    /// The spawn RNG draw must cover every kind in proportion to spawn_weight,
+    /// and the live spawn system must attach that kind to spawned NPC cars.
+    #[test]
+    fn weighted_spawn_rolls_cover_every_kind() {
+        let mut rng = StdRng::seed_from_u64(SPAWN_SEED);
+        let mut counts = std::collections::HashMap::new();
+        let draws = 5000;
+        for _ in 0..draws {
+            let kind = VehicleKind::from_roll(rng.random_range(0.0..1.0_f32));
+            *counts.entry(kind).or_insert(0usize) += 1;
+        }
+        for kind in VehicleKind::ALL {
+            let count = *counts.get(&kind).unwrap_or(&0);
+            assert!(count > 0, "kind {kind:?} never drawn");
+            let expected = draws as f32 * kind.spawn_weight() as f32 / 100.0;
+            assert!(
+                (count as f32 - expected).abs() <= expected * 0.35 + 10.0,
+                "kind {kind:?} drawn {count} times, expected about {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_system_assigns_kinds_sizes_and_visuals_headless() {
+        use bevy::app::App;
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .insert_resource(RoadGraph::grid(crate::GRID, BLOCK))
+            .insert_resource(Time::<()>::default());
+        let mut chunks = HashSet::new();
+        for cz in -6..=6 {
+            for cx in -6..=6 {
+                chunks.insert(IVec2::new(cx, cz));
+            }
+        }
+        app.insert_resource(ActiveChunks(chunks));
+        app.world_mut().spawn((Player, Transform::default()));
+        app.add_systems(Startup, crate::vehicle_models_start_system)
+            .add_systems(Update, traffic_spawn_system);
+
+        let dt = Duration::from_secs_f32(1.0 / 60.0);
+        for _ in 0..180 {
+            app.world_mut().resource_mut::<Time<()>>().advance_by(dt);
+            app.update();
+        }
+
+        let world = app.world_mut();
+        let mut query = world
+            .query_filtered::<(&NpcCar, &Transform, &VehicleKind, Option<&Children>), With<NpcCar>>(
+            );
+        let cars: Vec<(Transform, VehicleKind, bool)> = query
+            .iter(world)
+            .map(|(car, tf, kind, children)| {
+                // Cruising speed must stay inside the kind's own range.
+                let (lo, hi) = kind.cruise_range();
+                assert!(
+                    car.cruise >= lo && car.cruise <= hi,
+                    "cruise {} outside {lo}..={hi} for {kind:?}",
+                    car.cruise
+                );
+                (*tf, *kind, children.is_some_and(|c| !c.is_empty()))
+            })
+            .collect();
+        assert!(
+            cars.len() >= 20,
+            "expected a decent NPC population, got {}",
+            cars.len()
+        );
+        let mut seen = HashSet::new();
+        for (tf, kind, has_children) in &cars {
+            seen.insert(*kind);
+            // Root sits at the body centre: y = height / 2.
+            assert!(
+                (tf.translation.y - kind.dims().height * 0.5).abs() < 1e-4,
+                "y={} for {kind:?}",
+                tf.translation.y
+            );
+            assert!(has_children, "missing visual children for {kind:?}");
+        }
+        assert_eq!(
+            seen.len(),
+            VehicleKind::ALL.len(),
+            "every kind should appear among spawned NPCs: {seen:?}"
+        );
     }
 }
