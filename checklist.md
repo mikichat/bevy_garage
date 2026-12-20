@@ -80,7 +80,7 @@
 
 # 오픈월드 5차: 점프·높은 추적 시점
 
-- [ ] 도보 캐릭터 점프(Space, 점프 자세, `[Space] Jump` 안내): `world/src/player.rs`, `world/src/prompt.rs` (워커 foot-jump-h, Haiku)
-- [ ] 높은 추적 시점 `CameraFollowView::Chase`(키 6, 오픈월드 기본, yaw만 추적·부드럽게): `camera/src/lib.rs`, `src/lib.rs`, `examples/chase_cam_shot.rs` (워커 chase-cam-h, Haiku)
-- [ ] 도보 캐릭터에 `CameraFollowScale` 부착(지휘자)
-- [ ] 병합·테스트·`open_world_check`·스크린샷·푸시
+- [x] 도보 캐릭터 점프(Space, 점프 자세, `[Space] Jump` 안내): `world/src/player.rs`, `world/src/prompt.rs` (워커 foot-jump-h, Haiku, d20bd55)
+- [x] 높은 추적 시점 `CameraFollowView::Chase`(키 6, 오픈월드 기본, yaw만 추적·부드럽게): `camera/src/lib.rs`, `src/lib.rs`, `examples/chase_cam_shot.rs` (워커 chase-cam-h, Haiku, 8644015)
+- [x] `CameraFollowScale` 부착(지휘자, `src/lib.rs`): 도보 0.45, 탈취 차는 길이/4.6(최소 1, 버스 2.5)
+- [x] 병합·테스트 121개(world 100, camera 5, car 6, track 10)·`open_world_check` PASS·`chase_cam_shot.png` 확인·푸시

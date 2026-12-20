@@ -11,7 +11,7 @@ use bevy::{
     diagnostic::FrameTimeDiagnosticsPlugin, ecs::system::SystemParam,
     light::DirectionalLightShadowMap, prelude::*,
 };
-use bevy_garage_camera::{CameraConfig, CameraFollowView};
+use bevy_garage_camera::{CameraConfig, CameraFollowScale, CameraFollowView};
 use bevy_garage_car::{aero_system, car_start_system, esp_system, CarRes, CarSet};
 use bevy_garage_light::{animate_light_direction, light_start_system};
 use bevy_garage_track::{track_polyline_start_system, SpawnCarOnTrackEvent, TrackPlugin};
@@ -70,7 +70,37 @@ pub fn open_world_app(app: &mut App) -> &mut App {
                 spawn_world_car_start_system.after(car_start_system),
             ),
         )
-        .add_systems(Update, respawn_world_car_system)
+        .add_systems(
+            Update,
+            (respawn_world_car_system, camera_follow_scale_system),
+        )
+}
+
+/// Chase-view distance per target: the on-foot character gets a closer view, and a
+/// hijacked bus or truck a farther one so the whole vehicle stays in frame.
+const FOOT_CAMERA_SCALE: f32 = 0.45;
+/// Vehicle length that keeps the default chase distance (about a sedan).
+const CAMERA_BASE_VEHICLE_LENGTH: f32 = 4.6;
+
+fn camera_follow_scale_system(
+    mut cmd: Commands,
+    feet: Query<Entity, Added<bevy_garage_world::FootCharacter>>,
+    vehicles: Query<
+        (Entity, &bevy_garage_world::VehicleKind),
+        (
+            Added<bevy_garage_world::VehicleKind>,
+            With<bevy_garage_car::Car>,
+        ),
+    >,
+) {
+    for entity in &feet {
+        cmd.entity(entity)
+            .insert(CameraFollowScale(FOOT_CAMERA_SCALE));
+    }
+    for (entity, kind) in &vehicles {
+        let scale = (kind.dims().length / CAMERA_BASE_VEHICLE_LENGTH).max(1.0);
+        cmd.entity(entity).insert(CameraFollowScale(scale));
+    }
 }
 
 /// Shift+Space in `input_system` despawns the player car and asks for a new one.
