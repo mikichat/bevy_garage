@@ -49,11 +49,12 @@
 목표: 오픈월드 인도를 NPC 보행자가 걷고, 교차로 횡단보도에서 신호를 지켜 건넌다. NPC 차는 보행자 앞에서 멈춘다.
 
 - [x] 공유 뼈대: 정지선 6 m → 10 m(`STOP_LINE_OFFSET`, 횡단보도 자리 확보), `LANE_LENGTH` 공용화, `crossing_allowed`, `Pedestrian` 마커, `pedestrian.rs` 스텁 → 59 passed, `open_world_check` PASS
-- [ ] 보행자 생성·보행·횡단: `world/src/pedestrian.rs` (워커 ped-ai)
+- [x] 보행자 생성·보행·횡단: `world/src/pedestrian.rs` (워커 ped-ai, 1ccaf03 + 리뷰 수정 9cbc817)
 - [x] 횡단보도 표시: `world/src/roads.rs` (워커 ped-crosswalk, 15bf02c, 중앙선도 정지선까지로 단축)
 - [x] NPC 차의 보행자 양보(회전 중 곡선 경로 검사 포함) + 검증 예제 보행자 지표 (워커 ped-traffic, 3612173)
 - [x] 병합 후 빌드·테스트 67 passed. `open_world_check`는 ped_illegal_starts 1~3으로 FAIL → 원인: PED_CROSS_TIME이 차도 폭만 기준(뼈대 결함, 2df51e4에서 수정) + 지표 lookback 0.5 s 오판(워커 ped-traffic 후속 수정 중)
-- [ ] 통합 리뷰 (Haiku, 읽기 전용)
+- [x] 통합 리뷰 (Haiku 14건) → 급정거·시계 불일치·횡단 전 차 확인·그림자·횡단보도 메시 병합·시스템 순서 수정, 나머지 보류
 - [x] 스크린샷 확인: 인도 보행자, 횡단보도, 정지선 정상
-- [ ] 푸시
+- [x] 푸시
 - [x] 지표 수정 후 `open_world_check` 2회 PASS: 보행자 평균 299명, 횡단 130~132회, 신호 위반 출발 0, 차 초록 중 차도 위 보행자 0, 차-보행자 근접 0 (a8df21c)
+- [x] 최종 검증: 워크스페이스 테스트 82개(world 72, track 10) 통과, `open_world_check` 2회 PASS(보행자 299.5명, 횡단 144·151회, 위반·근접 0, NPC 빨간불 정지 109·111회), 레이스 모드 스크린샷 변화 없음
