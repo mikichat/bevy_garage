@@ -20,3 +20,4 @@ dev.db
 *.parquet
 data.duckdb
 screenshot.png
+.serena/
