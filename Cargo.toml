@@ -59,12 +59,16 @@ debug = false
 opt-level = 3
 
 [features]
-# nn/dsp/virtual_joystick dependencies are disabled, so these features are empty
-# declarations kept only so cfg(feature = "...") checks stay well-formed.
-nn = []
-dsp = []
-virtual_joystick = []
+# nn = ["dep:bevy_garage_nn"]
+# nn_api = ["bevy_garage_nn?/api"]
+# dsp = ["dep:bevy_garage_dsp"]
+# virtual_joystick = ["dep:virtual_joystick"]
 default = []
+
+# The nn/dsp/virtual_joystick features are disabled above; declare their cfg
+# names so the leftover cfg(feature = "...") code does not warn.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("nn", "nn_api", "dsp", "virtual_joystick"))'] }
 [workspace.dependencies]
  bevy = { version = "0.20", default-features = false }
 bevy_garage_camera = { path = "./camera" }

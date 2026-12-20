@@ -84,3 +84,12 @@
 - [x] 높은 추적 시점 `CameraFollowView::Chase`(키 6, 오픈월드 기본, yaw만 추적·부드럽게): `camera/src/lib.rs`, `src/lib.rs`, `examples/chase_cam_shot.rs` (워커 chase-cam-h, Haiku, 8644015)
 - [x] `CameraFollowScale` 부착(지휘자, `src/lib.rs`): 도보 0.45, 탈취 차는 길이/4.6(최소 1, 버스 2.5)
 - [x] 병합·테스트 121개(world 100, camera 5, car 6, track 10)·`open_world_check` PASS·`chase_cam_shot.png` 확인·푸시
+
+# 오픈월드 6차: 보행자 충돌·조향각·성능·clippy
+
+- [x] 플레이어 차-보행자 충돌 넘어짐/일어남: `world/src/pedestrian.rs` (워커 p6-ped-hit, MCode, 252c898)
+- [x] 차종별 최대 조향각(버스 28°, 트럭 30° 등): `world/src/hijack.rs` (워커 p6-steer-h, Haiku, 67039fc)
+- [x] 성능 측정 예제 `examples/open_world_perf.rs` + 정적 메시 병합·교통 할당 감소: `roads.rs`, `streaming.rs`, `traffic.rs` (워커 p6-perf, MCode, c35c7c9)
+- [x] clippy 오류(vehicle.rs:493 오탐)·경고 정리·`dbg!` 제거 (워커 p6-clippy, MCode, 0d93f9b)
+- [x] 병합 후 남은 clippy 경고 정리(p6-clippy 5132896): `cargo clippy --workspace --all-targets` 경고 0. cfg 기능 플래그는 빈 feature 대신 `[lints.rust] check-cfg`로 선언(지휘자)
+- [x] 병합·테스트 126개(world 105, track 10, car 6, camera 5)·`open_world_check` PASS·성능 전후 수치 확인·푸시
