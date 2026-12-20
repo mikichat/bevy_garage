@@ -6,7 +6,7 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::collections::HashSet;
 
-use crate::{chunk_of, ActiveChunks, RoadGraph, Signal, LANE_LENGTH};
+use crate::{chunk_of, ActiveChunks, Pedestrian, RoadGraph, Signal, LANE_LENGTH};
 
 /// Upper bound on simultaneously live NPC cars.
 pub const MAX_NPC: usize = 60;
@@ -71,6 +71,11 @@ const PLAYER_BLOCK_DISTANCE: f32 = 10.0;
 const PLAYER_BLOCK_HALF_WIDTH: f32 = 2.0;
 /// Extra clearance kept between the bumper and a blocking player when clamped.
 const PLAYER_STOP_CLEARANCE: f32 = 0.4;
+/// Obstacles farther than this horizontally from a car never block it; used to
+/// pre-filter the obstacle list (up to 300 pedestrians are live at once).
+const OBSTACLE_FILTER_DISTANCE: f32 = 25.0;
+/// Arc-length step along a turn curve when scanning for obstacles on the curve.
+const TURN_CORRIDOR_STEP: f32 = 0.5;
 
 /// Straight-through weight versus each turn's weight when picking the next edge.
 const STRAIGHT_WEIGHT: f32 = 0.7;
@@ -304,6 +309,46 @@ fn blocking_obstacle_room(car_pos: Vec3, forward: Vec3, obstacles: &[Vec3]) -> O
                 Some(current) => current.min(room),
                 None => room,
             });
+        }
+    }
+    nearest
+}
+
+/// Arc distance the car may still advance along a turn curve before its front
+/// bumper reaches an obstacle inside the swept corridor, or None when the
+/// remaining curve is clear. Samples the curve forward along its tangent so a
+/// turning car stops for obstacles on the crosswalk it is about to pass.
+fn turn_obstacle_room(curve: &TurnCurve, distance: f32, obstacles: &[Vec3]) -> Option<f32> {
+    let length = curve.length;
+    if length <= 1e-3 {
+        return None;
+    }
+    let start = distance.clamp(0.0, length);
+    let end = (start + PLAYER_BLOCK_DISTANCE).min(length);
+    let half_step = TURN_CORRIDOR_STEP * 0.5;
+    let sample_count = ((end - start) / TURN_CORRIDOR_STEP).ceil() as usize;
+    let mut nearest: Option<f32> = None;
+    for i in 0..=sample_count {
+        let step = (start + i as f32 * TURN_CORRIDOR_STEP).min(end);
+        let t = (step / length).clamp(0.0, 1.0);
+        let p = curve.point(t);
+        let dir = curve.tangent(t);
+        for &obstacle in obstacles {
+            let rel = flat(obstacle - p);
+            let lateral = rel.x * dir.z - rel.z * dir.x;
+            if lateral.abs() > PLAYER_BLOCK_HALF_WIDTH {
+                continue;
+            }
+            let along = rel.dot(dir);
+            if along.abs() > half_step {
+                continue;
+            }
+            let station = step + along;
+            if station < start {
+                continue;
+            }
+            let room = (station - start - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+            nearest = Some(nearest.map_or(room, |current: f32| current.min(room)));
         }
     }
     nearest
@@ -756,7 +801,13 @@ pub fn traffic_drive_system(
     time: Res<Time>,
     graph: Res<RoadGraph>,
     mut npcs: Query<(Entity, &mut NpcCar, &mut Transform), With<NpcCar>>,
-    obstacles: Query<&Transform, (Or<(With<Player>, With<Car>)>, Without<NpcCar>)>,
+    obstacles: Query<
+        &Transform,
+        (
+            Or<(With<Player>, With<Car>, With<Pedestrian>)>,
+            Without<NpcCar>,
+        ),
+    >,
     mut rng: Local<Option<StdRng>>,
 ) {
     let dt = time.delta_secs().min(0.1);
@@ -779,6 +830,15 @@ pub fn traffic_drive_system(
         };
         let me = &snapshots[index];
         let (my_pos, my_forward) = me.pose(&graph);
+        // Only obstacles within the filter radius can block this car this frame.
+        let nearby_obstacles: Vec<Vec3> = obstacle_positions
+            .iter()
+            .copied()
+            .filter(|pos| {
+                flat(*pos - my_pos).length_squared()
+                    <= OBSTACLE_FILTER_DISTANCE * OBSTACLE_FILTER_DISTANCE
+            })
+            .collect();
         let mut target_speed = car.cruise;
 
         if car.turn.is_none() {
@@ -815,7 +875,7 @@ pub fn traffic_drive_system(
                 }
             }
 
-            if let Some(room) = blocking_obstacle_room(my_pos, my_forward, &obstacle_positions) {
+            if let Some(room) = blocking_obstacle_room(my_pos, my_forward, &nearby_obstacles) {
                 target_speed = 0.0;
                 stop_cap = stop_cap.min(car.progress + room);
             }
@@ -868,7 +928,17 @@ pub fn traffic_drive_system(
                 target_speed = target_speed.min(speed_limit_for_distance(room));
                 stop_distance = stop_distance.min(turn.distance + room.max(0.0));
             }
-            if let Some(room) = blocking_obstacle_room(my_pos, my_forward, &obstacle_positions) {
+            // Check both the straight corridor ahead of the current tangent and the
+            // corridor swept by the rest of the curve (e.g. a pedestrian on the
+            // crosswalk the car is turning across).
+            let straight_room = blocking_obstacle_room(my_pos, my_forward, &nearby_obstacles);
+            let curve_room =
+                turn_obstacle_room(&turn.curve, turn.distance, &nearby_obstacles);
+            let room = match (straight_room, curve_room) {
+                (Some(straight), Some(curve)) => Some(straight.min(curve)),
+                (straight, curve) => straight.or(curve),
+            };
+            if let Some(room) = room {
                 target_speed = 0.0;
                 stop_distance = stop_distance.min(turn.distance + room);
             }
@@ -1281,5 +1351,146 @@ mod tests {
         ];
         let coord = nearest_entering_lane(&cleared, 0, 20, 5).unwrap();
         assert!(coord >= CAR_LENGTH + MIN_FOLLOW_GAP);
+    }
+
+    fn turning_curve(edge: usize, from: usize, next_edge: usize, g: &RoadGraph) -> TurnCurve {
+        let node = g.other(edge, from);
+        let (_, end) = g.lane(edge, from);
+        let in_dir = lane_dir(g, edge, from);
+        let out_dir = lane_dir(g, next_edge, node);
+        let (next_start, _) = g.lane(next_edge, node);
+        TurnCurve::new(end, next_start, in_dir, out_dir)
+    }
+
+    fn station_of(curve: &TurnCurve, point: Vec3) -> f32 {
+        let samples = 1000;
+        let mut best = 0.0;
+        let mut best_dist = f32::INFINITY;
+        for i in 0..=samples {
+            let s = curve.length * i as f32 / samples as f32;
+            let p = curve.point(s / curve.length);
+            let d = p.xz().distance(point.xz());
+            if d < best_dist {
+                best_dist = d;
+                best = s;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn turning_car_sees_pedestrian_on_crosswalk_ahead() {
+        let g = RoadGraph::grid(crate::GRID, BLOCK);
+        let node = (crate::GRID / 2) * crate::GRID + crate::GRID / 2;
+        let edge = g.node_edges[node][0];
+        let from = g.other(edge, node);
+        let in_dir = lane_dir(&g, edge, from);
+        // A perpendicular exit edge gives a turn curve through the intersection.
+        let next_edge = g
+            .node_edges[node]
+            .iter()
+            .copied()
+            .find(|&e| e != edge && in_dir.dot(lane_dir(&g, e, node)).abs() < 0.5)
+            .unwrap();
+        let out_dir = lane_dir(&g, next_edge, node);
+        let curve = turning_curve(edge, from, next_edge, &g);
+
+        // A pedestrian on the exit arm's crosswalk, near the lane the car joins.
+        let right = out_dir.cross(Vec3::Y);
+        let ped = g.nodes[node]
+            + out_dir * crate::SIDEWALK_CENTER
+            + right * crate::LANE_OFFSET;
+        let station = station_of(&curve, ped);
+        let lateral = {
+            let t = (station / curve.length).clamp(0.0, 1.0);
+            let rel = flat(ped - curve.point(t));
+            let dir = curve.tangent(t);
+            (rel.x * dir.z - rel.z * dir.x).abs()
+        };
+        assert!(lateral < PLAYER_BLOCK_HALF_WIDTH, "lateral={lateral}");
+
+        // Too far ahead to matter from the very start of the turn (the corridor
+        // looks 10 m ahead along the curve), but detected once it is in range.
+        assert!(turn_obstacle_room(&curve, 0.0, &[ped]).is_none());
+        let approach = (station - 6.0).max(0.0);
+        let room = turn_obstacle_room(&curve, approach, &[ped])
+            .expect("turning car must see the pedestrian on the crosswalk ahead");
+        let expected = (station - approach - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        assert!((room - expected).abs() <= TURN_CORRIDOR_STEP, "room={room} expected={expected}");
+
+        // The straight corridor along the initial tangent alone would miss the
+        // crosswalk on the exit arm: the curve-aware check is what catches it.
+        let (start, end) = g.lane(edge, from);
+        let start_dir = flat(end - start).normalize();
+        assert!(!player_in_path(curve.p0, start_dir, ped));
+
+        // Once the car has passed the pedestrian it no longer blocks the turn.
+        let passed = (station + 3.0).min(curve.length - 1e-3);
+        if passed > station {
+            assert!(turn_obstacle_room(&curve, passed, &[ped]).is_none());
+        }
+
+        // A pedestrian off the swept corridor (beyond the lateral half width) is ignored.
+        let t = (station / curve.length).clamp(0.0, 1.0);
+        let side = curve.tangent(t).cross(Vec3::Y);
+        let off_path = ped + side * (PLAYER_BLOCK_HALF_WIDTH + 0.5);
+        assert!(turn_obstacle_room(&curve, approach, &[off_path]).is_none());
+        assert!(turn_obstacle_room(&curve, approach, &[]).is_none());
+    }
+
+    #[test]
+    fn turning_car_brakes_to_a_stop_before_crosswalk_pedestrian() {
+        let g = RoadGraph::grid(crate::GRID, BLOCK);
+        let node = (crate::GRID / 2) * crate::GRID + crate::GRID / 2;
+        let edge = g.node_edges[node][0];
+        let from = g.other(edge, node);
+        let in_dir = lane_dir(&g, edge, from);
+        let next_edge = g
+            .node_edges[node]
+            .iter()
+            .copied()
+            .find(|&e| e != edge && in_dir.dot(lane_dir(&g, e, node)).abs() < 0.5)
+            .unwrap();
+        let out_dir = lane_dir(&g, next_edge, node);
+        let curve = turning_curve(edge, from, next_edge, &g);
+        let right = out_dir.cross(Vec3::Y);
+        let ped = g.nodes[node]
+            + out_dir * crate::SIDEWALK_CENTER
+            + right * crate::LANE_OFFSET;
+        let station = station_of(&curve, ped);
+
+        // Drive the turn branch's stopping logic: stop with the front bumper
+        // before the pedestrian on the crosswalk.
+        let mut distance = 0.0;
+        let mut speed = 8.0;
+        let dt = 1.0 / 60.0;
+        let mut passed_curve_end = false;
+        for _ in 0..600 {
+            let room = turn_obstacle_room(&curve, distance, &[ped]);
+            let target = if room.is_some() { 0.0 } else { 8.0 };
+            speed = approach_speed(speed, target, dt);
+            let stop_distance = room.map_or(f32::INFINITY, |r| distance + r);
+            let target_distance = distance + speed * dt;
+            let stop_at = stop_distance.min(curve.length);
+            if target_distance < stop_at - 1e-5 {
+                distance = target_distance;
+            } else if stop_distance < curve.length - 1e-4 && target_distance >= stop_distance {
+                distance = stop_distance.max(distance);
+                speed = 0.0;
+            } else {
+                distance = curve.length;
+                passed_curve_end = true;
+                break;
+            }
+        }
+        assert!(!passed_curve_end, "turning car must not drive past the pedestrian");
+        assert!(speed < 1e-3, "speed={speed}");
+        assert!(distance > 0.0, "turning car should have advanced");
+        let bumper = distance + CAR_HALF_LENGTH;
+        assert!(
+            bumper <= station - PLAYER_STOP_CLEARANCE + 1e-3,
+            "bumper={bumper} station={station}"
+        );
+        assert!(distance < station - CAR_HALF_LENGTH);
     }
 }
