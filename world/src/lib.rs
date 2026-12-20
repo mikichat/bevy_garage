@@ -287,7 +287,9 @@ impl Plugin for WorldPlugin {
                     spawn_chunk_system.after(chunk_streaming_system),
                     signal_light_system,
                     traffic_spawn_system.after(chunk_streaming_system),
-                    traffic_drive_system.after(traffic_spawn_system),
+                    traffic_drive_system
+                        .after(traffic_spawn_system)
+                        .after(pedestrian_walk_system),
                     enter_exit_car_system.after(bevy_garage_car::CarSet::Input),
                     player_on_foot_system.after(enter_exit_car_system),
                     hijack_system.after(enter_exit_car_system),
