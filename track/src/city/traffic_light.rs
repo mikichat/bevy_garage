@@ -26,7 +26,8 @@ const FOLD_CHECK_RADIUS: f32 = 1.;
 const FOLD_CHECK_MIN_DISTANCE: f32 = SIDEWALK_INNER - 1.;
 
 /// Model dimensions (meters), in the light's local frame:
-/// +X = track forward, +Y = up, +Z = towards the track (-outward).
+/// +Y = up, +Z = towards the track (-outward), +X = along the track on the
+/// left side and against it on the right side (see `TrafficLightSpot::along_sign`).
 const POLE_HEIGHT: f32 = 5.;
 const POLE_RADIUS: f32 = 0.1;
 const ARM_THICKNESS: f32 = 0.12;
@@ -41,8 +42,8 @@ const HOUSING_Z: f32 = ARM_LENGTH - 0.4;
 const HOUSING_CENTER_Y: f32 = ARM_Y - ARM_THICKNESS / 2. - HOUSING_HEIGHT / 2.;
 const LAMP_RADIUS: f32 = 0.13;
 const LAMP_SPACING: f32 = 0.42;
-/// Lamp centers sit on the housing face that looks along -forward.
-const LAMP_X: f32 = -(HOUSING_DEPTH / 2. + 0.02);
+/// How far the lamp centers protrude from the housing face.
+const LAMP_FACE_INSET: f32 = 0.02;
 
 /// Color of one of the three lamps of a traffic light.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -115,6 +116,25 @@ pub struct TrafficLightSpot {
     pub outward: Vec3,
     /// Distance along the track from its first point.
     pub meter: f32,
+    /// +1 when local +X points along `forward`, -1 when it points against it
+    /// (right-side lights are mirrored so local +Z still faces the track).
+    pub along_sign: f32,
+}
+
+impl TrafficLightSpot {
+    /// Yaw-only rotation with local +Y up and local +Z pointing at the track.
+    /// Unlike a basis built from `(forward, Y, -outward)`, this is a proper
+    /// rotation on both sides of the track.
+    pub fn rotation(&self) -> Quat {
+        Quat::from_rotation_y((-self.outward.x).atan2(-self.outward.z))
+    }
+
+    /// Signed local X coordinate of the lamp face that looks at oncoming
+    /// traffic. The lamps sit on the `-along_sign * X` side so their face
+    /// always looks along `-forward` in world space.
+    pub fn lamp_face_x(&self) -> f32 {
+        -self.along_sign * (HOUSING_DEPTH / 2. + LAMP_FACE_INSET)
+    }
 }
 
 /// Lamp color shown at cycle time `t` seconds: green 6 s, yellow 2 s, red 6 s.
@@ -149,10 +169,10 @@ pub fn plan_traffic_lights(layout: &CityLayout) -> Vec<TrafficLightSpot> {
     let mut spots = Vec::new();
     let mut ordinal = 0usize;
     for index in (0..slot_count).step_by(SLOT_STRIDE) {
-        let side = if ordinal % 2 == 0 {
-            &layout.left
+        let (side, along_sign) = if ordinal % 2 == 0 {
+            (&layout.left, 1.)
         } else {
-            &layout.right
+            (&layout.right, -1.)
         };
         ordinal += 1;
         let Some(slot) = side.get(index) else {
@@ -172,6 +192,7 @@ pub fn plan_traffic_lights(layout: &CityLayout) -> Vec<TrafficLightSpot> {
             forward: slot.forward,
             outward: slot.outward,
             meter: slot.meter,
+            along_sign,
         });
     }
     spots
@@ -253,9 +274,12 @@ pub fn spawn_traffic_lights_system(
 
     let spots = plan_traffic_lights(&layout);
     for spot in &spots {
-        // Local +X runs along the track, +Z points at the track, so the
-        // housing face with the lamps (-X) looks at oncoming traffic.
-        let rotation = Quat::from_mat3(&Mat3::from_cols(spot.forward, Vec3::Y, -spot.outward));
+        // Yaw-only rotation keeps the light upright on both sides: local +Z
+        // points at the track (+X follows `along_sign * forward`), so the
+        // lamp face sits on the opposite X side and looks at oncoming traffic.
+        let rotation = spot.rotation();
+        let lamp_face_x = spot.lamp_face_x();
+        let glow_x = lamp_face_x - spot.along_sign * 0.3;
         let phase_offset = traffic_light_phase_offset(spot.meter);
         commands
             .spawn((
@@ -288,7 +312,7 @@ pub fn spawn_traffic_lights_system(
                         TrafficLamp { color },
                         Mesh3d(lamp_mesh.clone()),
                         MeshMaterial3d(lamp_materials.handle(color, false)),
-                        Transform::from_xyz(LAMP_X, y, HOUSING_Z),
+                        Transform::from_xyz(lamp_face_x, y, HOUSING_Z),
                     ));
                 }
                 parent.spawn((
@@ -300,7 +324,7 @@ pub fn spawn_traffic_lights_system(
                         shadow_maps_enabled: false,
                         ..default()
                     },
-                    Transform::from_xyz(LAMP_X - 0.3, HOUSING_CENTER_Y, HOUSING_Z),
+                    Transform::from_xyz(glow_x, HOUSING_CENTER_Y, HOUSING_Z),
                 ));
             });
     }
@@ -406,5 +430,58 @@ mod tests {
             .collect();
         assert!(offsets.iter().all(|o| (0. ..CYCLE_SECS).contains(o)));
         assert!((offsets[0] - offsets[1]).abs() > 0.5, "phase offsets repeat");
+    }
+
+    #[test]
+    fn rotations_are_proper_on_both_sides_and_lamps_face_oncoming_traffic() {
+        let layout = CityLayout::from_track(&Track::new(), 10.);
+        let spots = plan_traffic_lights(&layout);
+        let mut left_count = 0;
+        let mut right_count = 0;
+        for spot in &spots {
+            let rotation = spot.rotation();
+            assert!(
+                rotation.is_normalized(),
+                "rotation at meter {} is not normalized: {rotation:?}",
+                spot.meter
+            );
+            // Local +Z points at the track (the arm reaches over the wall).
+            let toward_track = rotation * Vec3::Z;
+            assert!(
+                (toward_track - (-spot.outward)).length() < 1e-4,
+                "meter {}: local +Z is {toward_track:?}, expected {:?}",
+                spot.meter,
+                -spot.outward
+            );
+            // Yaw-only rotation keeps local +Y pointing up.
+            assert!(
+                (rotation * Vec3::Y - Vec3::Y).length() < 1e-4,
+                "meter {}: light is not upright",
+                spot.meter
+            );
+            // Local +X follows along_sign * forward.
+            let local_x = rotation * Vec3::X;
+            assert!(
+                (local_x - spot.forward * spot.along_sign).length() < 1e-4,
+                "meter {}: local +X is {local_x:?}",
+                spot.meter
+            );
+            // The lamp face (on the side given by lamp_face_x) looks at -forward,
+            // i.e. at the drivers approaching the light.
+            let face_dir = Vec3::new(spot.lamp_face_x().signum(), 0., 0.);
+            let facing_world = rotation * face_dir;
+            assert!(
+                (facing_world - (-spot.forward)).length() < 1e-4,
+                "meter {}: lamp face points {facing_world:?}, expected {:?}",
+                spot.meter,
+                -spot.forward
+            );
+            if spot.along_sign > 0. {
+                left_count += 1;
+            } else {
+                right_count += 1;
+            }
+        }
+        assert!(left_count > 0 && right_count > 0, "expected lights on both sides");
     }
 }
