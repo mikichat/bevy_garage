@@ -102,6 +102,7 @@ pub fn hijack_system(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::VehicleKind;
     use bevy_garage_car::{Car, Player};
 
     const SPEED: f32 = 12.5;
@@ -181,6 +182,7 @@ mod tests {
             npc,
             transform: npc_transform,
             speed: SPEED,
+            kind: VehicleKind::Sedan,
         });
         app.update();
 
@@ -233,6 +235,7 @@ mod tests {
             npc: gone,
             transform: Transform::from_xyz(1., 1.05, 2.),
             speed: 0.,
+            kind: VehicleKind::Sedan,
         });
         app.update();
 
@@ -251,6 +254,7 @@ mod tests {
             npc,
             transform,
             speed: 5.,
+            kind: VehicleKind::Sedan,
         });
         app.update();
 

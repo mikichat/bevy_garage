@@ -6,6 +6,7 @@ pub mod prompt;
 pub mod roads;
 pub mod streaming;
 pub mod traffic;
+pub mod vehicle;
 
 use bevy::prelude::*;
 use std::collections::HashSet;
@@ -17,6 +18,7 @@ pub use prompt::*;
 pub use roads::*;
 pub use streaming::*;
 pub use traffic::*;
+pub use vehicle::*;
 
 /// Intersections per side of the square street grid. Odd, so intersection centers
 /// sit on multiples of `BLOCK` and every chunk boundary (a multiple of `CHUNK_SIZE`)
@@ -268,6 +270,8 @@ pub struct HijackRequest {
     pub transform: Transform,
     /// NPC speed along its forward direction, m/s.
     pub speed: f32,
+    /// Body type of the hijacked NPC; the physical car keeps this look and size.
+    pub kind: VehicleKind,
 }
 
 pub struct WorldPlugin;

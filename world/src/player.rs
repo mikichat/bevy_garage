@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use bevy_garage_car::{Car, CarWheels, Player, CAR_TRAINING_GROUP, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
 
-use crate::{chunk_of, ChunkMember, HijackRequest, NpcCar, ENTER_RANGE};
+use crate::{chunk_of, ChunkMember, HijackRequest, NpcCar, VehicleKind, ENTER_RANGE};
 
 /// Sideways offset of the exit spot from the car center (car local +X is left).
 const EXIT_OFFSET: f32 = 2.5;
@@ -205,7 +205,7 @@ pub fn enter_exit_car_system(
         Option<&CarWheels>,
         Option<&ParkedCar>,
     )>,
-    npcs: Query<(Entity, &Transform, &NpcCar), Without<Car>>,
+    npcs: Query<(Entity, &Transform, &NpcCar, Option<&VehicleKind>), Without<Car>>,
     mut velocities: Query<&mut Velocity>,
     parked_cars: Query<(Entity, &ParkedCar)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -234,13 +234,15 @@ pub fn enter_exit_car_system(
             ));
         }
         let positions: Vec<Vec3> = candidates.iter().map(|(_, pos, _, _)| *pos).collect();
-        let npc_candidates: Vec<(Entity, Transform, f32)> = npcs
+        let npc_candidates: Vec<(Entity, Transform, f32, VehicleKind)> = npcs
             .iter()
-            .map(|(entity, tf, npc)| (entity, *tf, npc.speed))
+            .map(|(entity, tf, npc, kind)| {
+                (entity, *tf, npc.speed, kind.copied().unwrap_or(VehicleKind::Sedan))
+            })
             .collect();
         let npc_positions: Vec<Vec3> = npc_candidates
             .iter()
-            .map(|(_, tf, _)| tf.translation)
+            .map(|(_, tf, _, _)| tf.translation)
             .collect();
         let Some(target) = choose_entry(
             character_tf.translation,
@@ -253,11 +255,12 @@ pub fn enter_exit_car_system(
         let index = match target {
             EntryTarget::Car(index) => index,
             EntryTarget::Npc(index) => {
-                let (npc_entity, transform, speed) = npc_candidates[index];
+                let (npc_entity, transform, speed, kind) = npc_candidates[index];
                 hijack_requests.write(HijackRequest {
                     npc: npc_entity,
                     transform,
                     speed,
+                    kind,
                 });
                 commands.entity(character_entity).despawn();
                 return;

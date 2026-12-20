@@ -58,3 +58,16 @@
 - [x] 푸시
 - [x] 지표 수정 후 `open_world_check` 2회 PASS: 보행자 평균 299명, 횡단 130~132회, 신호 위반 출발 0, 차 초록 중 차도 위 보행자 0, 차-보행자 근접 0 (a8df21c)
 - [x] 최종 검증: 워크스페이스 테스트 82개(world 72, track 10) 통과, `open_world_check` 2회 PASS(보행자 299.5명, 횡단 144·151회, 위반·근접 0, NPC 빨간불 정지 109·111회), 레이스 모드 스크린샷 변화 없음
+
+# 오픈월드 4차: 플레이어 캐릭터 디테일·뛰기 표시·차종 다양화
+
+목표: 도보 캐릭터를 팔다리·머리카락·신발이 있는 모델로 바꾸고 걷기·뛰기 애니메이션과 `[Shift] Run` 안내를 넣는다. NPC 차를 세단·해치백·SUV·밴·버스·화물차로 나누고, 탈취하면 그 차종의 외형·크기·무게로 운전한다.
+
+- [x] 공유 뼈대: `world/src/vehicle.rs`(`VehicleKind`·치수·가중치·순항속도·질량, `VehicleModels`/`spawn_vehicle_visual` 자리표시 구현), `HijackRequest.kind` → 73 passed
+- [ ] 차종별 외형 메시: `world/src/vehicle.rs` (워커 vehicle-models)
+- [ ] NPC 교통 차종 반영(생성 가중치·차종별 길이·충돌체): `world/src/traffic.rs` (워커 traffic-kinds)
+- [ ] 탈취 차량 차종 유지(물리 크기·무게·외형): `car/src/*`, `world/src/hijack.rs` (워커 hijack-kinds)
+- [ ] 캐릭터 디테일·걷기/뛰기 애니메이션·안내: `world/src/player.rs`, `world/src/prompt.rs` (워커 player-model)
+- [ ] 병합·테스트·`open_world_check`·스크린샷
+- [ ] 통합 리뷰 (Haiku)
+- [ ] 푸시
