@@ -221,7 +221,10 @@ pub fn choose_next_edge(
     let to = graph.other(edge, from);
     let in_dir = flat(graph.nodes[to] - graph.nodes[from]).normalize_or_zero();
     let mut straight = None;
-    let mut turns = Vec::new();
+    // A grid intersection has at most four edges, so at most three candidates
+    // other than the incoming edge; keep them on the stack (no per-call Vec).
+    let mut turns = [0usize; 4];
+    let mut turn_count = 0usize;
     for &cand in &graph.node_edges[to] {
         if cand == edge {
             continue;
@@ -230,8 +233,9 @@ pub fn choose_next_edge(
         let out_dir = flat(graph.nodes[next] - graph.nodes[to]).normalize_or_zero();
         if in_dir.dot(out_dir) > 0.7 {
             straight = Some(cand);
-        } else {
-            turns.push(cand);
+        } else if turn_count < turns.len() {
+            turns[turn_count] = cand;
+            turn_count += 1;
         }
     }
     let straight_weight = if straight.is_some() {
@@ -239,7 +243,7 @@ pub fn choose_next_edge(
     } else {
         0.0
     };
-    let total = straight_weight + TURN_WEIGHT * turns.len() as f32;
+    let total = straight_weight + TURN_WEIGHT * turn_count as f32;
     if total <= 0.0 {
         return graph.node_edges[to]
             .iter()
@@ -249,12 +253,12 @@ pub fn choose_next_edge(
     }
     let mut roll = rng.random_range(0.0..total);
     if let Some(straight) = straight {
-        if roll < STRAIGHT_WEIGHT || turns.is_empty() {
+        if roll < STRAIGHT_WEIGHT || turn_count == 0 {
             return straight;
         }
         roll -= STRAIGHT_WEIGHT;
     }
-    let idx = ((roll / TURN_WEIGHT) as usize).min(turns.len().saturating_sub(1));
+    let idx = ((roll / TURN_WEIGHT) as usize).min(turn_count.saturating_sub(1));
     turns[idx]
 }
 
@@ -632,7 +636,6 @@ struct TurnSnapshot {
 
 /// Immutable per-frame snapshot of one NPC used for car-following queries.
 struct NpcSnapshot {
-    entity: Entity,
     edge: usize,
     from: usize,
     progress: f32,
@@ -642,7 +645,7 @@ struct NpcSnapshot {
 }
 
 impl NpcSnapshot {
-    fn new(entity: Entity, graph: &RoadGraph, car: &NpcCar, half_length: f32) -> Self {
+    fn new(graph: &RoadGraph, car: &NpcCar, half_length: f32) -> Self {
         let turn = car.turn.map(|turn| TurnSnapshot {
             next_edge: turn.next_edge,
             to: graph.other(car.edge, car.from),
@@ -650,7 +653,6 @@ impl NpcSnapshot {
             curve: turn.curve,
         });
         Self {
-            entity,
             edge: car.edge,
             from: car.from,
             progress: car.progress,
@@ -692,89 +694,257 @@ struct AheadCar {
     other_half_length: f32,
 }
 
-/// Centre-to-centre path distance to the closest car ahead of `index`.
-/// Covers the same lane, cars turning off that lane, the front of the next lane for
-/// a turning car, and other NPCs still turning into the same exit lane.
-fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<AheadCar> {
-    let me = &snapshots[index];
-    let mut best: Option<AheadCar> = None;
-    let mut consider = |distance: f32, other_half: f32| {
-        if distance > 0.0 && best.map_or(true, |b| distance < b.center_distance) {
-            best = Some(AheadCar {
-                center_distance: distance,
-                other_half_length: other_half,
-            });
+/// Directed lane key used by the per-frame car-following buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LaneKey {
+    edge: usize,
+    from: usize,
+}
+
+/// One car's entry inside a lane bucket.
+#[derive(Clone, Copy, Debug)]
+enum LaneEntry {
+    /// Car driving on this lane at `progress`.
+    OnLane { index: usize, progress: f32 },
+    /// Car turning off this lane (its source is this lane) at `distance` along the curve.
+    Leaving { index: usize, distance: f32 },
+    /// Car turning into this lane with `remaining` curve distance left.
+    Joining { index: usize, remaining: f32 },
+}
+
+/// Per-frame spatial index of NPCs by lane: a car on a lane lives in that lane's
+/// bucket, and a turning car additionally lives in its exit lane's bucket. This
+/// replaces the O(N^2) all-pairs scans for the car ahead and the exit-lane check.
+#[derive(Default)]
+struct LaneBuckets {
+    buckets: std::collections::HashMap<LaneKey, Vec<LaneEntry>>,
+}
+
+impl LaneBuckets {
+    /// Clears and refills the buckets from this frame's snapshots.
+    fn rebuild(&mut self, snapshots: &[NpcSnapshot]) {
+        for entries in self.buckets.values_mut() {
+            entries.clear();
         }
-    };
-    for (i, other) in snapshots.iter().enumerate() {
-        if i == index {
-            continue;
-        }
-        match (me.turn, other.turn) {
-            (None, None) => {
-                if other.edge == me.edge && other.from == me.from && other.progress > me.progress {
-                    consider(other.progress - me.progress, other.half_length);
-                }
-            }
-            (None, Some(other_turn)) => {
-                if other.edge == me.edge && other.from == me.from {
-                    consider(
-                        (LANE_LENGTH - me.progress) + other_turn.distance,
-                        other.half_length,
-                    );
-                }
-            }
-            (Some(my_turn), None) => {
-                if other.edge == my_turn.next_edge && other.from == my_turn.to {
-                    consider(
-                        (my_turn.curve.length - my_turn.distance) + other.progress,
-                        other.half_length,
-                    );
-                }
-            }
-            (Some(my_turn), Some(other_turn)) => {
-                // Another NPC turning into the same exit lane, whether it came from our
-                // lane or another approach, is ahead while it is closer to the lane start.
-                let my_remaining = my_turn.curve.length - my_turn.distance;
-                let other_remaining = other_turn.curve.length - other_turn.distance;
-                if other_turn.next_edge == my_turn.next_edge
-                    && other_turn.to == my_turn.to
-                    && other_remaining < my_remaining - 1e-4
-                {
-                    consider(my_remaining - other_remaining, other.half_length);
+        for (index, snapshot) in snapshots.iter().enumerate() {
+            let lane = LaneKey {
+                edge: snapshot.edge,
+                from: snapshot.from,
+            };
+            match snapshot.turn {
+                None => self.buckets.entry(lane).or_default().push(LaneEntry::OnLane {
+                    index,
+                    progress: snapshot.progress,
+                }),
+                Some(turn) => {
+                    self.buckets.entry(lane).or_default().push(LaneEntry::Leaving {
+                        index,
+                        distance: turn.distance,
+                    });
+                    let join = LaneKey {
+                        edge: turn.next_edge,
+                        from: turn.to,
+                    };
+                    self.buckets.entry(join).or_default().push(LaneEntry::Joining {
+                        index,
+                        remaining: turn.curve.length - turn.distance,
+                    });
                 }
             }
         }
     }
-    best
+
+    /// Centre-to-centre path distance to the closest car ahead of `index`.
+    /// Covers the same lane, cars turning off that lane, the front of the next lane for
+    /// a turning car, and other NPCs still turning into the same exit lane.
+    fn nearest_ahead(&self, snapshots: &[NpcSnapshot], index: usize) -> Option<AheadCar> {
+        let me = &snapshots[index];
+        let key = match me.turn {
+            None => LaneKey {
+                edge: me.edge,
+                from: me.from,
+            },
+            Some(turn) => LaneKey {
+                edge: turn.next_edge,
+                from: turn.to,
+            },
+        };
+        let entries = self.buckets.get(&key)?;
+        let mut best: Option<AheadCar> = None;
+        let mut consider = |distance: f32, other_half: f32| {
+            if distance > 0.0 && best.map_or(true, |b| distance < b.center_distance) {
+                best = Some(AheadCar {
+                    center_distance: distance,
+                    other_half_length: other_half,
+                });
+            }
+        };
+        for &entry in entries {
+            match (me.turn, entry) {
+                (None, LaneEntry::OnLane {
+                    index: i,
+                    progress,
+                }) => {
+                    if i != index && progress > me.progress {
+                        consider(progress - me.progress, snapshots[i].half_length);
+                    }
+                }
+                (None, LaneEntry::Leaving {
+                    index: i,
+                    distance,
+                }) => {
+                    if i != index {
+                        consider(
+                            (LANE_LENGTH - me.progress) + distance,
+                            snapshots[i].half_length,
+                        );
+                    }
+                }
+                (None, LaneEntry::Joining { .. }) => {}
+                (Some(my_turn), LaneEntry::OnLane {
+                    index: i,
+                    progress,
+                }) => {
+                    if i != index {
+                        consider(
+                            (my_turn.curve.length - my_turn.distance) + progress,
+                            snapshots[i].half_length,
+                        );
+                    }
+                }
+                (Some(my_turn), LaneEntry::Joining {
+                    index: i,
+                    remaining,
+                }) => {
+                    // Another NPC turning into the same exit lane, whether it came from our
+                    // lane or another approach, is ahead while it is closer to the lane start.
+                    let my_remaining = my_turn.curve.length - my_turn.distance;
+                    if i != index && remaining < my_remaining - 1e-4 {
+                        consider(my_remaining - remaining, snapshots[i].half_length);
+                    }
+                }
+                (Some(_), LaneEntry::Leaving { .. }) => {}
+            }
+        }
+        best
+    }
+
+    /// Smallest along-lane coordinate among NPCs occupying or about to enter lane
+    /// `(edge, from)` together with that car's half length: cars already on it at
+    /// `progress`, and cars still turning into it at `-(remaining curve distance)`.
+    fn nearest_entering_lane(
+        &self,
+        snapshots: &[NpcSnapshot],
+        index: usize,
+        edge: usize,
+        from: usize,
+    ) -> Option<(f32, f32)> {
+        let entries = self.buckets.get(&LaneKey { edge, from })?;
+        entries
+            .iter()
+            .filter_map(|entry| match *entry {
+                LaneEntry::OnLane {
+                    index: i,
+                    progress,
+                } if i != index => Some((progress, snapshots[i].half_length)),
+                LaneEntry::Joining {
+                    index: i,
+                    remaining,
+                } if i != index => Some((-remaining, snapshots[i].half_length)),
+                _ => None,
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
 }
 
-/// Smallest along-lane coordinate among NPCs occupying or about to enter lane
-/// `(edge, from)` together with that car's half length: cars already on it at
-/// `progress`, and cars still turning into it at `-(remaining curve distance)`.
+/// Centre-to-centre path distance to the closest car ahead of `index` (test helper
+/// that builds the lane buckets on demand).
+#[cfg(test)]
+fn nearest_ahead(snapshots: &[NpcSnapshot], index: usize) -> Option<AheadCar> {
+    let mut buckets = LaneBuckets::default();
+    buckets.rebuild(snapshots);
+    buckets.nearest_ahead(snapshots, index)
+}
+
+/// Smallest along-lane coordinate of cars on or entering `(edge, from)` (test helper
+/// that builds the lane buckets on demand).
+#[cfg(test)]
 fn nearest_entering_lane(
     snapshots: &[NpcSnapshot],
     index: usize,
     edge: usize,
     from: usize,
 ) -> Option<(f32, f32)> {
-    snapshots
-        .iter()
-        .enumerate()
-        .filter_map(|(i, other)| {
-            if i == index {
-                return None;
-            }
-            let coord = match other.turn {
-                None if other.edge == edge && other.from == from => other.progress,
-                Some(turn) if turn.next_edge == edge && turn.to == from => {
-                    -(turn.curve.length - turn.distance)
+    let mut buckets = LaneBuckets::default();
+    buckets.rebuild(snapshots);
+    buckets.nearest_entering_lane(snapshots, index, edge, from)
+}
+
+/// Reusable per-frame scratch buffers of `traffic_drive_system`.
+#[derive(Default)]
+pub struct TrafficDriveScratch {
+    obstacles: Vec<Obstacle>,
+    snapshots: Vec<NpcSnapshot>,
+    snapshot_index: std::collections::HashMap<Entity, usize>,
+    lane_buckets: LaneBuckets,
+    obstacle_buckets: ObstacleBuckets,
+    nearby: Vec<Obstacle>,
+}
+
+/// Reusable per-frame scratch buffer of `traffic_spawn_system`.
+#[derive(Default)]
+pub struct TrafficSpawnScratch {
+    occupancy: Vec<LaneOccupancy>,
+}
+
+/// Uniform spatial grid of obstacles for the per-car proximity filter. Cell side
+/// equals `OBSTACLE_FILTER_DISTANCE`, so checking the 3x3 neighbouring cells
+/// always finds every obstacle within the filter radius.
+#[derive(Default)]
+struct ObstacleBuckets {
+    cells: std::collections::HashMap<IVec2, Vec<Obstacle>>,
+}
+
+fn obstacle_cell(pos: Vec3) -> IVec2 {
+    IVec2::new(
+        (pos.x / OBSTACLE_FILTER_DISTANCE).floor() as i32,
+        (pos.z / OBSTACLE_FILTER_DISTANCE).floor() as i32,
+    )
+}
+
+impl ObstacleBuckets {
+    /// Clears and refills the cells from this frame's obstacles, reusing capacity.
+    fn rebuild(&mut self, obstacles: &[Obstacle]) {
+        for cell in self.cells.values_mut() {
+            cell.clear();
+        }
+        for &obstacle in obstacles {
+            self.cells
+                .entry(obstacle_cell(obstacle.pos))
+                .or_default()
+                .push(obstacle);
+        }
+    }
+
+    /// Copies the obstacles within `OBSTACLE_FILTER_DISTANCE` of `pos` into `out`.
+    fn nearby(&self, pos: Vec3, out: &mut Vec<Obstacle>) {
+        out.clear();
+        let cell = obstacle_cell(pos);
+        let radius_sq = OBSTACLE_FILTER_DISTANCE * OBSTACLE_FILTER_DISTANCE;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let key = IVec2::new(cell.x + dx, cell.y + dz);
+                let Some(entries) = self.cells.get(&key) else {
+                    continue;
+                };
+                for &obstacle in entries {
+                    if flat(obstacle.pos - pos).length_squared() <= radius_sq {
+                        out.push(obstacle);
+                    }
                 }
-                _ => return None,
-            };
-            Some((coord, other.half_length))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
+            }
+        }
+    }
 }
 
 /// Spawns NPC cars on lanes of loaded chunks up to the density target and despawns
@@ -788,10 +958,13 @@ pub fn traffic_spawn_system(
     models: Option<Res<VehicleModels>>,
     mut cache: Local<Option<LoadedLaneCache>>,
     mut rng: Local<Option<StdRng>>,
+    mut scratch: Local<TrafficSpawnScratch>,
 ) {
     let rng = rng.get_or_insert_with(|| StdRng::seed_from_u64(SPAWN_SEED));
 
-    let mut occupancy: Vec<LaneOccupancy> = Vec::new();
+    // Reuse the occupancy buffer across frames instead of allocating per frame.
+    let occupancy = &mut scratch.occupancy;
+    occupancy.clear();
     let mut alive = 0usize;
     for (entity, car, transform, kind) in &npcs {
         if !active.0.contains(&chunk_of(transform.translation)) {
@@ -800,7 +973,7 @@ pub fn traffic_spawn_system(
         }
         alive += 1;
         let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
-        LaneOccupancy::push_for_car(&graph, car, kind.dims().half_length(), &mut occupancy);
+        LaneOccupancy::push_for_car(&graph, car, kind.dims().half_length(), occupancy);
     }
     if alive >= MAX_NPC {
         return;
@@ -957,6 +1130,7 @@ pub fn traffic_drive_system(
         ),
     >,
     mut rng: Local<Option<StdRng>>,
+    mut scratch: Local<TrafficDriveScratch>,
 ) {
     let dt = time.delta_secs().min(0.1);
     if dt <= 0.0 || npcs.is_empty() {
@@ -967,9 +1141,11 @@ pub fn traffic_drive_system(
     let crosswalk_graph: Option<&CornerGraph> = corner_graph.as_deref();
     // Player in a car or on foot, plus every physical car including parked ones.
     // Each obstacle carries its own half length so blocking room subtracts both bodies.
-    let obstacle_list: Vec<Obstacle> = obstacles
-        .iter()
-        .map(|(tf, kind, car, walker)| {
+    // The buffer is a Local so steady-state frames do not allocate.
+    let scratch = &mut *scratch;
+    let obstacle_list = &mut scratch.obstacles;
+    obstacle_list.clear();
+    obstacle_list.extend(obstacles.iter().map(|(tf, kind, car, walker)| {
             let is_person = kind.is_none() && car.is_none();
             let half_length = if let Some(kind) = kind {
                 kind.dims().half_length()
@@ -994,19 +1170,24 @@ pub fn traffic_drive_system(
                 is_person,
                 crossing_link_center,
             }
-        })
-        .collect();
+        }));
 
-    let snapshots: Vec<NpcSnapshot> = npcs
-        .iter()
-        .map(|(entity, car, _, kind)| {
-            let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
-            NpcSnapshot::new(entity, &graph, car, kind.dims().half_length())
-        })
-        .collect();
+    // Reused per-frame snapshot buffer and its entity -> index lookup (no O(N)
+    // position search per car).
+    let snapshots = &mut scratch.snapshots;
+    snapshots.clear();
+    let snapshot_index = &mut scratch.snapshot_index;
+    snapshot_index.clear();
+    for (entity, car, _, kind) in npcs.iter() {
+        let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
+        snapshot_index.insert(entity, snapshots.len());
+        snapshots.push(NpcSnapshot::new(&graph, car, kind.dims().half_length()));
+    }
+    scratch.lane_buckets.rebuild(snapshots);
+    scratch.obstacle_buckets.rebuild(obstacle_list);
 
     for (entity, mut car, mut transform, kind) in npcs.iter_mut() {
-        let Some(index) = snapshots.iter().position(|s| s.entity == entity) else {
+        let Some(&index) = scratch.snapshot_index.get(&entity) else {
             continue;
         };
         let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
@@ -1016,15 +1197,10 @@ pub fn traffic_drive_system(
         let center_y = dims.height * 0.5;
         let me = &snapshots[index];
         let (my_pos, my_forward) = me.pose(&graph);
-        // Only obstacles within the filter radius can block this car this frame.
-        let nearby_obstacles: Vec<Obstacle> = obstacle_list
-            .iter()
-            .copied()
-            .filter(|obstacle| {
-                flat(obstacle.pos - my_pos).length_squared()
-                    <= OBSTACLE_FILTER_DISTANCE * OBSTACLE_FILTER_DISTANCE
-            })
-            .collect();
+        // Only obstacles within the filter radius can block this car this frame;
+        // gather them from the 3x3 obstacle cells around the car.
+        let nearby_obstacles = &mut scratch.nearby;
+        scratch.obstacle_buckets.nearby(my_pos, nearby_obstacles);
         let lookahead = obstacle_lookahead(car.cruise);
         let mut target_speed = car.cruise;
 
@@ -1035,7 +1211,7 @@ pub fn traffic_drive_system(
             }
             let mut stop_cap = f32::INFINITY;
 
-            if let Some(ahead) = nearest_ahead(&snapshots, index) {
+            if let Some(ahead) = scratch.lane_buckets.nearest_ahead(snapshots, index) {
                 let room = follow_room(
                     ahead.center_distance,
                     my_half_length,
@@ -1059,7 +1235,7 @@ pub fn traffic_drive_system(
             if dist_to_stop > 0.0 {
                 if let Some(next_edge) = car.next_edge {
                     if let Some((p, other_half)) =
-                        nearest_entering_lane(&snapshots, index, next_edge, to)
+                        scratch.lane_buckets.nearest_entering_lane(snapshots, index, next_edge, to)
                     {
                         if p < my_half_length + other_half + MIN_FOLLOW_GAP {
                             target_speed = target_speed.min(speed_limit_for_distance(dist_to_stop));
@@ -1073,7 +1249,7 @@ pub fn traffic_drive_system(
             if let Some(room) = blocking_obstacle_room(
                 my_pos,
                 my_forward,
-                &nearby_obstacles,
+                nearby_obstacles,
                 lookahead,
                 my_half_length,
                 my_half_width,
@@ -1132,7 +1308,7 @@ pub fn traffic_drive_system(
             // next lane's front (including other merging turners) and obstacles.
             let to = graph.other(car.edge, car.from);
             let mut stop_distance = f32::INFINITY;
-            if let Some(ahead) = nearest_ahead(&snapshots, index) {
+            if let Some(ahead) = scratch.lane_buckets.nearest_ahead(snapshots, index) {
                 let room = follow_room(
                     ahead.center_distance,
                     my_half_length,
@@ -1148,7 +1324,7 @@ pub fn traffic_drive_system(
             let straight_room = blocking_obstacle_room(
                 my_pos,
                 my_forward,
-                &nearby_obstacles,
+                nearby_obstacles,
                 lookahead,
                 my_half_length,
                 my_half_width,
@@ -1156,7 +1332,7 @@ pub fn traffic_drive_system(
             let curve_room = turn_obstacle_room(
                 &turn.curve,
                 turn.distance,
-                &nearby_obstacles,
+                nearby_obstacles,
                 lookahead,
                 my_half_length,
                 my_half_width,
@@ -1174,7 +1350,7 @@ pub fn traffic_drive_system(
             // even before they enter the narrow swept corridor of the curve.
             let (next_start, next_end) = graph.lane(turn.next_edge, to);
             let exit_dir = flat(next_end - next_start).normalize_or_zero();
-            if pedestrian_on_exit_crosswalk(&nearby_obstacles, graph.nodes[to], exit_dir) {
+            if pedestrian_on_exit_crosswalk(nearby_obstacles, graph.nodes[to], exit_dir) {
                 let near_edge = SIDEWALK_CENTER - CROSSWALK_WIDTH * 0.5;
                 if let Some(entry_station) =
                     curve_station_at_coord(&turn.curve, graph.nodes[to], exit_dir, near_edge)
@@ -1665,7 +1841,6 @@ mod tests {
             length,
         };
         NpcSnapshot {
-            entity: Entity::PLACEHOLDER,
             edge,
             from,
             progress: LANE_LENGTH,
@@ -1690,7 +1865,6 @@ mod tests {
         kind: VehicleKind,
     ) -> NpcSnapshot {
         NpcSnapshot {
-            entity: Entity::PLACEHOLDER,
             edge,
             from,
             progress,

@@ -1,7 +1,8 @@
 // 지면·청크별 도로/인도/빌딩/신호등 메시를 생성하고 신호등 색을 갱신하는 시스템
 use crate::{
-    chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK, CROSSWALK_WIDTH, GRID,
-    LANE_LENGTH, LANE_OFFSET, ROAD_HALF_WIDTH, SIDEWALK_CENTER, SIDEWALK_WIDTH, STOP_LINE_OFFSET,
+    chunk_bounds, chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK,
+    CROSSWALK_WIDTH, GRID, LANE_LENGTH, LANE_OFFSET, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
+    SIDEWALK_WIDTH, STOP_LINE_OFFSET,
 };
 use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
@@ -85,6 +86,19 @@ impl WorldAssets {
             Signal::Red => &self.signal_red,
             Signal::Yellow => &self.signal_yellow,
             Signal::Green => &self.signal_green,
+        }
+    }
+
+    /// Shared material handle for a merged chunk mesh surface slot.
+    fn surface_material(&self, surface: usize) -> &Handle<StandardMaterial> {
+        match surface {
+            SURF_ASPHALT => &self.asphalt,
+            SURF_LANE_YELLOW => &self.lane_yellow,
+            SURF_STOP_WHITE => &self.stop_white,
+            SURF_SIDEWALK => &self.sidewalk,
+            SURF_PARK => &self.park,
+            SURF_POLE => &self.pole,
+            other => &self.buildings[other - SURF_BUILDING_BASE],
         }
     }
 
@@ -492,63 +506,107 @@ fn signal_plans_for_node(graph: &RoadGraph, node: usize) -> Vec<SignalPlan> {
     plans
 }
 
-fn spawn_flat(
+/// Material slots of the merged per-chunk static meshes.
+const SURF_ASPHALT: usize = 0;
+const SURF_LANE_YELLOW: usize = 1;
+const SURF_STOP_WHITE: usize = 2;
+const SURF_SIDEWALK: usize = 3;
+const SURF_PARK: usize = 4;
+const SURF_POLE: usize = 5;
+const SURF_BUILDING_BASE: usize = 6;
+const SURF_COUNT: usize = SURF_BUILDING_BASE + BUILDING_STYLE_COUNT;
+
+/// Accumulates axis-aligned cuboids of one material into a single mesh.
+#[derive(Default)]
+struct ChunkMeshBuilder {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+
+impl ChunkMeshBuilder {
+    fn push_box(&mut self, center: Vec3, size: Vec3) {
+        let half = size * 0.5;
+        for (normal, corners) in CUBOID_FACES {
+            let face_base = self.positions.len() as u32;
+            for (k, corner) in corners.iter().enumerate() {
+                let p = center
+                    + Vec3::new(
+                        corner[0] * half.x,
+                        corner[1] * half.y,
+                        corner[2] * half.z,
+                    );
+                self.positions.push(p.to_array());
+                self.normals.push(normal);
+                self.uvs.push(QUAD_UVS[k]);
+            }
+            self.indices.extend_from_slice(&[
+                face_base,
+                face_base + 1,
+                face_base + 2,
+                face_base,
+                face_base + 2,
+                face_base + 3,
+            ]);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    fn into_mesh(self) -> Mesh {
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
+        mesh.insert_indices(Indices::U32(self.indices));
+        mesh
+    }
+}
+
+/// Static geometry of one chunk collected before spawning: one merged mesh per
+/// material surface, vertices relative to the chunk center, plus the building
+/// collision shapes relative to the same origin.
+struct ChunkGeometry {
+    origin: Vec3,
+    surfaces: [ChunkMeshBuilder; SURF_COUNT],
+    building_colliders: Vec<(Vec3, Quat, Collider)>,
+}
+
+impl ChunkGeometry {
+    fn new(chunk: IVec2) -> Self {
+        let (cmin, cmax) = chunk_bounds(chunk);
+        Self {
+            origin: Vec3::new((cmin.x + cmax.x) * 0.5, 0., (cmin.y + cmax.y) * 0.5),
+            surfaces: std::array::from_fn(|_| ChunkMeshBuilder::default()),
+            building_colliders: Vec::new(),
+        }
+    }
+
+    /// Flat overlay box with top surface at `top_y` and `thickness` height.
+    fn push_flat(&mut self, surface: usize, center: Vec2, size: Vec2, top_y: f32, thickness: f32) {
+        let center = Vec3::new(center.x, top_y - thickness * 0.5, center.y) - self.origin;
+        self.surfaces[surface].push_box(center, Vec3::new(size.x, thickness, size.y));
+    }
+
+    /// Upright box from its world-space center and full size.
+    fn push_box(&mut self, surface: usize, translation: Vec3, scale: Vec3) {
+        self.surfaces[surface].push_box(translation - self.origin, scale);
+    }
+}
+
+fn spawn_signal(
     commands: &mut Commands,
     assets: &WorldAssets,
     chunk: IVec2,
-    name: String,
-    material: &Handle<StandardMaterial>,
-    center: Vec2,
-    size: Vec2,
-    top_y: f32,
-    thickness: f32,
+    plan: SignalPlan,
+    geom: &mut ChunkGeometry,
 ) {
-    commands.spawn((
-        Name::new(name),
-        ChunkMember(chunk),
-        Mesh3d(assets.cube.clone()),
-        MeshMaterial3d(material.clone()),
-        Transform {
-            translation: Vec3::new(center.x, top_y - thickness * 0.5, center.y),
-            rotation: Quat::IDENTITY,
-            scale: Vec3::new(size.x, thickness, size.y),
-        },
-        NotShadowCaster,
-    ));
-}
-
-fn spawn_box(
-    commands: &mut Commands,
-    assets: &WorldAssets,
-    chunk: IVec2,
-    name: String,
-    material: &Handle<StandardMaterial>,
-    translation: Vec3,
-    scale: Vec3,
-) -> Entity {
-    commands
-        .spawn((
-            Name::new(name),
-            ChunkMember(chunk),
-            Mesh3d(assets.cube.clone()),
-            MeshMaterial3d(material.clone()),
-            Transform {
-                translation,
-                rotation: Quat::IDENTITY,
-                scale,
-            },
-        ))
-        .id()
-}
-
-fn spawn_signal(commands: &mut Commands, assets: &WorldAssets, chunk: IVec2, plan: SignalPlan) {
     let pole_center = plan.base + Vec3::Y * (SIDEWALK_HEIGHT + SIGNAL_POLE_HEIGHT * 0.5);
-    spawn_box(
-        commands,
-        assets,
-        chunk,
-        format!("signal-pole-{}", plan.node),
-        &assets.pole,
+    geom.push_box(
+        SURF_POLE,
         pole_center,
         Vec3::new(
             SIGNAL_POLE_THICKNESS,
@@ -557,18 +615,23 @@ fn spawn_signal(commands: &mut Commands, assets: &WorldAssets, chunk: IVec2, pla
         ),
     );
 
-    // Lamp box on the traffic-facing side of the pole.
+    // Lamp box on the traffic-facing side of the pole. Lamps keep their own
+    // entity because their material is swapped as the signal changes.
     let lamp_center =
         plan.base + Vec3::Y * (SIDEWALK_HEIGHT + SIGNAL_POLE_HEIGHT - 0.25) - plan.dir * 0.28;
-    let lamp = spawn_box(
-        commands,
-        assets,
-        chunk,
-        format!("signal-lamp-{}", plan.node),
-        &assets.signal_red,
-        lamp_center,
-        Vec3::splat(SIGNAL_LAMP_SIZE),
-    );
+    let lamp = commands
+        .spawn((
+            Name::new(format!("signal-lamp-{}", plan.node)),
+            ChunkMember(chunk),
+            Mesh3d(assets.cube.clone()),
+            MeshMaterial3d(assets.signal_red.clone()),
+            Transform {
+                translation: lamp_center,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::splat(SIGNAL_LAMP_SIZE),
+            },
+        ))
+        .id();
     commands.entity(lamp).insert(SignalLamp {
         node: plan.node,
         axis: plan.axis,
@@ -582,14 +645,11 @@ fn spawn_intersection(
     node: usize,
     chunk: IVec2,
     crosswalk_mesh: Handle<Mesh>,
+    geom: &mut ChunkGeometry,
 ) {
     let p = graph.nodes[node];
-    spawn_flat(
-        commands,
-        assets,
-        chunk,
-        format!("intersection-asphalt-{node}"),
-        &assets.asphalt,
+    geom.push_flat(
+        SURF_ASPHALT,
         p.xz(),
         Vec2::splat(2. * ROAD_HALF_WIDTH),
         ASPHALT_TOP,
@@ -597,7 +657,7 @@ fn spawn_intersection(
     );
 
     for plan in signal_plans_for_node(graph, node) {
-        spawn_signal(commands, assets, chunk, plan);
+        spawn_signal(commands, assets, chunk, plan, geom);
     }
 
     spawn_crosswalks(commands, assets, node, p, chunk, crosswalk_mesh);
@@ -616,12 +676,8 @@ fn spawn_intersection(
     }
     for x in xs {
         for side in [-1., 1.] {
-            spawn_flat(
-                commands,
-                assets,
-                chunk,
-                format!("sidewalk-corner-{node}"),
-                &assets.sidewalk,
+            geom.push_flat(
+                SURF_SIDEWALK,
                 Vec2::new(x, p.z + side * corner),
                 Vec2::splat(SIDEWALK_WIDTH),
                 SIDEWALK_HEIGHT,
@@ -803,13 +859,7 @@ fn stop_line_plan(graph: &RoadGraph, edge_idx: usize, from: usize) -> StopLinePl
     StopLinePlan { center, size }
 }
 
-fn spawn_edge(
-    commands: &mut Commands,
-    assets: &WorldAssets,
-    graph: &RoadGraph,
-    edge_idx: usize,
-    chunk: IVec2,
-) {
+fn spawn_edge(graph: &RoadGraph, edge_idx: usize, geom: &mut ChunkGeometry) {
     let e = graph.edges[edge_idx];
     let a = graph.nodes[e.a];
     let b = graph.nodes[e.b];
@@ -829,23 +879,9 @@ fn spawn_edge(
             Vec2::new(CENTER_LINE_WIDTH, LANE_LENGTH),
         ),
     };
-    spawn_flat(
-        commands,
-        assets,
-        chunk,
-        format!("road-asphalt-{edge_idx}"),
-        &assets.asphalt,
-        mid.xz(),
-        road_size,
-        ASPHALT_TOP,
-        FLAT_THICKNESS,
-    );
-    spawn_flat(
-        commands,
-        assets,
-        chunk,
-        format!("lane-center-{edge_idx}"),
-        &assets.lane_yellow,
+    geom.push_flat(SURF_ASPHALT, mid.xz(), road_size, ASPHALT_TOP, FLAT_THICKNESS);
+    geom.push_flat(
+        SURF_LANE_YELLOW,
         mid.xz(),
         center_size,
         MARKING_TOP,
@@ -855,12 +891,8 @@ fn spawn_edge(
     // Stop lines sit on the right-hand approach lane before each intersection.
     for from in [e.a, e.b] {
         let plan = stop_line_plan(graph, edge_idx, from);
-        spawn_flat(
-            commands,
-            assets,
-            chunk,
-            format!("stop-line-{edge_idx}-{from}"),
-            &assets.stop_white,
+        geom.push_flat(
+            SURF_STOP_WHITE,
             plan.center.xz(),
             plan.size,
             MARKING_TOP,
@@ -875,12 +907,8 @@ fn spawn_edge(
     match e.axis {
         RoadAxis::X => {
             for side in [-1., 1.] {
-                spawn_flat(
-                    commands,
-                    assets,
-                    chunk,
-                    format!("sidewalk-{edge_idx}"),
-                    &assets.sidewalk,
+                geom.push_flat(
+                    SURF_SIDEWALK,
                     Vec2::new(mid.x, mid.z + side * offset),
                     Vec2::new(road_len, SIDEWALK_WIDTH),
                     SIDEWALK_HEIGHT,
@@ -891,12 +919,8 @@ fn spawn_edge(
         RoadAxis::Z => {
             let len = BLOCK - 2. * (ROAD_HALF_WIDTH + SIDEWALK_WIDTH);
             for side in [-1., 1.] {
-                spawn_flat(
-                    commands,
-                    assets,
-                    chunk,
-                    format!("sidewalk-{edge_idx}"),
-                    &assets.sidewalk,
+                geom.push_flat(
+                    SURF_SIDEWALK,
                     Vec2::new(mid.x + side * offset, mid.z),
                     Vec2::new(SIDEWALK_WIDTH, len),
                     SIDEWALK_HEIGHT,
@@ -907,16 +931,12 @@ fn spawn_edge(
     }
 }
 
-fn spawn_block(commands: &mut Commands, assets: &WorldAssets, ix: usize, iz: usize, chunk: IVec2) {
+fn spawn_block(geom: &mut ChunkGeometry, ix: usize, iz: usize) {
     let plan = plan_block(ix, iz);
     if plan.park {
         let size = BLOCK - 2. * (ROAD_HALF_WIDTH + SIDEWALK_WIDTH);
-        spawn_flat(
-            commands,
-            assets,
-            chunk,
-            format!("park-floor-{ix}-{iz}"),
-            &assets.park,
+        geom.push_flat(
+            SURF_PARK,
             plan.center,
             Vec2::splat(size),
             PARK_TOP,
@@ -925,22 +945,102 @@ fn spawn_block(commands: &mut Commands, assets: &WorldAssets, ix: usize, iz: usi
         return;
     }
 
-    for (i, b) in plan.buildings.iter().enumerate() {
-        commands.spawn((
-            Name::new(format!("building-{ix}-{iz}-{i}")),
-            ChunkMember(chunk),
-            Mesh3d(assets.cube.clone()),
-            MeshMaterial3d(assets.buildings[b.style].clone()),
-            Transform {
-                translation: Vec3::new(b.center.x, b.height * 0.5, b.center.y),
-                rotation: Quat::IDENTITY,
-                scale: Vec3::new(b.width, b.height, b.depth),
-            },
-            RigidBody::Fixed,
+    let origin = geom.origin;
+    for b in &plan.buildings {
+        let center = Vec3::new(b.center.x, b.height * 0.5, b.center.y);
+        geom.push_box(
+            SURF_BUILDING_BASE + b.style,
+            center,
+            Vec3::new(b.width, b.height, b.depth),
+        );
+        geom.building_colliders.push((
+            center - origin,
+            Quat::IDENTITY,
             Collider::cuboid(b.width * 0.5, b.height * 0.5, b.depth * 0.5),
+        ));
+    }
+}
+
+/// Builds one chunk's static visuals: one merged mesh per material and a single
+/// compound collider for every building in the chunk.
+fn spawn_chunk_geometry(
+    commands: &mut Commands,
+    assets: &WorldAssets,
+    meshes: &mut Assets<Mesh>,
+    chunk: IVec2,
+    geom: ChunkGeometry,
+) {
+    let ChunkGeometry {
+        origin,
+        surfaces,
+        building_colliders,
+    } = geom;
+    for (surface, builder) in surfaces.into_iter().enumerate() {
+        if builder.is_empty() {
+            continue;
+        }
+        // Poles and buildings cast shadows; flat overlays do not.
+        let casts_shadow = surface == SURF_POLE || surface >= SURF_BUILDING_BASE;
+        let mut entity = commands.spawn((
+            Name::new(format!("chunk-mesh-{}-{surface}", chunk)),
+            ChunkMember(chunk),
+            Mesh3d(meshes.add(builder.into_mesh())),
+            MeshMaterial3d(assets.surface_material(surface).clone()),
+            Transform::from_translation(origin),
+        ));
+        if !casts_shadow {
+            entity.insert(NotShadowCaster);
+        }
+    }
+    if !building_colliders.is_empty() {
+        commands.spawn((
+            Name::new(format!("chunk-buildings-{}", chunk)),
+            ChunkMember(chunk),
+            Transform::from_translation(origin),
+            RigidBody::Fixed,
+            Collider::compound(building_colliders),
             ColliderScale::Absolute(Vec3::ONE),
             CollisionGroups::new(STATIC_GROUP, Group::ALL),
         ));
+    }
+}
+
+/// Chunk-to-content index built once so loading a chunk only touches its own
+/// nodes, edges and blocks instead of scanning the whole graph.
+#[derive(Default)]
+pub struct ChunkIndex {
+    nodes: HashMap<IVec2, Vec<usize>>,
+    edges: HashMap<IVec2, Vec<usize>>,
+    blocks: HashMap<IVec2, Vec<(usize, usize)>>,
+}
+
+impl ChunkIndex {
+    fn build(graph: &RoadGraph) -> Self {
+        let mut index = ChunkIndex::default();
+        for node in 0..graph.nodes.len() {
+            index
+                .nodes
+                .entry(chunk_for_node(graph, node))
+                .or_default()
+                .push(node);
+        }
+        for edge in 0..graph.edges.len() {
+            index
+                .edges
+                .entry(chunk_for_edge(graph, edge))
+                .or_default()
+                .push(edge);
+        }
+        for iz in 0..GRID - 1 {
+            for ix in 0..GRID - 1 {
+                index
+                    .blocks
+                    .entry(chunk_for_block(ix, iz))
+                    .or_default()
+                    .push((ix, iz));
+            }
+        }
+        index
     }
 }
 
@@ -952,30 +1052,40 @@ pub fn spawn_chunk_system(
     graph: Res<RoadGraph>,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Option<ResMut<WorldAssets>>,
+    mut chunk_index: Local<Option<ChunkIndex>>,
 ) {
     let Some(mut assets) = assets else {
         return;
     };
+    let chunk_index = chunk_index.get_or_insert_with(|| ChunkIndex::build(&graph));
     for ev in chunk_events.read() {
         let chunk = ev.0;
-        for node in 0..graph.nodes.len() {
-            if chunk_for_node(&graph, node) == chunk {
+        let mut geom = ChunkGeometry::new(chunk);
+        if let Some(nodes) = chunk_index.nodes.get(&chunk) {
+            for &node in nodes {
                 let crosswalk_mesh = assets.crosswalk_mesh(&graph, node, &mut meshes);
-                spawn_intersection(&mut commands, &assets, &graph, node, chunk, crosswalk_mesh);
+                spawn_intersection(
+                    &mut commands,
+                    &assets,
+                    &graph,
+                    node,
+                    chunk,
+                    crosswalk_mesh,
+                    &mut geom,
+                );
             }
         }
-        for edge in 0..graph.edges.len() {
-            if chunk_for_edge(&graph, edge) == chunk {
-                spawn_edge(&mut commands, &assets, &graph, edge, chunk);
+        if let Some(edges) = chunk_index.edges.get(&chunk) {
+            for &edge in edges {
+                spawn_edge(&graph, edge, &mut geom);
             }
         }
-        for iz in 0..GRID - 1 {
-            for ix in 0..GRID - 1 {
-                if chunk_for_block(ix, iz) == chunk {
-                    spawn_block(&mut commands, &assets, ix, iz, chunk);
-                }
+        if let Some(blocks) = chunk_index.blocks.get(&chunk) {
+            for &(ix, iz) in blocks {
+                spawn_block(&mut geom, ix, iz);
             }
         }
+        spawn_chunk_geometry(&mut commands, &assets, &mut meshes, chunk, geom);
     }
 }
 
