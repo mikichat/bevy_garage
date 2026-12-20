@@ -59,10 +59,11 @@ debug = false
 opt-level = 3
 
 [features]
-# nn = ["dep:bevy_garage_nn"]
-# nn_api = ["bevy_garage_nn?/api"]
-# dsp = ["dep:bevy_garage_dsp"]
-# virtual_joystick = ["dep:virtual_joystick"]
+# nn/dsp/virtual_joystick dependencies are disabled, so these features are empty
+# declarations kept only so cfg(feature = "...") checks stay well-formed.
+nn = []
+dsp = []
+virtual_joystick = []
 default = []
 [workspace.dependencies]
  bevy = { version = "0.20", default-features = false }

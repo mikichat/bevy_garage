@@ -67,7 +67,6 @@ pub fn spawn_kerb(
         Friction {
             combine_rule: CoefficientCombineRule::Average,
             coefficient: 3.,
-            ..default()
         },
         NotShadowCaster,
         ColliderScale::Absolute(Vec3::ONE),
@@ -122,7 +121,6 @@ pub fn spawn_kerb(
         Friction {
             combine_rule: CoefficientCombineRule::Average,
             coefficient: 3.,
-            ..default()
         },
         NotShadowCaster,
         ColliderScale::Absolute(Vec3::ONE),

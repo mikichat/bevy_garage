@@ -294,7 +294,10 @@ mod tests {
         );
     }
 
-    fn ui_texts(app: &mut App) -> (Option<(String, Visibility)>, Option<(String, Visibility)>) {
+    /// Prompt and run-hint texts with their visibility.
+    type UiTexts = (Option<(String, Visibility)>, Option<(String, Visibility)>);
+
+    fn ui_texts(app: &mut App) -> UiTexts {
         let world = app.world_mut();
         let mut prompt_q = world.query_filtered::<(&Text, &Visibility), With<InteractionPrompt>>();
         let prompt = prompt_q.iter(world).next().map(|(t, v)| (t.0.clone(), *v));

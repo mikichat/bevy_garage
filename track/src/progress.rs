@@ -92,7 +92,7 @@ pub fn progress_system(
         };
         let half = track_config.track_length / 2.;
         if ride_distance - car.ride_distance > half {
-            ride_distance = ride_distance - track_config.track_length;
+            ride_distance -= track_config.track_length;
         }
         if ride_distance.is_sign_positive() && car.ride_distance.is_sign_negative()
             || ride_distance < half && car.ride_distance > half

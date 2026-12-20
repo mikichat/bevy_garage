@@ -9,24 +9,13 @@ use bevy_garage_camera::CarCameraPlugin;
 const WARMUP_SECS: f32 = 5.0;
 const MEASURE_SECS: f32 = 20.0;
 
+#[derive(Default)]
 struct PerfState {
     warmup_end: Option<f32>,
     measure_end: Option<f32>,
     started: bool,
     deltas: Vec<f32>,
     done: bool,
-}
-
-impl Default for PerfState {
-    fn default() -> Self {
-        Self {
-            warmup_end: None,
-            measure_end: None,
-            started: false,
-            deltas: Vec::new(),
-            done: false,
-        }
-    }
 }
 
 fn main() {
