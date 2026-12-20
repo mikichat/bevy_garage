@@ -1,7 +1,7 @@
 // 지면·청크별 도로/인도/빌딩/신호등 메시를 생성하고 신호등 색을 갱신하는 시스템
 use crate::{
-    chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK, GRID, LANE_OFFSET,
-    ROAD_HALF_WIDTH, SIDEWALK_WIDTH, STOP_LINE_OFFSET,
+    chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK, CROSSWALK_WIDTH, GRID,
+    LANE_LENGTH, LANE_OFFSET, ROAD_HALF_WIDTH, SIDEWALK_CENTER, SIDEWALK_WIDTH, STOP_LINE_OFFSET,
 };
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
@@ -31,6 +31,10 @@ const STOP_LINE_THICKNESS: f32 = 0.3;
 const STOP_LINE_SETBACK: f32 = 0.15;
 /// Stop line length across the lane, centered on `LANE_OFFSET`.
 const STOP_LINE_LENGTH: f32 = 4.0;
+/// Width of one white zebra bar across the traffic direction.
+const CROSSWALK_BAR_WIDTH: f32 = 0.5;
+/// Gap between neighbouring zebra bars.
+const CROSSWALK_BAR_GAP: f32 = 0.5;
 const SIGNAL_POLE_HEIGHT: f32 = 4.2;
 const SIGNAL_POLE_THICKNESS: f32 = 0.22;
 const SIGNAL_LAMP_SIZE: f32 = 0.5;
@@ -56,6 +60,10 @@ pub struct SignalLamp {
 #[derive(Resource)]
 pub struct WorldAssets {
     cube: Handle<Mesh>,
+    /// Zebra bar centered on an X-axis road (long in x).
+    crosswalk_bar_x: Handle<Mesh>,
+    /// Zebra bar centered on a Z-axis road (long in z).
+    crosswalk_bar_z: Handle<Mesh>,
     ground: Handle<StandardMaterial>,
     asphalt: Handle<StandardMaterial>,
     lane_yellow: Handle<StandardMaterial>,
@@ -108,6 +116,16 @@ fn build_world_assets(
     materials: &mut Assets<StandardMaterial>,
 ) -> WorldAssets {
     let cube = meshes.add(Cuboid::new(1., 1., 1.));
+    let crosswalk_bar_x = meshes.add(Cuboid::new(
+        CROSSWALK_WIDTH,
+        FLAT_THICKNESS,
+        CROSSWALK_BAR_WIDTH,
+    ));
+    let crosswalk_bar_z = meshes.add(Cuboid::new(
+        CROSSWALK_BAR_WIDTH,
+        FLAT_THICKNESS,
+        CROSSWALK_WIDTH,
+    ));
     let ground = materials.add(StandardMaterial {
         base_color: Srgba::hex("61784f").unwrap().into(),
         perceptual_roughness: 0.95,
@@ -164,6 +182,8 @@ fn build_world_assets(
     });
     WorldAssets {
         cube,
+        crosswalk_bar_x,
+        crosswalk_bar_z,
         ground,
         asphalt,
         lane_yellow,
@@ -571,6 +591,8 @@ fn spawn_intersection(
         spawn_signal(commands, assets, chunk, plan);
     }
 
+    spawn_crosswalks(commands, assets, graph, node, chunk);
+
     // X-edge sidewalk strips cover the corner squares at both ends, except on
     // the city border where a node lacks an X edge on one side. Fill those
     // missing corners with sidewalk patches.
@@ -597,6 +619,77 @@ fn spawn_intersection(
                 SIDEWALK_HEIGHT,
             );
         }
+    }
+}
+
+/// One white stripe of a zebra crosswalk: entity translation and footprint in x/z.
+#[derive(Clone, Copy, Debug)]
+struct CrosswalkBar {
+    center: Vec3,
+    size: Vec2,
+}
+
+/// Zebra bars for every road arm at intersection `node`. Each arm gets a
+/// crosswalk centered `SIDEWALK_CENTER` from the node along the arm,
+/// `CROSSWALK_WIDTH` long along the road, spanning the full road width. Bars run
+/// parallel to the traffic direction and are laid out across the road with
+/// `CROSSWALK_BAR_WIDTH` stripes separated by `CROSSWALK_BAR_GAP`, centered so
+/// the row sits symmetrically inside the road edges.
+fn crosswalk_bars(graph: &RoadGraph, node: usize) -> Vec<CrosswalkBar> {
+    let p = graph.nodes[node];
+    let road_width = 2. * ROAD_HALF_WIDTH;
+    let pitch = CROSSWALK_BAR_WIDTH + CROSSWALK_BAR_GAP;
+    let count = ((road_width + CROSSWALK_BAR_GAP) / pitch).floor() as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let span = count as f32 * CROSSWALK_BAR_WIDTH + (count - 1) as f32 * CROSSWALK_BAR_GAP;
+    let first = -span * 0.5 + CROSSWALK_BAR_WIDTH * 0.5;
+    let y = MARKING_TOP - FLAT_THICKNESS * 0.5;
+    let mut bars = Vec::with_capacity(graph.node_edges[node].len() * count);
+    for &edge_idx in &graph.node_edges[node] {
+        let e = graph.edges[edge_idx];
+        let other = graph.other(edge_idx, node);
+        let dir = (graph.nodes[other] - p).normalize();
+        let right = dir.cross(Vec3::Y);
+        let arm_center = p + dir * SIDEWALK_CENTER;
+        let size = match e.axis {
+            RoadAxis::X => Vec2::new(CROSSWALK_WIDTH, CROSSWALK_BAR_WIDTH),
+            RoadAxis::Z => Vec2::new(CROSSWALK_BAR_WIDTH, CROSSWALK_WIDTH),
+        };
+        for i in 0..count {
+            let lateral = right * (first + i as f32 * pitch);
+            let center = arm_center + lateral;
+            bars.push(CrosswalkBar {
+                center: Vec3::new(center.x, y, center.z),
+                size,
+            });
+        }
+    }
+    bars
+}
+
+fn spawn_crosswalks(
+    commands: &mut Commands,
+    assets: &WorldAssets,
+    graph: &RoadGraph,
+    node: usize,
+    chunk: IVec2,
+) {
+    for (i, bar) in crosswalk_bars(graph, node).into_iter().enumerate() {
+        let mesh = if bar.size.x >= bar.size.y {
+            &assets.crosswalk_bar_x
+        } else {
+            &assets.crosswalk_bar_z
+        };
+        commands.spawn((
+            Name::new(format!("crosswalk-bar-{node}-{i}")),
+            ChunkMember(chunk),
+            Mesh3d(mesh.clone()),
+            MeshMaterial3d(assets.stop_white.clone()),
+            Transform::from_translation(bar.center),
+            NotShadowCaster,
+        ));
     }
 }
 
@@ -638,14 +731,16 @@ fn spawn_edge(
     let road_len = BLOCK - 2. * ROAD_HALF_WIDTH;
     let road_width = 2. * ROAD_HALF_WIDTH;
 
+    // The center line spans the driving lane only (stop line to stop line) so it
+    // never runs through the crosswalks or the intersection squares.
     let (road_size, center_size) = match e.axis {
         RoadAxis::X => (
             Vec2::new(road_len, road_width),
-            Vec2::new(road_len, CENTER_LINE_WIDTH),
+            Vec2::new(LANE_LENGTH, CENTER_LINE_WIDTH),
         ),
         RoadAxis::Z => (
             Vec2::new(road_width, road_len),
-            Vec2::new(CENTER_LINE_WIDTH, road_len),
+            Vec2::new(CENTER_LINE_WIDTH, LANE_LENGTH),
         ),
     };
     spawn_flat(
@@ -1044,6 +1139,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn crosswalks_have_one_arm_per_edge_and_stay_off_the_intersection() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let pitch = CROSSWALK_BAR_WIDTH + CROSSWALK_BAR_GAP;
+        let bars_per_arm = ((2. * ROAD_HALF_WIDTH + CROSSWALK_BAR_GAP) / pitch).floor() as usize;
+        assert!(bars_per_arm > 0);
+        let marking_y = MARKING_TOP - FLAT_THICKNESS * 0.5;
+        let crosswalk_near = SIDEWALK_CENTER - CROSSWALK_WIDTH * 0.5;
+        let crosswalk_far = SIDEWALK_CENTER + CROSSWALK_WIDTH * 0.5;
+        // Crosswalk ends before the stop line and does not enter the intersection box.
+        assert!(crosswalk_far < STOP_LINE_OFFSET, "crosswalk overlaps stop line");
+        assert!(crosswalk_near >= ROAD_HALF_WIDTH, "crosswalk enters intersection box");
+
+        for node in 0..graph.nodes.len() {
+            let p = graph.nodes[node];
+            let arms = graph.node_edges[node].len();
+            let bars = crosswalk_bars(&graph, node);
+            assert_eq!(bars.len(), arms * bars_per_arm, "node {node}");
+
+            for &edge_idx in &graph.node_edges[node] {
+                let e = graph.edges[edge_idx];
+                let other = graph.other(edge_idx, node);
+                let dir = (graph.nodes[other] - p).normalize();
+                let right = dir.cross(Vec3::Y);
+                let along_size = CROSSWALK_WIDTH;
+                let across_size = CROSSWALK_BAR_WIDTH;
+                let arm: Vec<CrosswalkBar> = bars
+                    .iter()
+                    .copied()
+                    .filter(|b| {
+                        let rel = b.center - p;
+                        rel.dot(dir) > ROAD_HALF_WIDTH && rel.dot(right).abs() < ROAD_HALF_WIDTH
+                    })
+                    .collect();
+                assert_eq!(arm.len(), bars_per_arm, "node {node} edge {edge_idx}");
+
+                let mut laterals = Vec::with_capacity(arm.len());
+                for b in &arm {
+                    let rel = b.center - p;
+                    // Bar centers sit on the crosswalk centerline, SIDEWALK_CENTER from node.
+                    assert!((rel.dot(dir) - SIDEWALK_CENTER).abs() < 1e-4);
+                    // The crosswalk ends before the stop line and clears the intersection box.
+                    let near = rel.dot(dir) - along_size * 0.5;
+                    let far = rel.dot(dir) + along_size * 0.5;
+                    assert!(near >= ROAD_HALF_WIDTH - 1e-4);
+                    assert!(far <= STOP_LINE_OFFSET + 1e-4);
+                    // Bars stay inside the road width across it.
+                    let lateral = rel.dot(right);
+                    assert!(lateral.abs() + across_size * 0.5 <= ROAD_HALF_WIDTH + 1e-4);
+                    laterals.push(lateral);
+
+                    // Bar footprint and marking height match the shared bar meshes.
+                    assert!((b.center.y - marking_y).abs() < 1e-5);
+                    match e.axis {
+                        RoadAxis::X => {
+                            assert!((b.size.x - CROSSWALK_WIDTH).abs() < 1e-5);
+                            assert!((b.size.y - CROSSWALK_BAR_WIDTH).abs() < 1e-5);
+                        }
+                        RoadAxis::Z => {
+                            assert!((b.size.x - CROSSWALK_BAR_WIDTH).abs() < 1e-5);
+                            assert!((b.size.y - CROSSWALK_WIDTH).abs() < 1e-5);
+                        }
+                    }
+                }
+
+                laterals.sort_by(f32::total_cmp);
+                for pair in laterals.windows(2) {
+                    let gap = pair[1] - pair[0] - CROSSWALK_BAR_WIDTH;
+                    assert!((gap - CROSSWALK_BAR_GAP).abs() < 1e-4, "bar gap on node {node}");
+                }
+                // The bar row is symmetric about the road centerline.
+                let mean = laterals.iter().sum::<f32>() / laterals.len() as f32;
+                assert!(mean.abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn center_line_stops_at_lane_ends_before_crosswalks() {
+        // The center line is spawned with length LANE_LENGTH centered on the edge
+        // midpoint, so each end lands STOP_LINE_OFFSET from the node: at the stop
+        // line and clear of the crosswalk.
+        let half = LANE_LENGTH * 0.5;
+        let lane_end_offset = BLOCK * 0.5 - half;
+        assert!((lane_end_offset - STOP_LINE_OFFSET).abs() < 1e-4);
+        assert!(lane_end_offset > SIDEWALK_CENTER + CROSSWALK_WIDTH * 0.5);
     }
 
     #[test]
