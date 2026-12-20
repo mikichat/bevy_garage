@@ -49,7 +49,6 @@ const ROOF_WIDTH: f32 = 1.45;
 const ROOF_LENGTH: f32 = 2.2;
 const ROOF_Z_OFFSET: f32 = -0.2;
 
-/// Length of a directed lane between two intersections (stop line to stop line).
 /// Car centre is kept this far before the lane end so the bumper stops at the line.
 const STOP_LINE_MARGIN: f32 = CAR_HALF_LENGTH + 0.5;
 /// Lane progress of the car centre when stopped just behind the stop line.
@@ -71,9 +70,14 @@ const PLAYER_BLOCK_DISTANCE: f32 = 10.0;
 const PLAYER_BLOCK_HALF_WIDTH: f32 = 2.0;
 /// Extra clearance kept between the bumper and a blocking player when clamped.
 const PLAYER_STOP_CLEARANCE: f32 = 0.4;
-/// Obstacles farther than this horizontally from a car never block it; used to
-/// pre-filter the obstacle list (up to 300 pedestrians are live at once).
-const OBSTACLE_FILTER_DISTANCE: f32 = 25.0;
+/// Minimum obstacle look-ahead ahead of a car, metres.
+const OBSTACLE_LOOKAHEAD_MIN: f32 = 20.0;
+/// Margin added to the comfortable stopping distance when deriving the look-ahead.
+const OBSTACLE_LOOKAHEAD_MARGIN: f32 = 2.0;
+/// Obstacles farther than this horizontally from a car never block it; covers the
+/// longest obstacle look-ahead at cruise speed and keeps the pre-filter cheap
+/// (up to 300 pedestrians are live at once).
+const OBSTACLE_FILTER_DISTANCE: f32 = 40.0;
 /// Arc-length step along a turn curve when scanning for obstacles on the curve.
 const TURN_CORRIDOR_STEP: f32 = 0.5;
 
@@ -276,33 +280,46 @@ pub fn spawn_position_clear(
         .all(|p| (p - spawn_progress).abs() >= min_gap)
 }
 
-/// True when an obstacle (the player in a car or on foot, or any physical car)
-/// at `obstacle_pos` lies in the corridor ahead of a car at `car_pos` facing
-/// `forward`: up to 10 m ahead and within +/-2 m laterally (horizontal plane).
-pub fn player_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3) -> bool {
+/// True when an obstacle at `obstacle_pos` lies in the corridor ahead of a car
+/// at `car_pos` facing `forward`: up to `lookahead` metres ahead and within
+/// +/-2 m laterally (horizontal plane).
+fn obstacle_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3, lookahead: f32) -> bool {
     let fwd = flat(forward).normalize_or_zero();
     if fwd == Vec3::ZERO {
         return false;
     }
     let rel = flat(obstacle_pos - car_pos);
     let along = rel.dot(fwd);
-    if !(0.0..=PLAYER_BLOCK_DISTANCE).contains(&along) {
+    if !(0.0..=lookahead).contains(&along) {
         return false;
     }
     let lateral = rel.x * fwd.z - rel.z * fwd.x;
     lateral.abs() <= PLAYER_BLOCK_HALF_WIDTH
 }
 
+/// True when an obstacle (the player in a car or on foot, any physical car, or a
+/// pedestrian) at `obstacle_pos` lies in the short corridor ahead of a car at
+/// `car_pos` facing `forward`: up to 10 m ahead and within +/-2 m laterally.
+pub fn player_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3) -> bool {
+    obstacle_in_path(car_pos, forward, obstacle_pos, PLAYER_BLOCK_DISTANCE)
+}
+
 /// Nearest room (metres the car centre may still advance) among obstacles inside
-/// the forward corridor. Smaller values come from the obstacle closest ahead.
-fn blocking_obstacle_room(car_pos: Vec3, forward: Vec3, obstacles: &[Vec3]) -> Option<f32> {
+/// the forward corridor of `lookahead` metres. Smaller values come from the
+/// obstacle closest ahead.
+fn blocking_obstacle_room(
+    car_pos: Vec3,
+    forward: Vec3,
+    obstacles: &[Vec3],
+    lookahead: f32,
+) -> Option<f32> {
     let fwd = flat(forward).normalize_or_zero();
     if fwd == Vec3::ZERO {
         return None;
     }
     let mut nearest: Option<f32> = None;
     for &obstacle_pos in obstacles {
-        if player_in_path(car_pos, forward, obstacle_pos) {
+        if obstacle_in_path(car_pos, forward, obstacle_pos, lookahead) {
             let along = flat(obstacle_pos - car_pos).dot(fwd).max(0.0);
             let room = (along - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
             nearest = Some(match nearest {
@@ -318,13 +335,18 @@ fn blocking_obstacle_room(car_pos: Vec3, forward: Vec3, obstacles: &[Vec3]) -> O
 /// bumper reaches an obstacle inside the swept corridor, or None when the
 /// remaining curve is clear. Samples the curve forward along its tangent so a
 /// turning car stops for obstacles on the crosswalk it is about to pass.
-fn turn_obstacle_room(curve: &TurnCurve, distance: f32, obstacles: &[Vec3]) -> Option<f32> {
+fn turn_obstacle_room(
+    curve: &TurnCurve,
+    distance: f32,
+    obstacles: &[Vec3],
+    lookahead: f32,
+) -> Option<f32> {
     let length = curve.length;
     if length <= 1e-3 {
         return None;
     }
     let start = distance.clamp(0.0, length);
-    let end = (start + PLAYER_BLOCK_DISTANCE).min(length);
+    let end = (start + lookahead).min(length);
     let half_step = TURN_CORRIDOR_STEP * 0.5;
     let sample_count = ((end - start) / TURN_CORRIDOR_STEP).ceil() as usize;
     let mut nearest: Option<f32> = None;
@@ -383,12 +405,32 @@ fn speed_limit_for_distance(distance: f32) -> f32 {
     }
 }
 
-/// Smoothly moves `current` toward `target` using the acceleration and braking limits.
-fn approach_speed(current: f32, target: f32, dt: f32) -> f32 {
+/// Obstacle look-ahead for a car cruising at `cruise`: the distance it needs
+/// to stop braking comfortably at `COMFORT_BRAKE`, plus a margin, and at least
+/// `OBSTACLE_LOOKAHEAD_MIN`.
+fn obstacle_lookahead(cruise: f32) -> f32 {
+    (cruise * cruise / (2.0 * COMFORT_BRAKE) + OBSTACLE_LOOKAHEAD_MARGIN)
+        .max(OBSTACLE_LOOKAHEAD_MIN)
+}
+
+/// Highest speed (m/s) from which the car can stop within `distance` at the
+/// comfortable deceleration `COMFORT_BRAKE`. Obstacles use this instead of the
+/// hard `MAX_BRAKE` limit so cars slow down smoothly well before the cap.
+fn obstacle_speed_limit(distance: f32) -> f32 {
+    if distance <= 0.0 {
+        0.0
+    } else {
+        (2.0 * COMFORT_BRAKE * distance).sqrt()
+    }
+}
+
+/// Smoothly moves `current` toward `target` using the acceleration limit and a
+/// `brake` deceleration limit.
+fn approach_speed_with_brake(current: f32, target: f32, dt: f32, brake: f32) -> f32 {
     if current < target {
         (current + MAX_ACCEL * dt).min(target)
     } else {
-        (current - MAX_BRAKE * dt).max(target)
+        (current - brake * dt).max(target)
     }
 }
 
@@ -839,6 +881,7 @@ pub fn traffic_drive_system(
                     <= OBSTACLE_FILTER_DISTANCE * OBSTACLE_FILTER_DISTANCE
             })
             .collect();
+        let lookahead = obstacle_lookahead(car.cruise);
         let mut target_speed = car.cruise;
 
         if car.turn.is_none() {
@@ -875,13 +918,22 @@ pub fn traffic_drive_system(
                 }
             }
 
-            if let Some(room) = blocking_obstacle_room(my_pos, my_forward, &nearby_obstacles) {
-                target_speed = 0.0;
+            let mut obstacle_limit = f32::INFINITY;
+            if let Some(room) =
+                blocking_obstacle_room(my_pos, my_forward, &nearby_obstacles, lookahead)
+            {
+                obstacle_limit = obstacle_speed_limit(room);
+                target_speed = target_speed.min(obstacle_limit);
                 stop_cap = stop_cap.min(car.progress + room);
             }
 
             target_speed = target_speed.clamp(0.0, car.cruise);
-            car.speed = approach_speed(car.speed, target_speed, dt);
+            let brake = if target_speed <= obstacle_limit + 1e-6 {
+                COMFORT_BRAKE
+            } else {
+                MAX_BRAKE
+            };
+            car.speed = approach_speed_with_brake(car.speed, target_speed, dt, brake);
 
             let capped = stop_cap.min(LANE_LENGTH);
             let advance = car.speed * dt;
@@ -889,8 +941,9 @@ pub fn traffic_drive_system(
             if new_progress < LANE_LENGTH - 1e-4 {
                 car.progress = new_progress;
                 if capped < LANE_LENGTH - 1e-4 && new_progress >= capped - 1e-4 {
+                    // Keep the cap as the hard safety limit; speed keeps decaying
+                    // toward the zero target while the car is held here.
                     car.progress = capped;
-                    car.speed = 0.0;
                 }
             } else {
                 // Crossed the lane end: enter the intersection on a Bezier turn curve.
@@ -931,20 +984,32 @@ pub fn traffic_drive_system(
             // Check both the straight corridor ahead of the current tangent and the
             // corridor swept by the rest of the curve (e.g. a pedestrian on the
             // crosswalk the car is turning across).
-            let straight_room = blocking_obstacle_room(my_pos, my_forward, &nearby_obstacles);
-            let curve_room =
-                turn_obstacle_room(&turn.curve, turn.distance, &nearby_obstacles);
+            let mut obstacle_limit = f32::INFINITY;
+            let straight_room =
+                blocking_obstacle_room(my_pos, my_forward, &nearby_obstacles, lookahead);
+            let curve_room = turn_obstacle_room(
+                &turn.curve,
+                turn.distance,
+                &nearby_obstacles,
+                lookahead,
+            );
             let room = match (straight_room, curve_room) {
                 (Some(straight), Some(curve)) => Some(straight.min(curve)),
                 (straight, curve) => straight.or(curve),
             };
             if let Some(room) = room {
-                target_speed = 0.0;
+                obstacle_limit = obstacle_speed_limit(room);
+                target_speed = target_speed.min(obstacle_limit);
                 stop_distance = stop_distance.min(turn.distance + room);
             }
 
             target_speed = target_speed.clamp(0.0, car.cruise);
-            car.speed = approach_speed(car.speed, target_speed, dt);
+            let brake = if target_speed <= obstacle_limit + 1e-6 {
+                COMFORT_BRAKE
+            } else {
+                MAX_BRAKE
+            };
+            car.speed = approach_speed_with_brake(car.speed, target_speed, dt, brake);
 
             let target_distance = turn.distance + car.speed * dt;
             let stop_at = stop_distance.min(turn.curve.length);
@@ -953,7 +1018,6 @@ pub fn traffic_drive_system(
                 car.turn = Some(turn);
             } else if stop_distance < turn.curve.length - 1e-4 && target_distance >= stop_distance {
                 turn.distance = stop_distance.max(turn.distance);
-                car.speed = 0.0;
                 car.turn = Some(turn);
             } else {
                 // Curve finished: continue on the next lane.
@@ -1130,7 +1194,7 @@ mod tests {
             } else {
                 12.0
             };
-            speed = approach_speed(speed, target, dt);
+            speed = approach_speed_with_brake(speed, target, dt, MAX_BRAKE);
             if should_stop_for_signal(Signal::Red, distance, speed) {
                 progress = stop_position_after(progress, speed * dt, STOP_POSITION);
             } else {
@@ -1272,7 +1336,7 @@ mod tests {
             car + Vec3::new(0.0, 0.0, 9.0),
             car + Vec3::new(1.0, 0.0, 6.0),
         ];
-        let room = blocking_obstacle_room(car, fwd, &obstacles).unwrap();
+        let room = blocking_obstacle_room(car, fwd, &obstacles, PLAYER_BLOCK_DISTANCE).unwrap();
         assert!((room - room_near).abs() < 1e-4);
         assert!(room_near < room_far);
         // Obstacles behind or outside the lateral corridor do not block the car.
@@ -1281,8 +1345,11 @@ mod tests {
             car + Vec3::new(3.0, 0.0, 5.0),
             car + Vec3::new(0.0, 0.0, 12.0),
         ];
-        assert!(blocking_obstacle_room(car, fwd, &ignored).is_none());
-        assert!(blocking_obstacle_room(car, fwd, &[]).is_none());
+        assert!(blocking_obstacle_room(car, fwd, &ignored, PLAYER_BLOCK_DISTANCE).is_none());
+        assert!(blocking_obstacle_room(car, fwd, &[], PLAYER_BLOCK_DISTANCE).is_none());
+        // The longer obstacle look-ahead does see the obstacle 12 m ahead.
+        let long = PLAYER_BLOCK_DISTANCE.max(20.0);
+        assert!(blocking_obstacle_room(car, fwd, &ignored, long).is_some());
     }
 
     fn snapshot_turning(
@@ -1409,11 +1476,21 @@ mod tests {
         };
         assert!(lateral < PLAYER_BLOCK_HALF_WIDTH, "lateral={lateral}");
 
-        // Too far ahead to matter from the very start of the turn (the corridor
-        // looks 10 m ahead along the curve), but detected once it is in range.
-        assert!(turn_obstacle_room(&curve, 0.0, &[ped]).is_none());
+        // A short 10 m corridor misses the crosswalk from the start of the turn,
+        // while the longer obstacle look-ahead sees it immediately.
+        assert!(turn_obstacle_room(&curve, 0.0, &[ped], PLAYER_BLOCK_DISTANCE).is_none());
+        let lookahead = obstacle_lookahead(CRUISE_MIN);
+        assert!(lookahead >= crate::SIDEWALK_CENTER);
+        let early_room = turn_obstacle_room(&curve, 0.0, &[ped], lookahead)
+            .expect("long look-ahead must see the crosswalk from the turn start");
+        let early_expected = (station - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        assert!(
+            (early_room - early_expected).abs() <= TURN_CORRIDOR_STEP,
+            "early_room={early_room} expected={early_expected}"
+        );
+
         let approach = (station - 6.0).max(0.0);
-        let room = turn_obstacle_room(&curve, approach, &[ped])
+        let room = turn_obstacle_room(&curve, approach, &[ped], lookahead)
             .expect("turning car must see the pedestrian on the crosswalk ahead");
         let expected = (station - approach - CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
         assert!((room - expected).abs() <= TURN_CORRIDOR_STEP, "room={room} expected={expected}");
@@ -1427,15 +1504,15 @@ mod tests {
         // Once the car has passed the pedestrian it no longer blocks the turn.
         let passed = (station + 3.0).min(curve.length - 1e-3);
         if passed > station {
-            assert!(turn_obstacle_room(&curve, passed, &[ped]).is_none());
+            assert!(turn_obstacle_room(&curve, passed, &[ped], lookahead).is_none());
         }
 
         // A pedestrian off the swept corridor (beyond the lateral half width) is ignored.
         let t = (station / curve.length).clamp(0.0, 1.0);
         let side = curve.tangent(t).cross(Vec3::Y);
         let off_path = ped + side * (PLAYER_BLOCK_HALF_WIDTH + 0.5);
-        assert!(turn_obstacle_room(&curve, approach, &[off_path]).is_none());
-        assert!(turn_obstacle_room(&curve, approach, &[]).is_none());
+        assert!(turn_obstacle_room(&curve, approach, &[off_path], lookahead).is_none());
+        assert!(turn_obstacle_room(&curve, approach, &[], lookahead).is_none());
     }
 
     #[test]
@@ -1459,27 +1536,43 @@ mod tests {
             + right * crate::LANE_OFFSET;
         let station = station_of(&curve, ped);
 
-        // Drive the turn branch's stopping logic: stop with the front bumper
+        // Drive the turn branch's stopping logic: the front bumper must stop
         // before the pedestrian on the crosswalk.
+        let cruise = 8.0;
+        let lookahead = obstacle_lookahead(cruise);
         let mut distance = 0.0;
-        let mut speed = 8.0;
+        let mut speed = cruise;
         let dt = 1.0 / 60.0;
         let mut passed_curve_end = false;
         for _ in 0..600 {
-            let room = turn_obstacle_room(&curve, distance, &[ped]);
-            let target = if room.is_some() { 0.0 } else { 8.0 };
-            speed = approach_speed(speed, target, dt);
-            let stop_distance = room.map_or(f32::INFINITY, |r| distance + r);
+            let room = turn_obstacle_room(&curve, distance, &[ped], lookahead);
+            let mut target_speed = cruise;
+            let mut stop_distance = f32::INFINITY;
+            let mut obstacle_limit = f32::INFINITY;
+            if let Some(room) = room {
+                obstacle_limit = obstacle_speed_limit(room);
+                target_speed = target_speed.min(obstacle_limit);
+                stop_distance = distance + room;
+            }
+            target_speed = target_speed.clamp(0.0, cruise);
+            let brake = if target_speed <= obstacle_limit + 1e-6 {
+                COMFORT_BRAKE
+            } else {
+                MAX_BRAKE
+            };
+            speed = approach_speed_with_brake(speed, target_speed, dt, brake);
             let target_distance = distance + speed * dt;
             let stop_at = stop_distance.min(curve.length);
             if target_distance < stop_at - 1e-5 {
                 distance = target_distance;
             } else if stop_distance < curve.length - 1e-4 && target_distance >= stop_distance {
                 distance = stop_distance.max(distance);
-                speed = 0.0;
             } else {
                 distance = curve.length;
                 passed_curve_end = true;
+                break;
+            }
+            if speed < 1e-4 && distance > 0.0 {
                 break;
             }
         }
@@ -1487,10 +1580,86 @@ mod tests {
         assert!(speed < 1e-3, "speed={speed}");
         assert!(distance > 0.0, "turning car should have advanced");
         let bumper = distance + CAR_HALF_LENGTH;
+        assert!(bumper < station, "bumper={bumper} station={station}");
+        // The curve corridor samples every TURN_CORRIDOR_STEP metres, so the
+        // estimated clearance can be off by up to one step.
         assert!(
-            bumper <= station - PLAYER_STOP_CLEARANCE + 1e-3,
+            bumper <= station - PLAYER_STOP_CLEARANCE + TURN_CORRIDOR_STEP + 1e-3,
             "bumper={bumper} station={station}"
         );
         assert!(distance < station - CAR_HALF_LENGTH);
+    }
+
+    #[test]
+    fn cruise_car_brakes_smoothly_for_pedestrian_ahead() {
+        let g = RoadGraph::grid(crate::GRID, BLOCK);
+        let node = (crate::GRID / 2) * crate::GRID + crate::GRID / 2;
+        let edge = g.node_edges[node][0];
+        let from = g.other(edge, node);
+        let (start, end) = g.lane(edge, from);
+        let dir = flat(end - start).normalize();
+        let cruise = CRUISE_MIN;
+        let ahead = 18.0;
+        let start_progress = 20.0;
+        let ped_pos = start + dir * (start_progress + ahead);
+        let lookahead = obstacle_lookahead(cruise);
+        assert!(
+            lookahead >= ahead,
+            "lookahead {lookahead} must cover the pedestrian {ahead} m ahead"
+        );
+
+        // Mirror the straight-lane obstacle logic: the car approaches at cruise
+        // speed, must brake smoothly and stop before reaching the pedestrian.
+        let dt = 1.0 / 60.0;
+        let mut progress = start_progress;
+        let mut speed = cruise;
+        let mut decelerated = false;
+        let mut stopped = false;
+        for _ in 0..1200 {
+            let car_pos = start + dir * progress;
+            let mut target_speed = cruise;
+            let mut stop_cap = f32::INFINITY;
+            let mut obstacle_limit = f32::INFINITY;
+            if let Some(room) = blocking_obstacle_room(car_pos, dir, &[ped_pos], lookahead) {
+                obstacle_limit = obstacle_speed_limit(room);
+                target_speed = target_speed.min(obstacle_limit);
+                stop_cap = stop_cap.min(progress + room);
+            }
+            target_speed = target_speed.clamp(0.0, cruise);
+            let brake = if target_speed <= obstacle_limit + 1e-6 {
+                COMFORT_BRAKE
+            } else {
+                MAX_BRAKE
+            };
+            let previous = speed;
+            speed = approach_speed_with_brake(speed, target_speed, dt, brake);
+            let drop = previous - speed;
+            assert!(
+                drop <= COMFORT_BRAKE * dt + 1e-3,
+                "speed dropped by {drop} in one step at progress {progress}"
+            );
+            if drop > 0.0 {
+                decelerated = true;
+            }
+            let capped = stop_cap.min(LANE_LENGTH);
+            let new_progress = stop_position_after(progress, speed * dt, capped);
+            progress = new_progress;
+            if capped < LANE_LENGTH - 1e-4 && progress >= capped - 1e-4 {
+                progress = capped;
+            }
+            if decelerated && speed < 1e-4 {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(decelerated, "car should slow down for the pedestrian");
+        assert!(stopped, "car should come to a stop, speed={speed}");
+        let bumper = progress + CAR_HALF_LENGTH;
+        let ped_along = start_progress + ahead;
+        assert!(
+            bumper <= ped_along - PLAYER_STOP_CLEARANCE + 1e-3,
+            "bumper={bumper} ped={ped_along}"
+        );
+        assert!(progress < ped_along, "car must stay behind the pedestrian");
     }
 }
