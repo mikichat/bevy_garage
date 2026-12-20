@@ -95,3 +95,5 @@
 - `VehicleKind`는 `NpcCar` 필드가 아니라 별도 컴포넌트(기존 `NpcCar {..}` 리터럴·테스트를 깨지 않기 위해). 없으면 Sedan으로 취급.
 - 외형 좌표 규약: `spawn_vehicle_visual`이 부모 아래 `(0, -ground_offset, 0)`에 시각 루트를 만들고, 차체는 지면 y=0부터 `dims()` 높이, +Z 전방. NPC는 바퀴까지 그리고, 물리 차량은 물리 바퀴가 따로 렌더되므로 `with_wheels=false`.
 - 워커 (run_5dfca121e738): vk-models ctx_118cf2b0ad36, vk-traffic ctx_e71ff29e7e1c, vk-hijack ctx_1c78875fd871, vk-player ctx_058e7febac4d. Haiku 통합 리뷰는 병합 후.
+- 4차 리뷰(Haiku) 반영 대상: 장애물 차를 점으로 취급(high), 스프링 강성 질량 스케일이 rapier AccelerationBased 모터와 중복, NPC 시각 바퀴와 탈취 물리 바퀴 배치 불일치, 탈취 시 색 변경(지휘자가 VehicleColor로 수정).
+- 4차 리뷰 보류(low): 탈취 차 충돌체가 시각 높이의 약 48%만 덮음(지붕 비충돌), 정지선 넘은 뒤 출구 막히면 교차로 안 정지, 회전 중 버스 후미 오버행 스윙 미반영, 버스·트럭도 조향 45°, 교통 프레임당 Vec 할당·O(N²), 보행자-차 점유 검사의 링크 중점 재계산.
