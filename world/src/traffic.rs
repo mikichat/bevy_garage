@@ -2034,7 +2034,6 @@ mod tests {
             } else if stop_distance < curve.length - 1e-4 && target_distance >= stop_distance {
                 distance = stop_distance.max(distance);
             } else {
-                distance = curve.length;
                 finished_at = Some(time);
                 break;
             }

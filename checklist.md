@@ -69,10 +69,11 @@
 - [x] 탈취 차량 차종 유지(물리 크기·무게·외형): `car/src/*`, `world/src/hijack.rs` (워커 hijack-kinds)
 - [x] 캐릭터 디테일·걷기/뛰기 애니메이션·안내: `world/src/player.rs`, `world/src/prompt.rs` (워커 player-model)
 - [x] 4개 브랜치 병합(3027a02, 2f7b31e, 65b18f6, 480f45d), 테스트 105개 통과(world 91, car 4, track 10). 탈취 테스트가 자리표시 외형을 가정해 실패 → 194e065 수정
-- [ ] `open_world_check` 2회 중 1회 npc_ped_conflicts=1 FAIL → 원인 조사(vk-traffic 후속)
+- [x] `open_world_check` 간헐 npc_ped_conflicts=1 → 원인: 우회전 NPC가 출구 팔 횡단보도에 들어선 뒤 멈춰 보행자가 차 앞모서리로 걸어 들어옴. 출구 횡단보도에 보행자가 있으면 진입 전 정지로 수정 (vk-traffic d008d40, 워커 5회 연속 PASS)
 - [x] 차종·캐릭터 쇼케이스 스크린샷 예제 `examples/vehicle_showcase.rs`(vk-models 7386404): 여섯 차종 구별·캐릭터 걷기 자세 확인
 - [x] 탈취 시 차 색 유지: `VehicleColor`, `HijackRequest.color_index` (지휘자)
-- [ ] 리뷰 수정: 장애물 반 길이(high)·NPC `VehicleColor` 삽입 (vk-traffic)
+- [x] 리뷰 수정: 장애물 반 길이(high)·NPC `VehicleColor` 삽입 (vk-traffic d008d40)
 - [x] 리뷰 수정: 스프링 질량 스케일 제거(rapier AccelerationBased 확인, 정적 처짐 기본 차 0.00091 m·버스 0.00082 m)·`VehicleKind::wheel_layout`으로 시각/물리 바퀴 일치 (vk-hijack 5823355)
 - [x] 통합 리뷰 (Haiku 10건: high 1, medium 3, low 6)
-- [ ] 푸시
+- [x] 최종 검증: 테스트 112개(world 96, car 6, track 10) 통과·경고 0, `open_world_check` 2회 PASS(npc_ped_conflicts 0, red_runs 0, 6차종 모두 생성), 레이스 모드 스크린샷 정상
+- [x] 푸시
