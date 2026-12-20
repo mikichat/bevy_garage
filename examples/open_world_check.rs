@@ -28,7 +28,7 @@ use bevy_garage_camera::CarCameraPlugin;
 use bevy_garage_car::Player;
 use bevy_garage_world::{
     chunk_of, ActiveChunks, ChunkMember, NpcCar, Pedestrian, RoadGraph, Signal,
-    CROSSWALK_WIDTH, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
+    CROSSWALK_WIDTH, PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
 };
 use bevy_rapier3d::prelude::Velocity;
 
@@ -55,6 +55,12 @@ const SCREENSHOT_QUIET: f32 = 0.3;
 const PED_AVG_START_TIME: f32 = 5.0;
 /// An NPC car centre this close to a pedestrian counts as a conflict event.
 const NPC_PED_CONFLICT_DISTANCE: f32 = 2.0;
+/// Lookback window for a legal crossing start when a pedestrian first enters the
+/// asphalt: walking time from the sidewalk corner to the road edge plus 0.5 s.
+const PED_START_LOOKBACK: f32 =
+    (SIDEWALK_CENTER - ROAD_HALF_WIDTH) / PED_CROSS_SPEED + 0.5;
+/// Sampling step used to scan the lookback window for an allowed start.
+const PED_LOOKBACK_STEP: f32 = 0.1;
 
 fn main() {
     let mut app = App::new();
@@ -216,6 +222,9 @@ struct CheckState {
     ped_count_samples: u64,
     ped_crossings: u32,
     ped_illegal_starts: u32,
+    ped_on_green_road: u32,
+    /// Pedestrians already counted for ped_on_green_road in the current crossing.
+    ped_green_counted: HashSet<Entity>,
     npc_ped_conflicts: u32,
     /// NPC/pedestrian pairs currently within the conflict distance.
     conflict_pairs: HashSet<(Entity, Entity)>,
@@ -241,6 +250,8 @@ impl Default for CheckState {
             ped_count_samples: 0,
             ped_crossings: 0,
             ped_illegal_starts: 0,
+            ped_on_green_road: 0,
+            ped_green_counted: HashSet::new(),
             npc_ped_conflicts: 0,
             conflict_pairs: HashSet::new(),
         }
@@ -395,12 +406,18 @@ fn observe_world(
         let crosswalk = crosswalk_at(&graph, pos);
         let previous = state.ped_crosswalk.insert(entity, crosswalk).flatten();
         if let Some((node, edge)) = crosswalk {
+            let axis = graph.edges[edge].axis;
             if previous != Some((node, edge)) {
                 state.ped_crossings += 1;
-                let axis = graph.edges[edge].axis;
-                let allowed_now = graph.crossing_allowed(node, axis, t);
-                let allowed_earlier = graph.crossing_allowed(node, axis, t - 0.5);
-                if !allowed_now && !allowed_earlier {
+                state.ped_green_counted.remove(&entity);
+                // The crossing began at the sidewalk corner, up to PED_START_LOOKBACK
+                // before entering the asphalt, so scan the whole window for an
+                // allowed start instead of only its endpoints.
+                let samples = (PED_START_LOOKBACK / PED_LOOKBACK_STEP).ceil() as usize;
+                let allowed_in_lookback = (0..=samples).any(|i| {
+                    graph.crossing_allowed(node, axis, t - i as f32 * PED_LOOKBACK_STEP)
+                });
+                if !allowed_in_lookback {
                     state.ped_illegal_starts += 1;
                     println!(
                         "PED_ILLEGAL_START t={:.2} entity={:?} node={} axis={:?}",
@@ -408,10 +425,24 @@ fn observe_world(
                     );
                 }
             }
+            // A pedestrian on the asphalt of the crossed road while its own traffic
+            // has a green light: count once per pedestrian per crossing.
+            if graph.signal(node, axis, t) == Signal::Green
+                && state.ped_green_counted.insert(entity)
+            {
+                state.ped_on_green_road += 1;
+                println!(
+                    "PED_ON_GREEN_ROAD t={:.2} entity={:?} node={} axis={:?}",
+                    t, entity, node, axis
+                );
+            }
+        } else {
+            state.ped_green_counted.remove(&entity);
         }
     }
     let live_peds: HashSet<Entity> = ped_positions.iter().map(|(e, _)| *e).collect();
     state.ped_crosswalk.retain(|e, _| live_peds.contains(e));
+    state.ped_green_counted.retain(|e| live_peds.contains(e));
     if t >= PED_AVG_START_TIME {
         state.ped_count_sum += ped_positions.len() as f64;
         state.ped_count_samples += 1;
@@ -460,9 +491,10 @@ fn observe_world(
             && state.stops_red > 0
             && state.ped_crossings > 0
             && state.ped_illegal_starts == 0
+            && state.ped_on_green_road == 0
             && state.npc_ped_conflicts == 0;
         println!(
-            "WORLD_CHECK boundaries={} min_y={:.3} max_y={:.3} max_tilt_deg={:.2} npc_stops_red={} npc_stops_yellow={} npc_stops_green={} red_runs={} peds_avg={:.1} ped_crossings={} ped_illegal_starts={} npc_ped_conflicts={} result={}",
+            "WORLD_CHECK boundaries={} min_y={:.3} max_y={:.3} max_tilt_deg={:.2} npc_stops_red={} npc_stops_yellow={} npc_stops_green={} red_runs={} peds_avg={:.1} ped_crossings={} ped_illegal_starts={} ped_on_green_road={} npc_ped_conflicts={} result={}",
             state.boundaries,
             state.min_y,
             state.max_y,
@@ -474,6 +506,7 @@ fn observe_world(
             peds_avg,
             state.ped_crossings,
             state.ped_illegal_starts,
+            state.ped_on_green_road,
             state.npc_ped_conflicts,
             if pass { "PASS" } else { "FAIL" },
         );
