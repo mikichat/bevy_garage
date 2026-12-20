@@ -7,8 +7,9 @@ use rand::{RngExt, SeedableRng};
 use std::collections::HashSet;
 
 use crate::{
-    chunk_of, spawn_vehicle_visual, ActiveChunks, Pedestrian, RoadGraph, Signal, VehicleKind,
-    VehicleModels, LANE_LENGTH,
+    chunk_of, spawn_vehicle_visual, ActiveChunks, CornerGraph, PedLinkKind, PedWalker, Pedestrian,
+    RoadGraph, Signal, VehicleColor, VehicleKind, VehicleModels, CROSSWALK_WIDTH, LANE_LENGTH,
+    ROAD_HALF_WIDTH, SIDEWALK_CENTER,
 };
 
 /// Upper bound on simultaneously live NPC cars.
@@ -54,6 +55,10 @@ const COMFORT_BRAKE: f32 = 4.0;
 const PLAYER_BLOCK_DISTANCE: f32 = 10.0;
 /// Extra clearance kept between the bumper and a blocking player when clamped.
 const PLAYER_STOP_CLEARANCE: f32 = 0.4;
+/// Half length of a physical `Car` with no `VehicleKind` (the original sports car).
+const DEFAULT_CAR_HALF_LENGTH: f32 = 2.2;
+/// Half length used for pedestrians and the on-foot player character.
+const PERSON_HALF_LENGTH: f32 = 0.3;
 /// Minimum obstacle look-ahead ahead of a car, metres.
 const OBSTACLE_LOOKAHEAD_MIN: f32 = 20.0;
 /// Margin added to the comfortable stopping distance when deriving the look-ahead.
@@ -288,6 +293,18 @@ pub fn spawn_position_clear(
     })
 }
 
+/// An obstacle (physical car or person) as its centre position and body half
+/// length, so blocking room can subtract both bodies from the centre distance.
+#[derive(Clone, Copy, Debug)]
+struct Obstacle {
+    pos: Vec3,
+    half_length: f32,
+    /// True for pedestrians and the on-foot player, false for physical cars.
+    is_person: bool,
+    /// Midpoint of the crossing link a pedestrian is currently walking on.
+    crossing_link_center: Option<Vec3>,
+}
+
 /// True when an obstacle at `obstacle_pos` lies in the corridor ahead of a car
 /// at `car_pos` facing `forward`, judged from its front bumper: anything from
 /// the car centre forward up to `lookahead` metres beyond the front bumper, and
@@ -335,7 +352,7 @@ pub fn player_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3) -> bool 
 fn blocking_obstacle_room(
     car_pos: Vec3,
     forward: Vec3,
-    obstacles: &[Vec3],
+    obstacles: &[Obstacle],
     lookahead: f32,
     half_length: f32,
     half_width: f32,
@@ -345,23 +362,23 @@ fn blocking_obstacle_room(
         return None;
     }
     let mut nearest: Option<f32> = None;
-    for &obstacle_pos in obstacles {
-        if obstacle_in_path(
-            car_pos,
-            forward,
-            obstacle_pos,
-            lookahead,
-            half_length,
-            half_width,
-        ) {
-            let along = flat(obstacle_pos - car_pos).dot(fwd);
-            let along_bumper = along - half_length;
-            let room = (along_bumper - PLAYER_STOP_CLEARANCE).max(0.0);
-            nearest = Some(match nearest {
-                Some(current) => current.min(room),
-                None => room,
-            });
+    for &obstacle in obstacles {
+        let rel = flat(obstacle.pos - car_pos);
+        let along = rel.dot(fwd);
+        // Look-ahead is measured from the front bumper to the obstacle's near end.
+        if along < 0.0 || along - half_length - obstacle.half_length > lookahead {
+            continue;
         }
+        let lateral = rel.x * fwd.z - rel.z * fwd.x;
+        if lateral.abs() > half_width {
+            continue;
+        }
+        let room =
+            (along - half_length - obstacle.half_length - PLAYER_STOP_CLEARANCE).max(0.0);
+        nearest = Some(match nearest {
+            Some(current) => current.min(room),
+            None => room,
+        });
     }
     nearest
 }
@@ -374,7 +391,7 @@ fn blocking_obstacle_room(
 fn turn_obstacle_room(
     curve: &TurnCurve,
     distance: f32,
-    obstacles: &[Vec3],
+    obstacles: &[Obstacle],
     lookahead: f32,
     half_length: f32,
     half_width: f32,
@@ -394,7 +411,7 @@ fn turn_obstacle_room(
         let p = curve.point(t);
         let dir = curve.tangent(t);
         for &obstacle in obstacles {
-            let rel = flat(obstacle - p);
+            let rel = flat(obstacle.pos - p);
             let lateral = rel.x * dir.z - rel.z * dir.x;
             if lateral.abs() > half_width {
                 continue;
@@ -407,11 +424,67 @@ fn turn_obstacle_room(
             if station < start {
                 continue;
             }
-            let room = (station - start - half_length - PLAYER_STOP_CLEARANCE).max(0.0);
+            let room = (station - obstacle.half_length - start - half_length - PLAYER_STOP_CLEARANCE)
+                .max(0.0);
             nearest = Some(nearest.map_or(room, |current: f32| current.min(room)));
         }
     }
     nearest
+}
+
+/// True when any person obstacle is on the exit-arm crosswalk: a pedestrian
+/// walking on that crossing link (including its sidewalk-corner approach), or a
+/// person without a walker inside the crosswalk strip `CROSSWALK_WIDTH` deep
+/// centered `SIDEWALK_CENTER` along `out_dir` and spanning the road width.
+fn pedestrian_on_exit_crosswalk(obstacles: &[Obstacle], node: Vec3, out_dir: Vec3) -> bool {
+    if out_dir == Vec3::ZERO {
+        return false;
+    }
+    let center = node + out_dir * SIDEWALK_CENTER;
+    obstacles.iter().any(|obstacle| {
+        if !obstacle.is_person {
+            return false;
+        }
+        if let Some(link_center) = obstacle.crossing_link_center {
+            return flat(link_center - center).length_squared() <= 0.25 * 0.25;
+        }
+        let rel = flat(obstacle.pos - center);
+        let along = rel.dot(out_dir);
+        let lateral = rel.x * out_dir.z - rel.z * out_dir.x;
+        along.abs() <= CROSSWALK_WIDTH * 0.5 + obstacle.half_length
+            && lateral.abs() <= ROAD_HALF_WIDTH + obstacle.half_length
+    })
+}
+
+/// Arc distance along `curve` where its projection on `out_dir` from `origin`
+/// first reaches `target`. None when the curve never reaches it.
+fn curve_station_at_coord(curve: &TurnCurve, origin: Vec3, out_dir: Vec3, target: f32) -> Option<f32> {
+    let coord = |t: f32| flat(curve.point(t) - origin).dot(out_dir);
+    if coord(0.0) >= target {
+        return Some(0.0);
+    }
+    if coord(1.0) < target {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        if coord(mid) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    let segments = 32;
+    let mut length = 0.0;
+    let mut prev = curve.point(0.0);
+    for i in 1..=segments {
+        let p = curve.point(t * i as f32 / segments as f32);
+        length += prev.distance(p);
+        prev = p;
+    }
+    Some(length)
 }
 
 /// True when a spawn point is too close to the player or sits in the forward view
@@ -843,6 +916,7 @@ fn spawn_npc_car(
             Name::new("npc-car"),
             car,
             kind,
+            VehicleColor(color_index),
             Transform::from_translation(position).with_rotation(rotation),
             Visibility::Inherited,
             RigidBody::KinematicPositionBased,
@@ -868,9 +942,15 @@ fn spawn_npc_car(
 pub fn traffic_drive_system(
     time: Res<Time>,
     graph: Res<RoadGraph>,
+    corner_graph: Option<Res<CornerGraph>>,
     mut npcs: Query<(Entity, &mut NpcCar, &mut Transform, Option<&VehicleKind>), With<NpcCar>>,
     obstacles: Query<
-        &Transform,
+        (
+            &Transform,
+            Option<&VehicleKind>,
+            Option<&Car>,
+            Option<&PedWalker>,
+        ),
         (
             Or<(With<Player>, With<Car>, With<Pedestrian>)>,
             Without<NpcCar>,
@@ -884,8 +964,38 @@ pub fn traffic_drive_system(
     }
     let now = time.elapsed_secs();
     let rng = rng.get_or_insert_with(|| StdRng::seed_from_u64(DRIVE_SEED));
+    let crosswalk_graph: Option<&CornerGraph> = corner_graph.as_deref();
     // Player in a car or on foot, plus every physical car including parked ones.
-    let obstacle_positions: Vec<Vec3> = obstacles.iter().map(|tf| tf.translation).collect();
+    // Each obstacle carries its own half length so blocking room subtracts both bodies.
+    let obstacle_list: Vec<Obstacle> = obstacles
+        .iter()
+        .map(|(tf, kind, car, walker)| {
+            let is_person = kind.is_none() && car.is_none();
+            let half_length = if let Some(kind) = kind {
+                kind.dims().half_length()
+            } else if is_person {
+                PERSON_HALF_LENGTH
+            } else {
+                DEFAULT_CAR_HALF_LENGTH
+            };
+            let crossing_link_center = walker.and_then(|walker| {
+                let cg = crosswalk_graph?;
+                let link = cg.links.get(walker.link)?;
+                match link.kind {
+                    PedLinkKind::Crossing { .. } => {
+                        Some((cg.corners[link.a] + cg.corners[link.b]) * 0.5)
+                    }
+                    PedLinkKind::Sidewalk => None,
+                }
+            });
+            Obstacle {
+                pos: tf.translation,
+                half_length,
+                is_person,
+                crossing_link_center,
+            }
+        })
+        .collect();
 
     let snapshots: Vec<NpcSnapshot> = npcs
         .iter()
@@ -907,11 +1017,11 @@ pub fn traffic_drive_system(
         let me = &snapshots[index];
         let (my_pos, my_forward) = me.pose(&graph);
         // Only obstacles within the filter radius can block this car this frame.
-        let nearby_obstacles: Vec<Vec3> = obstacle_positions
+        let nearby_obstacles: Vec<Obstacle> = obstacle_list
             .iter()
             .copied()
-            .filter(|pos| {
-                flat(*pos - my_pos).length_squared()
+            .filter(|obstacle| {
+                flat(obstacle.pos - my_pos).length_squared()
                     <= OBSTACLE_FILTER_DISTANCE * OBSTACLE_FILTER_DISTANCE
             })
             .collect();
@@ -1059,6 +1169,23 @@ pub fn traffic_drive_system(
                 obstacle_limit = obstacle_speed_limit(room);
                 target_speed = target_speed.min(obstacle_limit);
                 stop_distance = stop_distance.min(turn.distance + room);
+            }
+            // Yield before the exit-arm crosswalk while any pedestrian is on it,
+            // even before they enter the narrow swept corridor of the curve.
+            let (next_start, next_end) = graph.lane(turn.next_edge, to);
+            let exit_dir = flat(next_end - next_start).normalize_or_zero();
+            if pedestrian_on_exit_crosswalk(&nearby_obstacles, graph.nodes[to], exit_dir) {
+                let near_edge = SIDEWALK_CENTER - CROSSWALK_WIDTH * 0.5;
+                if let Some(entry_station) =
+                    curve_station_at_coord(&turn.curve, graph.nodes[to], exit_dir, near_edge)
+                {
+                    let stop_center = entry_station - my_half_length - PLAYER_STOP_CLEARANCE;
+                    let crosswalk_room = (stop_center - turn.distance).max(0.0);
+                    let limit = obstacle_speed_limit(crosswalk_room);
+                    obstacle_limit = obstacle_limit.min(limit);
+                    target_speed = target_speed.min(limit);
+                    stop_distance = stop_distance.min(turn.distance + crosswalk_room);
+                }
             }
 
             target_speed = target_speed.clamp(0.0, car.cruise);
@@ -1452,25 +1579,64 @@ mod tests {
         let corridor = obstacle_half_width(kind);
         let car = Vec3::new(0.0, kind.dims().height * 0.5, 0.0);
         let fwd = Vec3::Z;
-        // A parked car 9 m ahead and an on-foot player 6 m ahead: the nearer wins.
-        let room_near = (6.0 - half - PLAYER_STOP_CLEARANCE).max(0.0);
-        let room_far = (9.0 - half - PLAYER_STOP_CLEARANCE).max(0.0);
+        // A parked car 9 m ahead and an on-foot player 6 m ahead: the nearer wins,
+        // and both bodies' half lengths are subtracted from the centre distance.
+        let room_near = (6.0 - half - PERSON_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        let room_far =
+            (9.0 - half - DEFAULT_CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
         let obstacles = [
-            car + Vec3::new(0.0, 0.0, 9.0),
-            car + Vec3::new(1.0, 0.0, 6.0),
+            Obstacle {
+                pos: car + Vec3::new(0.0, 0.0, 9.0),
+                half_length: DEFAULT_CAR_HALF_LENGTH,
+                is_person: false,
+                crossing_link_center: None,
+            },
+            Obstacle {
+                pos: car + Vec3::new(1.0, 0.0, 6.0),
+                half_length: PERSON_HALF_LENGTH,
+                is_person: true,
+                crossing_link_center: None,
+            },
         ];
         let room =
             blocking_obstacle_room(car, fwd, &obstacles, PLAYER_BLOCK_DISTANCE, half, corridor)
                 .unwrap();
         assert!((room - room_near).abs() < 1e-4);
         assert!(room_near < room_far);
+        // A long bus whose centre is farther ahead still leaves only a small room.
+        let bus_half = VehicleKind::Bus.dims().half_length();
+        let bus = [Obstacle {
+            pos: car + Vec3::new(0.0, 0.0, 9.0),
+            half_length: bus_half,
+            is_person: false,
+            crossing_link_center: None,
+        }];
+        let bus_room =
+            blocking_obstacle_room(car, fwd, &bus, PLAYER_BLOCK_DISTANCE, half, corridor).unwrap();
+        let expected_bus = (9.0 - half - bus_half - PLAYER_STOP_CLEARANCE).max(0.0);
+        assert!((bus_room - expected_bus).abs() < 1e-4);
         // Obstacles behind, outside the lateral corridor, or beyond the front-bumper
         // look-ahead do not block the car.
-        let far_ahead = half + PLAYER_BLOCK_DISTANCE + 1.0;
+        let far_ahead = half + PERSON_HALF_LENGTH + PLAYER_BLOCK_DISTANCE + 1.0;
         let ignored = [
-            car + Vec3::new(0.0, 0.0, -4.0),
-            car + Vec3::new(corridor + 1.0, 0.0, 5.0),
-            car + Vec3::new(0.0, 0.0, far_ahead),
+            Obstacle {
+                pos: car + Vec3::new(0.0, 0.0, -4.0),
+                half_length: DEFAULT_CAR_HALF_LENGTH,
+                is_person: false,
+                crossing_link_center: None,
+            },
+            Obstacle {
+                pos: car + Vec3::new(corridor + 1.0, 0.0, 5.0),
+                half_length: PERSON_HALF_LENGTH,
+                is_person: true,
+                crossing_link_center: None,
+            },
+            Obstacle {
+                pos: car + Vec3::new(0.0, 0.0, far_ahead),
+                half_length: PERSON_HALF_LENGTH,
+                is_person: true,
+                crossing_link_center: None,
+            },
         ];
         assert!(
             blocking_obstacle_room(car, fwd, &ignored, PLAYER_BLOCK_DISTANCE, half, corridor)
@@ -1621,27 +1787,43 @@ mod tests {
             (rel.x * dir.z - rel.z * dir.x).abs()
         };
         assert!(lateral < corridor, "lateral={lateral}");
+        let ped_obstacle = [Obstacle {
+            pos: ped,
+            half_length: PERSON_HALF_LENGTH,
+            is_person: true,
+            crossing_link_center: None,
+        }];
 
         // A short 10 m corridor misses the crosswalk from the start of the turn,
         // while the longer obstacle look-ahead sees it immediately.
         assert!(
-            turn_obstacle_room(&curve, 0.0, &[ped], PLAYER_BLOCK_DISTANCE, half, corridor)
-                .is_none()
+            turn_obstacle_room(
+                &curve,
+                0.0,
+                &ped_obstacle,
+                PLAYER_BLOCK_DISTANCE,
+                half,
+                corridor
+            )
+            .is_none()
         );
         let lookahead = obstacle_lookahead(kind.cruise_range().0);
         assert!(lookahead >= crate::SIDEWALK_CENTER);
-        let early_room = turn_obstacle_room(&curve, 0.0, &[ped], lookahead, half, corridor)
+        let early_room = turn_obstacle_room(&curve, 0.0, &ped_obstacle, lookahead, half, corridor)
             .expect("long look-ahead must see the crosswalk from the turn start");
-        let early_expected = (station - half - PLAYER_STOP_CLEARANCE).max(0.0);
+        let early_expected =
+            (station - PERSON_HALF_LENGTH - half - PLAYER_STOP_CLEARANCE).max(0.0);
         assert!(
             (early_room - early_expected).abs() <= TURN_CORRIDOR_STEP,
             "early_room={early_room} expected={early_expected}"
         );
 
         let approach = (station - 6.0).max(0.0);
-        let room = turn_obstacle_room(&curve, approach, &[ped], lookahead, half, corridor)
-            .expect("turning car must see the pedestrian on the crosswalk ahead");
-        let expected = (station - approach - half - PLAYER_STOP_CLEARANCE).max(0.0);
+        let room =
+            turn_obstacle_room(&curve, approach, &ped_obstacle, lookahead, half, corridor)
+                .expect("turning car must see the pedestrian on the crosswalk ahead");
+        let expected =
+            (station - PERSON_HALF_LENGTH - approach - half - PLAYER_STOP_CLEARANCE).max(0.0);
         assert!(
             (room - expected).abs() <= TURN_CORRIDOR_STEP,
             "room={room} expected={expected}"
@@ -1657,7 +1839,8 @@ mod tests {
         let passed = (station + 3.0).min(curve.length - 1e-3);
         if passed > station {
             assert!(
-                turn_obstacle_room(&curve, passed, &[ped], lookahead, half, corridor).is_none()
+                turn_obstacle_room(&curve, passed, &ped_obstacle, lookahead, half, corridor)
+                    .is_none()
             );
         }
 
@@ -1665,8 +1848,14 @@ mod tests {
         let t = (station / curve.length).clamp(0.0, 1.0);
         let side = curve.tangent(t).cross(Vec3::Y);
         let off_path = ped + side * (corridor + 0.5);
+        let off_obstacle = [Obstacle {
+            pos: off_path,
+            half_length: PERSON_HALF_LENGTH,
+            is_person: true,
+            crossing_link_center: None,
+        }];
         assert!(
-            turn_obstacle_room(&curve, approach, &[off_path], lookahead, half, corridor).is_none()
+            turn_obstacle_room(&curve, approach, &off_obstacle, lookahead, half, corridor).is_none()
         );
         assert!(turn_obstacle_room(&curve, approach, &[], lookahead, half, corridor).is_none());
     }
@@ -1688,6 +1877,12 @@ mod tests {
         let right = out_dir.cross(Vec3::Y);
         let ped = g.nodes[node] + out_dir * crate::SIDEWALK_CENTER + right * crate::LANE_OFFSET;
         let station = station_of(&curve, ped);
+        let ped_obstacle = [Obstacle {
+            pos: ped,
+            half_length: PERSON_HALF_LENGTH,
+            is_person: true,
+            crossing_link_center: None,
+        }];
 
         // Drive the turn branch's stopping logic: the front bumper must stop
         // before the pedestrian on the crosswalk.
@@ -1701,7 +1896,8 @@ mod tests {
         let dt = 1.0 / 60.0;
         let mut passed_curve_end = false;
         for _ in 0..600 {
-            let room = turn_obstacle_room(&curve, distance, &[ped], lookahead, half, corridor);
+            let room =
+                turn_obstacle_room(&curve, distance, &ped_obstacle, lookahead, half, corridor);
             let mut target_speed = cruise;
             let mut stop_distance = f32::INFINITY;
             let mut obstacle_limit = f32::INFINITY;
@@ -1743,10 +1939,118 @@ mod tests {
         // The curve corridor samples every TURN_CORRIDOR_STEP metres, so the
         // estimated clearance can be off by up to one step.
         assert!(
-            bumper <= station - PLAYER_STOP_CLEARANCE + TURN_CORRIDOR_STEP + 1e-3,
+            bumper <= station - PERSON_HALF_LENGTH - PLAYER_STOP_CLEARANCE + TURN_CORRIDOR_STEP + 1e-3,
             "bumper={bumper} station={station}"
         );
         assert!(distance < station - half);
+    }
+
+    #[test]
+    fn turning_car_yields_before_exit_crosswalk_for_crossing_pedestrian() {
+        let g = RoadGraph::grid(crate::GRID, BLOCK);
+        let node = (crate::GRID / 2) * crate::GRID + crate::GRID / 2;
+        let edge = g.node_edges[node][0];
+        let from = g.other(edge, node);
+        let in_dir = lane_dir(&g, edge, from);
+        let next_edge = g
+            .node_edges[node]
+            .iter()
+            .copied()
+            .find(|&e| e != edge && in_dir.dot(lane_dir(&g, e, node)).abs() < 0.5)
+            .unwrap();
+        let out_dir = lane_dir(&g, next_edge, node);
+        let curve = turning_curve(edge, from, next_edge, &g);
+        let kind = VehicleKind::Suv;
+        let half = kind.dims().half_length();
+        let corridor = obstacle_half_width(kind);
+        let cruise = 6.0;
+        let lookahead = obstacle_lookahead(cruise);
+        let near_edge = crate::SIDEWALK_CENTER - crate::CROSSWALK_WIDTH * 0.5;
+        let entry_station = curve_station_at_coord(&curve, g.nodes[node], out_dir, near_edge)
+            .expect("exit crosswalk near edge lies on the turn curve");
+        let stop_center = entry_station - half - PLAYER_STOP_CLEARANCE;
+        assert!(stop_center > 0.0, "stop_center={stop_center}");
+        let crosswalk_center = g.nodes[node] + out_dir * crate::SIDEWALK_CENTER;
+        let right = out_dir.cross(Vec3::Y);
+        let crossing_duration = 2.0 * crate::SIDEWALK_CENTER / crate::PED_CROSS_SPEED;
+        let dt = 1.0 / 60.0;
+        let mut distance = 0.0;
+        let mut speed = cruise;
+        let mut time = 0.0;
+        let mut finished_at = None;
+        for _ in 0..1200 {
+            let on_link = time < crossing_duration;
+            let ped_pos = crosswalk_center
+                + right * (crate::SIDEWALK_CENTER - crate::PED_CROSS_SPEED * time);
+            let ped_obstacle = [Obstacle {
+                pos: ped_pos,
+                half_length: PERSON_HALF_LENGTH,
+                is_person: true,
+                crossing_link_center: on_link.then_some(crosswalk_center),
+            }];
+            let mut target_speed = cruise;
+            let mut stop_distance = f32::INFINITY;
+            let mut obstacle_limit = f32::INFINITY;
+            let t = (distance / curve.length.max(1e-3)).clamp(0.0, 1.0);
+            let pos = curve.point(t);
+            let fwd = curve.tangent(t);
+            let straight_room =
+                blocking_obstacle_room(pos, fwd, &ped_obstacle, lookahead, half, corridor);
+            let curve_room = turn_obstacle_room(
+                &curve,
+                distance,
+                &ped_obstacle,
+                lookahead,
+                half,
+                corridor,
+            );
+            let room = match (straight_room, curve_room) {
+                (Some(straight), Some(curve)) => Some(straight.min(curve)),
+                (straight, curve) => straight.or(curve),
+            };
+            if let Some(room) = room {
+                obstacle_limit = obstacle_speed_limit(room);
+                target_speed = target_speed.min(obstacle_limit);
+                stop_distance = stop_distance.min(distance + room);
+            }
+            if pedestrian_on_exit_crosswalk(&ped_obstacle, g.nodes[node], out_dir) {
+                let crosswalk_room = (stop_center - distance).max(0.0);
+                let limit = obstacle_speed_limit(crosswalk_room);
+                obstacle_limit = obstacle_limit.min(limit);
+                target_speed = target_speed.min(limit);
+                stop_distance = stop_distance.min(distance + crosswalk_room);
+            }
+            target_speed = target_speed.clamp(0.0, cruise);
+            let brake = if target_speed <= obstacle_limit + 1e-6 {
+                COMFORT_BRAKE
+            } else {
+                MAX_BRAKE
+            };
+            speed = approach_speed_with_brake(speed, target_speed, dt, brake);
+            let target_distance = distance + speed * dt;
+            let stop_at = stop_distance.min(curve.length);
+            if target_distance < stop_at - 1e-5 {
+                distance = target_distance;
+            } else if stop_distance < curve.length - 1e-4 && target_distance >= stop_distance {
+                distance = stop_distance.max(distance);
+            } else {
+                distance = curve.length;
+                finished_at = Some(time);
+                break;
+            }
+            if on_link {
+                assert!(
+                    distance + half <= entry_station - PLAYER_STOP_CLEARANCE + 1e-3,
+                    "front bumper crossed the exit crosswalk while a pedestrian was on its link at t={time:.2}"
+                );
+            }
+            time += dt;
+        }
+        let finished_at = finished_at.expect("car must finish the turn after the crossing clears");
+        assert!(
+            finished_at >= crossing_duration - dt,
+            "finished_at={finished_at} crossing_duration={crossing_duration}"
+        );
     }
 
     #[test]
@@ -1764,6 +2068,12 @@ mod tests {
         let ahead = 18.0;
         let start_progress = 20.0;
         let ped_pos = start + dir * (start_progress + ahead);
+        let ped_obstacle = [Obstacle {
+            pos: ped_pos,
+            half_length: PERSON_HALF_LENGTH,
+            is_person: true,
+            crossing_link_center: None,
+        }];
         let lookahead = obstacle_lookahead(cruise);
         assert!(
             lookahead >= ahead,
@@ -1782,9 +2092,14 @@ mod tests {
             let mut target_speed = cruise;
             let mut stop_cap = f32::INFINITY;
             let mut obstacle_limit = f32::INFINITY;
-            if let Some(room) =
-                blocking_obstacle_room(car_pos, dir, &[ped_pos], lookahead, half, corridor)
-            {
+            if let Some(room) = blocking_obstacle_room(
+                car_pos,
+                dir,
+                &ped_obstacle,
+                lookahead,
+                half,
+                corridor,
+            ) {
                 obstacle_limit = obstacle_speed_limit(room);
                 target_speed = target_speed.min(obstacle_limit);
                 stop_cap = stop_cap.min(progress + room);
@@ -1811,7 +2126,9 @@ mod tests {
             if capped < LANE_LENGTH - 1e-4 && progress >= capped - 1e-4 {
                 progress = capped;
             }
-            if decelerated && speed < 1e-4 {
+            // The stop cap can leave a sub-millimetre float residual in `room`,
+            // so treat speeds below 1 mm/s as stopped.
+            if decelerated && speed < 1e-3 {
                 stopped = true;
                 break;
             }
@@ -1821,7 +2138,7 @@ mod tests {
         let bumper = progress + half;
         let ped_along = start_progress + ahead;
         assert!(
-            bumper <= ped_along - PLAYER_STOP_CLEARANCE + 1e-3,
+            bumper <= ped_along - PERSON_HALF_LENGTH - PLAYER_STOP_CLEARANCE + 1e-3,
             "bumper={bumper} ped={ped_along}"
         );
         assert!(progress < ped_along, "car must stay behind the pedestrian");
@@ -1970,18 +2287,28 @@ mod tests {
         }
 
         let world = app.world_mut();
-        let mut query = world
-            .query_filtered::<(&NpcCar, &Transform, &VehicleKind, Option<&Children>), With<NpcCar>>(
-            );
+        let color_count = world.resource::<VehicleModels>().color_count();
+        let mut query = world.query_filtered::<(
+            &NpcCar,
+            &Transform,
+            &VehicleKind,
+            &VehicleColor,
+            Option<&Children>,
+        ), With<NpcCar>>();
         let cars: Vec<(Transform, VehicleKind, bool)> = query
             .iter(world)
-            .map(|(car, tf, kind, children)| {
+            .map(|(car, tf, kind, color, children)| {
                 // Cruising speed must stay inside the kind's own range.
                 let (lo, hi) = kind.cruise_range();
                 assert!(
                     car.cruise >= lo && car.cruise <= hi,
                     "cruise {} outside {lo}..={hi} for {kind:?}",
                     car.cruise
+                );
+                assert!(
+                    color.0 < color_count,
+                    "paint color {} outside 0..{color_count} for {kind:?}",
+                    color.0
                 );
                 (*tf, *kind, children.is_some_and(|c| !c.is_empty()))
             })
