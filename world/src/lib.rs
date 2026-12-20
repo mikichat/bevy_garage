@@ -1,5 +1,7 @@
 // 오픈월드 도시의 공유 도로 그래프·청크 좌표와 하위 시스템(도로·스트리밍·교통·플레이어)을 묶는 플러그인
+pub mod hijack;
 pub mod player;
+pub mod prompt;
 pub mod roads;
 pub mod streaming;
 pub mod traffic;
@@ -7,7 +9,9 @@ pub mod traffic;
 use bevy::prelude::*;
 use std::collections::HashSet;
 
+pub use hijack::*;
 pub use player::*;
+pub use prompt::*;
 pub use roads::*;
 pub use streaming::*;
 pub use traffic::*;
@@ -32,6 +36,9 @@ pub const LOAD_RADIUS: i32 = 2;
 pub const SIGNAL_CYCLE: f32 = 20.;
 pub const SIGNAL_GREEN: f32 = 8.;
 pub const SIGNAL_YELLOW: f32 = 2.;
+/// Maximum horizontal distance from the on-foot character to a car (player car or
+/// NPC car) for entering or hijacking it.
+pub const ENTER_RANGE: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RoadAxis {
@@ -214,6 +221,19 @@ pub struct ChunkLoaded(pub IVec2);
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ChunkUnloaded(pub IVec2);
 
+/// Written by `enter_exit_car_system` when the on-foot player presses F next to an
+/// NPC car (closer than any physical car). The on-foot character is already
+/// despawned; `hijack_system` replaces the NPC with a drivable physical car.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct HijackRequest {
+    /// The `NpcCar` entity to replace.
+    pub npc: Entity,
+    /// NPC car transform at the moment of the hijack (root, y at the NPC's height).
+    pub transform: Transform,
+    /// NPC speed along its forward direction, m/s.
+    pub speed: f32,
+}
+
 pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
@@ -222,6 +242,7 @@ impl Plugin for WorldPlugin {
             .init_resource::<ActiveChunks>()
             .add_message::<ChunkLoaded>()
             .add_message::<ChunkUnloaded>()
+            .add_message::<HijackRequest>()
             .add_systems(Startup, world_ground_start_system)
             .add_systems(
                 Update,
@@ -233,6 +254,8 @@ impl Plugin for WorldPlugin {
                     traffic_drive_system.after(traffic_spawn_system),
                     enter_exit_car_system.after(bevy_garage_car::CarSet::Input),
                     player_on_foot_system.after(enter_exit_car_system),
+                    hijack_system.after(enter_exit_car_system),
+                    interaction_prompt_system.after(hijack_system),
                 ),
             );
     }

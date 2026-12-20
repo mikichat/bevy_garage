@@ -3,10 +3,8 @@ use bevy::prelude::*;
 use bevy_garage_car::{Car, CarWheels, Player, CAR_TRAINING_GROUP, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
 
-use crate::{chunk_of, ChunkMember};
+use crate::{chunk_of, ChunkMember, ENTER_RANGE};
 
-/// Maximum horizontal distance from the on-foot character to a car for entering.
-const ENTER_RANGE: f32 = 4.0;
 /// Sideways offset of the exit spot from the car center (car local +X is left).
 const EXIT_OFFSET: f32 = 2.5;
 /// Walking speed in meters per second.

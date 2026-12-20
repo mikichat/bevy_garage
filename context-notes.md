@@ -51,3 +51,13 @@
 - 신호등 배치 검사: 스펙의 `is_clear(p, 1., SIDEWALK_INNER)`는 9.5 m 지점 기둥을 전부 거부하는 스펙 오류였다. 워커가 `is_clear(p, 1., SIDEWALK_INNER - 1.)`(9 m 기준)로 바꿨고 타당하다.
 - 리뷰 반영 범위: 우측 신호등 반사 행렬(det -1) 버그와 보행자 매 프레임 `is_clear`(fps 116→86 추정 원인)만 수정한다. `WALL_OFFSET` 리터럴 중복, 빌딩 죽은 분기, `distance_to_track` 제곱거리 최적화(시작 1회)는 범위 밖 정리라 보류한다.
 - 성능: 도시 추가 후 debug fps 약 116 → 86, 보행자 매 프레임 검사 제거 후 약 93. 남은 비용은 엔티티 수(빌딩·지붕 1278, 보행자 약 1500)와 신호등 PointLight 25개로 추정한다.
+
+# 오픈월드 2차: 차량 탈취 컨텍스트 노트
+
+## 결정
+
+- 사용자가 다음 단계로 "차량 탈취"만 골랐다. 운전자 도주 같은 부가 연출은 넣지 않는다.
+- 탈취는 메시지 한 개로 분리한다. `enter_exit_car_system`(player.rs)이 대상만 고르고 `HijackRequest`를 쓰며, `hijack_system`(hijack.rs)이 NPC를 지우고 `spawn_car`로 물리 차를 같은 자세·속도로 만든다. 파일이 겹치지 않아 워커 병렬 작업이 가능하다.
+- F를 눌렀을 때 물리 차와 NPC 차 중 더 가까운 쪽을 고른다. 범위는 둘 다 `ENTER_RANGE`(4 m, lib.rs로 이동).
+- 안내 문구(prompt.rs)는 탈취를 플레이어가 알아챌 수 있게 하는 최소 UI다. world 크레이트에 `bevy_text`·`bevy_ui` 기능을 추가했다(단독 `cargo test -p bevy_garage_world` 빌드용).
+- 플레이 검증은 사용자 선택에 따라 deskcrew 백그라운드 입력만 쓴다. `--real`은 쓰지 않는다.
