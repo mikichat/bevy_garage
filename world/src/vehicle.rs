@@ -140,6 +140,16 @@ impl VehicleModels {
     }
 }
 
+/// Builds the shared `VehicleModels` resource once at startup, so traffic and
+/// hijack systems can take it as `Res<VehicleModels>`.
+pub fn vehicle_models_start_system(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    commands.insert_resource(VehicleModels::build(&mut meshes, &mut materials));
+}
+
 /// Spawns the visual parts of `kind` as children of `parent`.
 ///
 /// Visual frame: one child root at `(0, -ground_offset, 0)` relative to `parent`, so

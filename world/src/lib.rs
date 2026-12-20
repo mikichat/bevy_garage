@@ -283,7 +283,7 @@ impl Plugin for WorldPlugin {
             .add_message::<ChunkLoaded>()
             .add_message::<ChunkUnloaded>()
             .add_message::<HijackRequest>()
-            .add_systems(Startup, world_ground_start_system)
+            .add_systems(Startup, (world_ground_start_system, vehicle_models_start_system))
             .add_systems(
                 Update,
                 (
