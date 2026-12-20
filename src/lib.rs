@@ -11,6 +11,7 @@ use bevy::{
     diagnostic::FrameTimeDiagnosticsPlugin, ecs::system::SystemParam,
     light::DirectionalLightShadowMap, prelude::*,
 };
+use bevy_garage_camera::{CameraConfig, CameraFollowView};
 use bevy_garage_car::{aero_system, car_start_system, esp_system, CarRes, CarSet};
 use bevy_garage_light::{animate_light_direction, light_start_system};
 use bevy_garage_track::{track_polyline_start_system, SpawnCarOnTrackEvent, TrackPlugin};
@@ -60,6 +61,8 @@ pub fn car_app(app: &mut App) -> &mut App {
 pub fn open_world_app(app: &mut App) -> &mut App {
     common_app(app)
         .add_plugins(bevy_garage_world::WorldPlugin)
+        // Open-world default: a chase view high behind the car.
+        .insert_resource(CameraConfig::from_view(CameraFollowView::Chase))
         .add_systems(
             Startup,
             (
