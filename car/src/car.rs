@@ -1,6 +1,16 @@
-use crate::{joint::build_joint, spawn_wheel, CarSpec, WheelSpec};
+use crate::joint::{build_joint_with_spring, DEFAULT_SPRING_DAMPING, DEFAULT_SPRING_STIFFNESS};
+use crate::{spawn_wheel_with_props, CarSpec, WheelSpec};
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::*;
+
+const DEFAULT_CAR_MASS: f32 = 1000.0;
+const DEFAULT_BODY_HW: f32 = 1.0;
+const DEFAULT_BODY_HH: f32 = 0.35;
+const DEFAULT_BODY_HL: f32 = 2.2;
+const DEFAULT_PRINCIPAL_INERTIA: Vec3 = Vec3::new(5000., 5000., 2000.);
+const DEFAULT_WHEEL_MASS: f32 = 15.0;
+const DEFAULT_WHEEL_INERTIA: f32 = 0.3;
+const DEFAULT_WHEEL_RADIUS: f32 = 0.35;
 
 #[derive(Component, Reflect)]
 #[reflect(Component)]
@@ -73,26 +83,78 @@ pub fn spawn_car(
     player: bool,
     transform: Transform,
 ) -> Entity {
-    let spec = CarSpec::default();
+    #[cfg(feature = "graphics")]
+    let car = spawn_car_with_spec(
+        cmd,
+        Some(car_scene),
+        wheel_scene,
+        player,
+        transform,
+        CarSpec::default(),
+        DEFAULT_CAR_MASS,
+    );
+    #[cfg(not(feature = "graphics"))]
+    let car = spawn_car_with_spec(cmd, player, transform, CarSpec::default(), DEFAULT_CAR_MASS);
+    car
+}
+
+/// Spawns a drivable physical car from a custom `CarSpec` and body `mass`.
+///
+/// `car_scene` is optional: with `Some`, the body renders that gltf scene as
+/// before; with `None`, it has no `WorldAssetRoot` and only a `Visibility`
+/// component, leaving room for an external body visual (e.g. the open world's
+/// per-kind vehicle visual). Wheel mass and inertia scale with the body mass
+/// and wheel radius so heavy vehicles keep the default car's mass ratio and
+/// stay stable in the solver.
+pub fn spawn_car_with_spec(
+    cmd: &mut Commands,
+    #[cfg(feature = "graphics")] car_scene: Option<&Handle<WorldAsset>>,
+    #[cfg(feature = "graphics")] wheel_scene: &Handle<WorldAsset>,
+    player: bool,
+    transform: Transform,
+    spec: CarSpec,
+    mass: f32,
+) -> Entity {
     let wheel_spec = WheelSpec::new(spec.wheel_radius, spec.wheel_width);
     let mounts = spec.wheel_mount.clone();
-    let car_id = spawn_car_body(
-        cmd,
-        #[cfg(feature = "graphics")]
-        car_scene,
-        Car::new(transform),
-        spec,
-    );
+    let wheel_mass_scale = mass / DEFAULT_CAR_MASS;
+    let wheel_radius_scale = spec.wheel_radius / DEFAULT_WHEEL_RADIUS;
+    let wheel_mass = DEFAULT_WHEEL_MASS * wheel_mass_scale;
+    let wheel_inertia = Vec3::ONE
+        * (DEFAULT_WHEEL_INERTIA * wheel_mass_scale * wheel_radius_scale * wheel_radius_scale);
+
+    #[cfg(feature = "graphics")]
+    let car_id = spawn_car_body_with_spec(cmd, car_scene, Car::new(transform), spec, mass);
+    #[cfg(not(feature = "graphics"))]
+    let car_id = spawn_car_body_with_spec(cmd, Car::new(transform), spec, mass);
+
+    let spring_stiffness = DEFAULT_SPRING_STIFFNESS * wheel_mass_scale;
+    let spring_damping = DEFAULT_SPRING_DAMPING * wheel_mass_scale;
     let wheels = CarWheels::new(mounts.map(|mount| {
-        let joint = ImpulseJoint::new(car_id, build_joint(mount.anchor, mount.left));
-        let wheel_id = spawn_wheel(
+        let joint = ImpulseJoint::new(
+            car_id,
+            build_joint_with_spring(mount.anchor, mount.left, spring_stiffness, spring_damping),
+        );
+        #[cfg(feature = "graphics")]
+        let wheel_id = spawn_wheel_with_props(
             cmd,
-            #[cfg(feature = "graphics")]
             wheel_scene,
             &wheel_spec,
             &mount,
             transform,
             joint,
+            wheel_mass,
+            wheel_inertia,
+        );
+        #[cfg(not(feature = "graphics"))]
+        let wheel_id = spawn_wheel_with_props(
+            cmd,
+            &wheel_spec,
+            &mount,
+            transform,
+            joint,
+            wheel_mass,
+            wheel_inertia,
         );
         wheel_id
     }));
@@ -109,6 +171,43 @@ pub fn spawn_car_body(
     car: Car,
     spec: CarSpec,
 ) -> Entity {
+    #[cfg(feature = "graphics")]
+    let entity = spawn_car_body_with_spec(cmd, Some(car_gl), car, spec, DEFAULT_CAR_MASS);
+    #[cfg(not(feature = "graphics"))]
+    let entity = spawn_car_body_with_spec(cmd, car, spec, DEFAULT_CAR_MASS);
+    entity
+}
+
+/// Principal inertia proportional to body mass and size, normalised so the
+/// default 1000 kg race car keeps the original `(5000, 5000, 2000)` values.
+/// X (pitch) scales with height and length, Y (yaw) with width and length,
+/// Z (roll) with width and height.
+fn body_principal_inertia(spec: &CarSpec, mass: f32) -> Vec3 {
+    let mass_scale = mass / DEFAULT_CAR_MASS;
+    let size = &spec.size;
+    Vec3::new(
+        DEFAULT_PRINCIPAL_INERTIA.x
+            * mass_scale
+            * (size.hh / DEFAULT_BODY_HH)
+            * (size.hl / DEFAULT_BODY_HL),
+        DEFAULT_PRINCIPAL_INERTIA.y
+            * mass_scale
+            * (size.hw / DEFAULT_BODY_HW)
+            * (size.hl / DEFAULT_BODY_HL),
+        DEFAULT_PRINCIPAL_INERTIA.z
+            * mass_scale
+            * (size.hw / DEFAULT_BODY_HW)
+            * (size.hh / DEFAULT_BODY_HH),
+    )
+}
+
+fn spawn_car_body_with_spec(
+    cmd: &mut Commands,
+    #[cfg(feature = "graphics")] car_gl: Option<&Handle<WorldAsset>>,
+    car: Car,
+    spec: CarSpec,
+    mass: f32,
+) -> Entity {
     let car_border_radius = 0.1;
     let local_center_of_mass = Vec3::new(0., -spec.size.hh, 0.);
     let collider = Collider::round_cuboid(
@@ -117,21 +216,19 @@ pub fn spawn_car_body(
         spec.size.hl - car_border_radius,
         car_border_radius,
     );
+    let principal_inertia = body_principal_inertia(&spec, mass);
     let transform = car.spawn_transform;
-    cmd.spawn((
+    let mut entity = cmd.spawn((
         Name::new("car"),
         car,
         spec,
-        #[cfg(feature = "graphics")]
-        (WorldAssetRoot(car_gl.clone()), transform),
-        #[cfg(not(feature = "graphics"))]
         transform,
         (
             collider,
             ColliderMassProperties::MassProperties(MassProperties {
                 local_center_of_mass,
-                mass: 1000.0,
-                principal_inertia: Vec3::new(5000., 5000., 2000.), // https://www.nhtsa.gov/DOT/NHTSA/NRD/Multimedia/PDFs/VRTC/ca/capubs/sae1999-01-1336.pdf
+                mass,
+                principal_inertia,
                 ..default()
             }),
             Damping {
@@ -153,6 +250,50 @@ pub fn spawn_car_body(
             Sleeping::disabled(),
             Velocity::zero(),
         ),
-    ))
-    .id()
+    ));
+    #[cfg(feature = "graphics")]
+    match car_gl {
+        Some(car_gl) => {
+            entity.insert(WorldAssetRoot(car_gl.clone()));
+        }
+        None => {
+            entity.insert(Visibility::Inherited);
+        }
+    }
+    #[cfg(not(feature = "graphics"))]
+    {
+        entity.insert(Visibility::Inherited);
+    }
+    entity.id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_body_keeps_original_mass_and_inertia() {
+        let spec = CarSpec::default();
+        assert_eq!(
+            body_principal_inertia(&spec, DEFAULT_CAR_MASS),
+            Vec3::new(5000., 5000., 2000.)
+        );
+        assert_eq!(spec.ground_offset(), 0.41);
+    }
+
+    #[test]
+    fn inertia_grows_with_mass_and_size() {
+        let small = CarSpec::with_body(0.9, 0.35, 2.3, 0.35, 0.34, 45., 1560.);
+        let bus = CarSpec::with_body(1.25, 0.7724, 5.75, 0.5, 0.45, 25., 13200.);
+        let small_i = body_principal_inertia(&small, 1300.);
+        let bus_i = body_principal_inertia(&bus, 11000.);
+        assert!(bus_i.x > small_i.x);
+        assert!(bus_i.y > small_i.y);
+        assert!(bus_i.z > small_i.z);
+        // Doubling mass at the same size doubles every principal inertia.
+        let double = body_principal_inertia(&small, 2600.);
+        for axis in 0..3 {
+            assert!((double[axis] - small_i[axis] * 2.).abs() < 1e-3);
+        }
+    }
 }
