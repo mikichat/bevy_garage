@@ -12,6 +12,14 @@
 - 워커 3개가 파일을 나눠 맡는다(roads+streaming / traffic / player). 시스템 이름과 등록 순서는 `world/src/lib.rs`에 고정했고 워커는 시그니처(파라미터)만 바꾼다.
 - 워커는 `CARGO_TARGET_DIR=C:/Users/cmy/bevy_garage/target`을 공유한다.
 
+- Orca에 `ccds`/`ccm4` 별칭이 설정되어 있지 않아(`agent_unconfigured`) MCode 워커는 `minimax-code` 에이전트로 시작했다.
+
+## 워커 (run_bea95d8fb8ea)
+
+- world-roads: ctx_f69adeee4365
+- world-traffic: ctx_494588704e32
+- world-player: ctx_570adf951d1e
+
 # 도시 맵 작업 컨텍스트 노트
 
 ## 결정
