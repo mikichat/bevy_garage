@@ -73,6 +73,6 @@
 - [x] 차종·캐릭터 쇼케이스 스크린샷 예제 `examples/vehicle_showcase.rs`(vk-models 7386404): 여섯 차종 구별·캐릭터 걷기 자세 확인
 - [x] 탈취 시 차 색 유지: `VehicleColor`, `HijackRequest.color_index` (지휘자)
 - [ ] 리뷰 수정: 장애물 반 길이(high)·NPC `VehicleColor` 삽입 (vk-traffic)
-- [ ] 리뷰 수정: 스프링 질량 스케일 중복·시각/물리 바퀴 배치 일치 (vk-hijack)
+- [x] 리뷰 수정: 스프링 질량 스케일 제거(rapier AccelerationBased 확인, 정적 처짐 기본 차 0.00091 m·버스 0.00082 m)·`VehicleKind::wheel_layout`으로 시각/물리 바퀴 일치 (vk-hijack 5823355)
 - [x] 통합 리뷰 (Haiku 10건: high 1, medium 3, low 6)
 - [ ] 푸시
