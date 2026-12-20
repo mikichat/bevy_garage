@@ -3,12 +3,15 @@ use crate::{
     chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK, CROSSWALK_WIDTH, GRID,
     LANE_LENGTH, LANE_OFFSET, ROAD_HALF_WIDTH, SIDEWALK_CENTER, SIDEWALK_WIDTH, STOP_LINE_OFFSET,
 };
+use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy_garage_car::STATIC_GROUP;
 use bevy_rapier3d::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::collections::HashMap;
 
 /// Top surface of the ground collider and mesh (y = 0).
 const GROUND_THICKNESS: f32 = 1.0;
@@ -60,10 +63,9 @@ pub struct SignalLamp {
 #[derive(Resource)]
 pub struct WorldAssets {
     cube: Handle<Mesh>,
-    /// Zebra bar centered on an X-axis road (long in x).
-    crosswalk_bar_x: Handle<Mesh>,
-    /// Zebra bar centered on a Z-axis road (long in z).
-    crosswalk_bar_z: Handle<Mesh>,
+    /// Merged zebra crosswalk meshes, built once per arm-set pattern (relative to
+    /// the node center) and shared by every node with that arm set.
+    crosswalk_meshes: HashMap<CrosswalkArmSet, Handle<Mesh>>,
     ground: Handle<StandardMaterial>,
     asphalt: Handle<StandardMaterial>,
     lane_yellow: Handle<StandardMaterial>,
@@ -84,6 +86,23 @@ impl WorldAssets {
             Signal::Yellow => &self.signal_yellow,
             Signal::Green => &self.signal_green,
         }
+    }
+
+    /// Merged zebra crosswalk mesh for `node`, built once per arm-set pattern.
+    fn crosswalk_mesh(
+        &mut self,
+        graph: &RoadGraph,
+        node: usize,
+        meshes: &mut Assets<Mesh>,
+    ) -> Handle<Mesh> {
+        let key = crosswalk_arm_set(graph, node);
+        if let Some(handle) = self.crosswalk_meshes.get(&key) {
+            return handle.clone();
+        }
+        let bars = crosswalk_bars(graph, node);
+        let handle = meshes.add(crosswalk_mesh(&bars, graph.nodes[node]));
+        self.crosswalk_meshes.insert(key, handle.clone());
+        handle
     }
 }
 
@@ -116,16 +135,6 @@ fn build_world_assets(
     materials: &mut Assets<StandardMaterial>,
 ) -> WorldAssets {
     let cube = meshes.add(Cuboid::new(1., 1., 1.));
-    let crosswalk_bar_x = meshes.add(Cuboid::new(
-        CROSSWALK_WIDTH,
-        FLAT_THICKNESS,
-        CROSSWALK_BAR_WIDTH,
-    ));
-    let crosswalk_bar_z = meshes.add(Cuboid::new(
-        CROSSWALK_BAR_WIDTH,
-        FLAT_THICKNESS,
-        CROSSWALK_WIDTH,
-    ));
     let ground = materials.add(StandardMaterial {
         base_color: Srgba::hex("61784f").unwrap().into(),
         perceptual_roughness: 0.95,
@@ -182,8 +191,7 @@ fn build_world_assets(
     });
     WorldAssets {
         cube,
-        crosswalk_bar_x,
-        crosswalk_bar_z,
+        crosswalk_meshes: HashMap::new(),
         ground,
         asphalt,
         lane_yellow,
@@ -573,6 +581,7 @@ fn spawn_intersection(
     graph: &RoadGraph,
     node: usize,
     chunk: IVec2,
+    crosswalk_mesh: Handle<Mesh>,
 ) {
     let p = graph.nodes[node];
     spawn_flat(
@@ -591,7 +600,7 @@ fn spawn_intersection(
         spawn_signal(commands, assets, chunk, plan);
     }
 
-    spawn_crosswalks(commands, assets, graph, node, chunk);
+    spawn_crosswalks(commands, assets, node, p, chunk, crosswalk_mesh);
 
     // X-edge sidewalk strips cover the corner squares at both ends, except on
     // the city border where a node lacks an X edge on one side. Fill those
@@ -669,28 +678,105 @@ fn crosswalk_bars(graph: &RoadGraph, node: usize) -> Vec<CrosswalkBar> {
     bars
 }
 
+/// Arm directions around a node packed into a 4-bit mask (+X, -X, +Z, -Z).
+/// Nodes with the same mask share the same crosswalk layout relative to the node
+/// center, so one merged mesh can be reused for all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CrosswalkArmSet(u8);
+
+fn crosswalk_arm_set(graph: &RoadGraph, node: usize) -> CrosswalkArmSet {
+    let p = graph.nodes[node];
+    let mut mask = 0u8;
+    for &edge_idx in &graph.node_edges[node] {
+        let other = graph.other(edge_idx, node);
+        let d = graph.nodes[other] - p;
+        let bit = if d.x > 0.5 {
+            0
+        } else if d.x < -0.5 {
+            1
+        } else if d.z > 0.5 {
+            2
+        } else {
+            3
+        };
+        mask |= 1 << bit;
+    }
+    CrosswalkArmSet(mask)
+}
+
+/// Outward-facing cuboid faces: (normal, corners CCW seen from outside) with
+/// corner signs multiplying the half extents in x/y/z order.
+const CUBOID_FACES: [([f32; 3], [[f32; 3]; 4]); 6] = [
+    ([0., 1., 0.], [[-1., 1., 1.], [1., 1., 1.], [1., 1., -1.], [-1., 1., -1.]]),
+    ([0., -1., 0.], [[-1., -1., -1.], [1., -1., -1.], [1., -1., 1.], [-1., -1., 1.]]),
+    ([1., 0., 0.], [[1., -1., 1.], [1., -1., -1.], [1., 1., -1.], [1., 1., 1.]]),
+    ([-1., 0., 0.], [[-1., -1., -1.], [-1., -1., 1.], [-1., 1., 1.], [-1., 1., -1.]]),
+    ([0., 0., 1.], [[-1., -1., 1.], [1., -1., 1.], [1., 1., 1.], [-1., 1., 1.]]),
+    ([0., 0., -1.], [[1., -1., -1.], [-1., -1., -1.], [-1., 1., -1.], [1., 1., -1.]]),
+];
+const QUAD_UVS: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+
+/// Merged zebra mesh for `bars`, expressed relative to `origin` (the node center).
+/// Each bar is a 24-vertex, 36-index cuboid; the entity is placed at `origin` so
+/// every bar lands on the same world position and size as `crosswalk_bars`.
+fn crosswalk_mesh(bars: &[CrosswalkBar], origin: Vec3) -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(bars.len() * 24);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(bars.len() * 24);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(bars.len() * 24);
+    let mut indices: Vec<u32> = Vec::with_capacity(bars.len() * 36);
+    let half_y = FLAT_THICKNESS * 0.5;
+    for bar in bars {
+        let center = bar.center - origin;
+        let half = Vec3::new(bar.size.x * 0.5, half_y, bar.size.y * 0.5);
+        for (normal, corners) in CUBOID_FACES {
+            let face_base = positions.len() as u32;
+            for (k, corner) in corners.iter().enumerate() {
+                let p = center
+                    + Vec3::new(
+                        corner[0] * half.x,
+                        corner[1] * half.y,
+                        corner[2] * half.z,
+                    );
+                positions.push(p.to_array());
+                normals.push(normal);
+                uvs.push(QUAD_UVS[k]);
+            }
+            indices.extend_from_slice(&[
+                face_base,
+                face_base + 1,
+                face_base + 2,
+                face_base,
+                face_base + 2,
+                face_base + 3,
+            ]);
+        }
+    }
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+/// Spawns one merged crosswalk entity for `node` at its center, reusing the
+/// cached merged mesh for the node's arm-set pattern.
 fn spawn_crosswalks(
     commands: &mut Commands,
     assets: &WorldAssets,
-    graph: &RoadGraph,
     node: usize,
+    origin: Vec3,
     chunk: IVec2,
+    mesh: Handle<Mesh>,
 ) {
-    for (i, bar) in crosswalk_bars(graph, node).into_iter().enumerate() {
-        let mesh = if bar.size.x >= bar.size.y {
-            &assets.crosswalk_bar_x
-        } else {
-            &assets.crosswalk_bar_z
-        };
-        commands.spawn((
-            Name::new(format!("crosswalk-bar-{node}-{i}")),
-            ChunkMember(chunk),
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(assets.stop_white.clone()),
-            Transform::from_translation(bar.center),
-            NotShadowCaster,
-        ));
-    }
+    commands.spawn((
+        Name::new(format!("crosswalk-{node}")),
+        ChunkMember(chunk),
+        Mesh3d(mesh),
+        MeshMaterial3d(assets.stop_white.clone()),
+        Transform::from_translation(origin),
+        NotShadowCaster,
+    ));
 }
 
 /// Stop line placement for traffic approaching node `from`'s neighbour along `edge`.
@@ -864,16 +950,18 @@ pub fn spawn_chunk_system(
     mut commands: Commands,
     mut chunk_events: MessageReader<ChunkLoaded>,
     graph: Res<RoadGraph>,
-    assets: Option<Res<WorldAssets>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    assets: Option<ResMut<WorldAssets>>,
 ) {
-    let Some(assets) = assets else {
+    let Some(mut assets) = assets else {
         return;
     };
     for ev in chunk_events.read() {
         let chunk = ev.0;
         for node in 0..graph.nodes.len() {
             if chunk_for_node(&graph, node) == chunk {
-                spawn_intersection(&mut commands, &assets, &graph, node, chunk);
+                let crosswalk_mesh = assets.crosswalk_mesh(&graph, node, &mut meshes);
+                spawn_intersection(&mut commands, &assets, &graph, node, chunk, crosswalk_mesh);
             }
         }
         for edge in 0..graph.edges.len() {
@@ -915,6 +1003,7 @@ pub fn signal_light_system(
 mod tests {
     use super::*;
     use crate::chunk_bounds;
+    use bevy::mesh::VertexAttributeValues;
     use std::collections::HashSet;
 
     #[test]
@@ -1216,6 +1305,83 @@ mod tests {
                 assert!(mean.abs() < 1e-4);
             }
         }
+    }
+
+    #[test]
+    fn merged_crosswalk_mesh_has_24_vertices_per_bar_for_an_interior_node() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let node = GRID + 1;
+        assert_eq!(graph.node_edges[node].len(), 4, "expected an interior node");
+        let origin = graph.nodes[node];
+        let bars = crosswalk_bars(&graph, node);
+        assert_eq!(bars.len(), 48);
+
+        let mesh = crosswalk_mesh(&bars, origin);
+        let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap() {
+            VertexAttributeValues::Float32x3(v) => v,
+            other => panic!("unexpected positions: {other:?}"),
+        };
+        let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap() {
+            VertexAttributeValues::Float32x3(v) => v,
+            other => panic!("unexpected normals: {other:?}"),
+        };
+        assert_eq!(positions.len(), bars.len() * 24);
+        assert_eq!(normals.len(), bars.len() * 24);
+        assert_eq!(mesh.indices().unwrap().len(), bars.len() * 36);
+
+        // Each 24-vertex block is one bar: face 0 is the +Y top face, and the
+        // local extents place the bar exactly at its world center and size.
+        for (i, bar) in bars.iter().enumerate() {
+            let base = i * 24;
+            let local_center = bar.center - origin;
+            let half = Vec3::new(
+                bar.size.x * 0.5,
+                FLAT_THICKNESS * 0.5,
+                bar.size.y * 0.5,
+            );
+            for k in 0..4 {
+                let p = Vec3::from(positions[base + k]);
+                assert_eq!(normals[base + k], [0., 1., 0.]);
+                assert!(((p.x - local_center.x).abs() - half.x).abs() < 1e-5);
+                assert!(((p.z - local_center.z).abs() - half.z).abs() < 1e-5);
+                let world_top = origin.y + p.y;
+                assert!((world_top - MARKING_TOP).abs() < 1e-5);
+            }
+        }
+        // Indices stay inside the merged vertex buffer and cover whole triangles.
+        if let Some(Indices::U32(idx)) = mesh.indices() {
+            assert_eq!(idx.len() % 3, 0);
+            assert!(idx.iter().all(|&v| (v as usize) < positions.len()));
+        } else {
+            panic!("expected U32 indices");
+        }
+    }
+
+    #[test]
+    fn crosswalk_arm_sets_group_nodes_with_identical_layouts() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let interior_a = GRID + 1;
+        let interior_b = 2 * GRID + 2;
+        assert_eq!(
+            crosswalk_arm_set(&graph, interior_a),
+            crosswalk_arm_set(&graph, interior_b)
+        );
+        assert_ne!(crosswalk_arm_set(&graph, 0), crosswalk_arm_set(&graph, interior_a));
+
+        let relative = |node: usize| {
+            let p = graph.nodes[node];
+            let mut layout: Vec<(Vec2, Vec2)> = crosswalk_bars(&graph, node)
+                .iter()
+                .map(|b| ((b.center - p).xz(), b.size))
+                .collect();
+            layout.sort_by(|a, b| {
+                a.0.x.total_cmp(&b.0.x)
+                    .then(a.0.y.total_cmp(&b.0.y))
+                    .then(a.1.x.total_cmp(&b.1.x))
+            });
+            layout
+        };
+        assert_eq!(relative(interior_a), relative(interior_b));
     }
 
     #[test]
