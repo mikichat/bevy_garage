@@ -4,16 +4,22 @@ use bevy::text::FontSize;
 use bevy_garage_car::{Car, Player};
 use bevy_rapier3d::prelude::*;
 
-use crate::{FootCharacter, NpcCar, ENTER_RANGE};
+use crate::player::vehicle_entry_distance;
+use crate::{FootCharacter, NpcCar, VehicleKind, ENTER_RANGE};
 
 /// Mirrors the private `MAX_EXIT_SPEED` in `player.rs`; keep both in sync.
 const MAX_EXIT_SPEED: f32 = 3.0;
 const ENTER_PROMPT: &str = "[F] Enter car";
 const STEAL_PROMPT: &str = "[F] Steal car";
 const EXIT_PROMPT: &str = "[F] Exit car";
+/// On-foot sprint hint (the default font has no Hangul glyphs).
+const RUN_HINT: &str = "[Shift] Run";
 /// Marker for the single on-screen key hint text node.
 #[derive(Component)]
 pub struct InteractionPrompt;
+/// Marker for the on-foot sprint hint text node.
+#[derive(Component)]
+pub struct RunHint;
 
 /// Whether the player is walking or driving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,12 +55,9 @@ fn prompt_for(
     }
 }
 
-/// Horizontal (x/z) distance between two world positions.
-fn horizontal_distance(a: Vec3, b: Vec3) -> f32 {
-    a.xz().distance(b.xz())
-}
-
-/// Lazily spawns the bottom-center hint text node, hidden until a prompt applies.
+/// Lazily spawns the bottom-center hint text nodes, hidden until a prompt applies.
+/// The F prompt sits at the bottom and the sprint hint sits above it so the two
+/// never overlap.
 fn spawn_prompt(commands: &mut Commands) {
     commands
         .spawn(Node {
@@ -83,38 +86,75 @@ fn spawn_prompt(commands: &mut Commands) {
                 Visibility::Hidden,
             ));
         });
+    commands
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            right: Val::Px(0.0),
+            bottom: Val::Px(112.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|parent| {
+            parent.spawn((
+                RunHint,
+                Text::new(RUN_HINT),
+                TextFont {
+                    font_size: FontSize::Px(18.0),
+                    ..default()
+                },
+                TextColor(Color::WHITE),
+                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+                Node {
+                    padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                    ..default()
+                },
+                Visibility::Hidden,
+            ));
+        });
 }
 
 /// Shows the F key hint for entering, stealing or exiting a car.
 pub fn interaction_prompt_system(
     mut commands: Commands,
-    mut prompt: Query<(&mut Text, &mut Visibility), With<InteractionPrompt>>,
+    mut prompt: Query<(&mut Text, &mut Visibility), (With<InteractionPrompt>, Without<RunHint>)>,
+    mut run_hint: Query<&mut Visibility, (With<RunHint>, Without<InteractionPrompt>)>,
     characters: Query<&Transform, (With<Player>, With<FootCharacter>)>,
     drivers: Query<(&Transform, Option<&Velocity>), (With<Player>, With<Car>)>,
-    cars: Query<&Transform, With<Car>>,
-    npcs: Query<&Transform, With<NpcCar>>,
+    cars: Query<(&Transform, Option<&VehicleKind>), With<Car>>,
+    npcs: Query<(&Transform, Option<&VehicleKind>), With<NpcCar>>,
 ) {
     let Some((mut text, mut visibility)) = prompt.iter_mut().next() else {
         spawn_prompt(&mut commands);
         return;
     };
 
-    let prompt_text = if let Ok(character) = characters.single() {
+    let (prompt_text, on_foot) = if let Ok(character) = characters.single() {
         let origin = character.translation;
         let nearest_car = cars
             .iter()
-            .map(|tf| horizontal_distance(origin, tf.translation))
+            .map(|(tf, kind)| vehicle_entry_distance(origin, tf, kind.copied()))
             .min_by(f32::total_cmp);
         let nearest_npc = npcs
             .iter()
-            .map(|tf| horizontal_distance(origin, tf.translation))
+            .map(|(tf, kind)| {
+                vehicle_entry_distance(
+                    origin,
+                    tf,
+                    Some(kind.copied().unwrap_or(VehicleKind::Sedan)),
+                )
+            })
             .min_by(f32::total_cmp);
-        prompt_for(PlayerState::OnFoot, nearest_car, nearest_npc, 0.0)
+        (
+            prompt_for(PlayerState::OnFoot, nearest_car, nearest_npc, 0.0),
+            true,
+        )
     } else if let Ok((_, velocity)) = drivers.single() {
         let speed = velocity.map_or(0.0, |v| v.linear.xz().length());
-        prompt_for(PlayerState::Driving, None, None, speed)
+        (prompt_for(PlayerState::Driving, None, None, speed), false)
     } else {
-        None
+        (None, false)
     };
 
     let desired_visibility = if prompt_text.is_some() {
@@ -128,6 +168,16 @@ pub fn interaction_prompt_system(
     if let Some(prompt_text) = prompt_text {
         if text.0 != prompt_text {
             text.0 = prompt_text.to_string();
+        }
+    }
+    let run_visibility = if on_foot {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    if let Ok(mut run_visibility_state) = run_hint.single_mut() {
+        if *run_visibility_state != run_visibility {
+            *run_visibility_state = run_visibility;
         }
     }
 }
@@ -230,6 +280,56 @@ mod tests {
                 MAX_EXIT_SPEED + 0.01
             ),
             None
+        );
+    }
+
+    fn ui_texts(app: &mut App) -> (Option<(String, Visibility)>, Option<(String, Visibility)>) {
+        let world = app.world_mut();
+        let mut prompt_q = world.query_filtered::<(&Text, &Visibility), With<InteractionPrompt>>();
+        let prompt = prompt_q.iter(world).next().map(|(t, v)| (t.0.clone(), *v));
+        let mut run_q = world.query_filtered::<(&Text, &Visibility), With<RunHint>>();
+        let run = run_q.iter(world).next().map(|(t, v)| (t.0.clone(), *v));
+        (prompt, run)
+    }
+
+    #[test]
+    fn run_hint_is_visible_only_on_foot() {
+        let mut app = App::new();
+        app.add_systems(Update, interaction_prompt_system);
+        app.update(); // spawns hidden hint nodes
+        app.update();
+
+        // On foot: the sprint hint shows even with no car nearby.
+        let character = app
+            .world_mut()
+            .spawn((Player, FootCharacter, Transform::from_xyz(0., 0.9, 0.)))
+            .id();
+        app.update();
+        let (prompt, run) = ui_texts(&mut app);
+        assert_eq!(run, Some(("[Shift] Run".to_string(), Visibility::Visible)));
+        assert_eq!(prompt.map(|(_, v)| v), Some(Visibility::Hidden));
+
+        // Near a car both hints are shown as separate nodes.
+        let car_tf = Transform::from_xyz(1.5, 0.47, 0.);
+        app.world_mut().spawn((Car::new(car_tf), car_tf));
+        app.update();
+        let (prompt, run) = ui_texts(&mut app);
+        assert_eq!(
+            prompt,
+            Some(("[F] Enter car".to_string(), Visibility::Visible))
+        );
+        assert_eq!(run, Some(("[Shift] Run".to_string(), Visibility::Visible)));
+
+        // Driving: the sprint hint hides while the exit prompt shows.
+        app.world_mut().entity_mut(character).despawn();
+        let car_tf = Transform::from_xyz(0., 0.47, 0.);
+        app.world_mut().spawn((Car::new(car_tf), car_tf, Player));
+        app.update();
+        let (prompt, run) = ui_texts(&mut app);
+        assert_eq!(run, Some(("[Shift] Run".to_string(), Visibility::Hidden)));
+        assert_eq!(
+            prompt,
+            Some(("[F] Exit car".to_string(), Visibility::Visible))
         );
     }
 }
