@@ -1,28 +1,104 @@
 // 도보 플레이어가 NPC 차를 탈취하면 NPC를 운전 가능한 물리 차량으로 교체하는 시스템
 use bevy::prelude::*;
-use bevy_garage_car::{spawn_car, CarRes, CarWheels};
+use bevy_garage_car::{spawn_car_with_spec, CarRes, CarSpec, CarWheels};
 use bevy_rapier3d::prelude::Velocity;
 
-use crate::{HijackRequest, NpcCar};
+use crate::{spawn_vehicle_visual, HijackRequest, NpcCar, VehicleKind, VehicleModels};
 
-/// Height at which the physical player car body spawns in the open world,
-/// matching `RoadGraph::spawn_transform_near`.
-const CAR_SPAWN_Y: f32 = 0.47;
+/// Extra clearance above the resting body height when a hijacked car spawns,
+/// matching the original 0.47 m spawn for the 0.41 m-resting Sedan (it drops
+/// the last few centimetres onto its wheels).
+const SPAWN_CLEARANCE: f32 = 0.06;
+
+/// Chassis collision half-height for the Sedan, equal to the default race car's
+/// `hh`. Larger kinds scale the collision half-height with `dims().height`
+/// while keeping the same ratio, so the whole collision box is proportional to
+/// the kind's outer size.
+const SEDAN_BODY_HH: f32 = 0.35;
+
+/// Wheel torque per kilogram of body mass: the default car has 1200 N·m for
+/// 1000 kg, and scaling it with mass keeps heavy kinds (Bus, Truck) from having
+/// sluggish starts without making light cars overpowered.
+const TORQUE_PER_KG: f32 = 1.2;
+
+fn wheel_radius(kind: VehicleKind) -> f32 {
+    match kind {
+        VehicleKind::Sedan | VehicleKind::Hatchback => 0.35,
+        VehicleKind::Suv | VehicleKind::Van => 0.4,
+        VehicleKind::Bus | VehicleKind::Truck => 0.5,
+    }
+}
+
+fn wheel_width(kind: VehicleKind) -> f32 {
+    match kind {
+        VehicleKind::Sedan | VehicleKind::Hatchback => 0.34,
+        VehicleKind::Suv => 0.36,
+        VehicleKind::Van => 0.38,
+        VehicleKind::Bus | VehicleKind::Truck => 0.45,
+    }
+}
+
+fn max_speed(kind: VehicleKind) -> f32 {
+    match kind {
+        VehicleKind::Sedan | VehicleKind::Hatchback | VehicleKind::Suv => 45.0,
+        VehicleKind::Van => 38.0,
+        VehicleKind::Truck => 28.0,
+        VehicleKind::Bus => 25.0,
+    }
+}
+
+/// Chassis half-height proportional to the kind's outer height, anchored so
+/// the Sedan keeps the original race-car `hh` (0.35 m).
+fn body_half_height(kind: VehicleKind) -> f32 {
+    SEDAN_BODY_HH * (kind.dims().height / VehicleKind::Sedan.dims().height)
+}
+
+/// Physics spec for a hijacked vehicle of `kind`: body half-extents from
+/// `dims()`, kind-specific wheel size, top speed, and mass-proportional torque.
+fn vehicle_spec(kind: VehicleKind) -> CarSpec {
+    let dims = kind.dims();
+    CarSpec::with_body(
+        dims.width * 0.5,
+        body_half_height(kind),
+        dims.length * 0.5,
+        wheel_radius(kind),
+        wheel_width(kind),
+        max_speed(kind),
+        kind.mass() * TORQUE_PER_KG,
+    )
+}
+
+/// Spawn height for the body origin of a hijacked `kind`: its resting height
+/// above the ground plus the same spawn clearance the Sedan used at 0.47 m.
+fn spawn_height(kind: VehicleKind) -> f32 {
+    vehicle_spec(kind).ground_offset() + SPAWN_CLEARANCE
+}
 
 /// Momentum (linear velocity, m/s) to apply to a freshly hijacked car body and
-/// its wheels on the next frame, once `spawn_car`'s deferred commands have
-/// materialized `CarWheels` on the body.
+/// its wheels on the next frame, once `spawn_car_with_spec`'s deferred
+/// commands have materialized `CarWheels` on the body.
 #[derive(Component)]
 pub struct HijackMomentum(Vec3);
 
-/// Spawn transform for the physical car replacing an NPC car: keeps only the
-/// NPC's yaw (pure rotation around +Y, no pitch or roll) at the NPC's x/z and
-/// the open-world car spawn height.
-pub fn hijack_spawn_transform(npc: &Transform) -> Transform {
+/// Spawn transform for a physical car of `kind` replacing an NPC car: keeps
+/// only the NPC's yaw (pure rotation around +Y, no pitch or roll) at the NPC's
+/// x/z and the height that suits the kind's wheel size.
+pub fn hijack_spawn_transform_for_kind(npc: &Transform, kind: VehicleKind) -> Transform {
     let forward = npc.rotation * Vec3::Z;
     let yaw = forward.x.atan2(forward.z);
-    Transform::from_translation(Vec3::new(npc.translation.x, CAR_SPAWN_Y, npc.translation.z))
-        .with_rotation(Quat::from_rotation_y(yaw))
+    Transform::from_translation(Vec3::new(
+        npc.translation.x,
+        spawn_height(kind),
+        npc.translation.z,
+    ))
+    .with_rotation(Quat::from_rotation_y(yaw))
+}
+
+/// Sedan spawn transform, kept for callers that predate per-kind vehicles.
+/// Equivalent to `hijack_spawn_transform_for_kind(npc, VehicleKind::Sedan)`,
+/// yielding the original 0.47 m spawn height.
+pub fn hijack_spawn_transform(npc: &Transform) -> Transform {
+    hijack_spawn_transform_for_kind(npc, VehicleKind::Sedan)
 }
 
 /// Applies pending momentum to last frame's hijacked cars and clears the marker.
@@ -41,27 +117,34 @@ fn apply_pending_momentum(
     }
 }
 
-/// Replaces each hijacked `NpcCar` with a drivable physical car keeping the
-/// NPC's position, yaw and speed.
+/// Replaces each hijacked `NpcCar` with a drivable physical car of the same
+/// `VehicleKind`, keeping the NPC's position, yaw and speed.
 ///
-/// `spawn_car` is fully deferred (it spawns the body and the four wheels through
-/// `Commands`), so the new wheel entities cannot be queried in the same system
-/// run. Inserting `Velocity` for the body would safely override `spawn_car`'s
-/// `Velocity::zero()` (the later command wins), but the wheel entities are only
-/// known once those commands apply. The car body is therefore tagged with
-/// `HijackMomentum`, and on the next frame's run of this system the body and
-/// its `CarWheels` entities receive the same linear velocity so the car starts
-/// rolling as one unit.
+/// The physical car is built from the kind's dimensions and mass with no body
+/// gltf scene; the kind's own visual is attached with
+/// `spawn_vehicle_visual(..., with_wheels = false)` so the physics wheels
+/// render themselves. `ground_offset` aligns that visual's ground plane with
+/// the wheels' resting contact plane.
 ///
-/// Every `HijackRequest` is consumed. If the `CarRes` scenes are not loaded yet
-/// (only possible if `car_start_system` has not run, which cannot happen in the
-/// open-world schedule), a warning is logged and no physical car is spawned; the
-/// NPC is still despawned and the on-foot character is already gone, so in that
-/// impossible case the player is left without a car.
+/// `spawn_car_with_spec` is fully deferred (it spawns the body and the four
+/// wheels through `Commands`), so the new wheel entities cannot be queried in
+/// the same system run. Inserting `Velocity` for the body would safely
+/// override its `Velocity::zero()` (the later command wins), but the wheel
+/// entities are only known once those commands apply. The car body is therefore
+/// tagged with `HijackMomentum`, and on the next frame's run of this system the
+/// body and its `CarWheels` entities receive the same linear velocity so the
+/// car starts rolling as one unit.
+///
+/// Every `HijackRequest` is consumed. If the `CarRes` wheel scene is not loaded
+/// yet (only possible if `car_start_system` has not run, which cannot happen in
+/// the open-world schedule), a warning is logged and no physical car is spawned;
+/// the NPC is still despawned and the on-foot character is already gone, so in
+/// that impossible case the player is left without a car.
 pub fn hijack_system(
     mut commands: Commands,
     mut requests: MessageReader<HijackRequest>,
     car_res: Res<CarRes>,
+    models: Res<VehicleModels>,
     npcs: Query<(), With<NpcCar>>,
     pending: Query<(Entity, &CarWheels, &HijackMomentum)>,
     mut velocities: Query<&mut Velocity>,
@@ -77,25 +160,43 @@ pub fn hijack_system(
             }
         }
 
-        let (Some(car_scene), Some(wheel_scene)) =
-            (car_res.car_scene.as_ref(), car_res.wheel_scene.as_ref())
-        else {
+        let Some(wheel_scene) = car_res.wheel_scene.as_ref() else {
             // The world crate does not enable bevy's `bevy_log` feature, so the
             // `warn!` macro is unavailable here; report on stderr instead.
             eprintln!(
-                "warning: hijack: CarRes scenes are not loaded; cannot spawn a physical car for the hijacked NPC"
+                "warning: hijack: CarRes wheel scene is not loaded; cannot spawn a physical car for the hijacked NPC"
             );
             continue;
         };
 
-        let transform = hijack_spawn_transform(&request.transform);
+        let kind = request.kind;
+        let spec = vehicle_spec(kind);
+        let ground_offset = spec.ground_offset();
+        let transform = hijack_spawn_transform_for_kind(&request.transform, kind);
         let forward = transform.rotation * Vec3::Z;
-        // Car::new (used by spawn_car) starts with gas = 0, brake = 0 and
-        // steering = 0, so the pedals are neutral without extra work.
-        let car = spawn_car(&mut commands, car_scene, wheel_scene, true, transform);
+        // Car::new (used by spawn_car_with_spec) starts with gas = 0, brake = 0
+        // and steering = 0, so the pedals are neutral without extra work.
+        let car = spawn_car_with_spec(
+            &mut commands,
+            None,
+            wheel_scene,
+            true,
+            transform,
+            spec,
+            kind.mass(),
+        );
         commands
             .entity(car)
-            .insert(HijackMomentum(forward * request.speed));
+            .insert((kind, HijackMomentum(forward * request.speed)));
+        spawn_vehicle_visual(
+            &mut commands,
+            car,
+            &models,
+            kind,
+            kind as usize,
+            ground_offset,
+            false,
+        );
     }
 }
 
@@ -104,6 +205,7 @@ mod tests {
     use super::*;
     use crate::VehicleKind;
     use bevy_garage_car::{Car, Player};
+    use bevy_rapier3d::prelude::{Collider, ColliderMassProperties, ColliderView};
 
     const SPEED: f32 = 12.5;
 
@@ -129,10 +231,42 @@ mod tests {
 
     fn hijack_app(car_res: CarRes) -> App {
         let mut app = App::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let models = VehicleModels::build(&mut meshes, &mut materials);
         app.add_message::<HijackRequest>()
             .insert_resource(car_res)
+            .insert_resource(models)
             .add_systems(Update, hijack_system);
         app
+    }
+
+    fn hijacked_car(app: &mut App, kind: VehicleKind, yaw: f32) -> Entity {
+        let npc_transform = Transform::from_xyz(5., 1.05, -3.)
+            .with_rotation(Quat::from_rotation_y(yaw) * Quat::from_rotation_x(0.25));
+        let npc = app.world_mut().spawn((npc_car(), npc_transform)).id();
+        let _ = app.world_mut().write_message(HijackRequest {
+            npc,
+            transform: npc_transform,
+            speed: SPEED,
+            kind,
+        });
+        app.update();
+        player_cars(app).into_iter().next().expect("hijacked car").0
+    }
+
+    fn collider_half_extents(app: &App, entity: Entity) -> Vec3 {
+        let collider = app
+            .world()
+            .entity(entity)
+            .get::<Collider>()
+            .expect("Collider on the hijacked car");
+        match collider.as_typed_shape() {
+            ColliderView::RoundCuboid(round) => {
+                round.inner_shape().half_extents() + Vec3::splat(round.border_radius())
+            }
+            other => panic!("expected round cuboid collider, got {other:?}"),
+        }
     }
 
     fn player_cars(app: &mut App) -> Vec<(Entity, Transform, [f32; 3])> {
@@ -260,5 +394,160 @@ mod tests {
 
         assert!(app.world().get_entity(npc).is_err());
         assert!(player_cars(&mut app).is_empty());
+    }
+
+    #[test]
+    fn hijack_keeps_kind_mass_collider_and_visual_alignment() {
+        let sedan_dims = VehicleKind::Sedan.dims();
+        let expected_hh_ratio = SEDAN_BODY_HH / sedan_dims.height;
+        let mut spawn_heights = Vec::new();
+
+        for kind in VehicleKind::ALL {
+            let mut app = hijack_app(loaded_car_res());
+            let car = hijacked_car(&mut app, kind, 0.4);
+            let dims = kind.dims();
+            let spec = vehicle_spec(kind);
+            let ground_offset = spec.ground_offset();
+            let y = player_cars(&mut app)[0].1.translation.y;
+            spawn_heights.push((kind, y));
+
+            // The physical car keeps the hijacked kind.
+            assert_eq!(
+                app.world().entity(car).get::<VehicleKind>(),
+                Some(&kind),
+                "{kind:?} VehicleKind"
+            );
+            // No body gltf scene is attached; the kind visual is a child instead.
+            let body = app.world().entity(car);
+            assert!(
+                body.get::<WorldAssetRoot>().is_none(),
+                "{kind:?} body scene"
+            );
+            assert!(
+                body.get::<Visibility>().is_some(),
+                "{kind:?} body Visibility"
+            );
+
+            // Mass follows the kind.
+            let mass = match app
+                .world()
+                .entity(car)
+                .get::<ColliderMassProperties>()
+                .expect("body ColliderMassProperties")
+            {
+                ColliderMassProperties::MassProperties(props) => props.mass,
+                other => panic!("expected MassProperties, got {other:?}"),
+            };
+            assert!(
+                (mass - kind.mass()).abs() < 1e-3,
+                "{kind:?} mass {mass} != {}",
+                kind.mass()
+            );
+
+            // Body half-extents and the collider scale with the kind's dims.
+            assert!((spec.size.hw - dims.width * 0.5).abs() < 1e-5);
+            assert!((spec.size.hl - dims.length * 0.5).abs() < 1e-5);
+            assert!((spec.size.hh / dims.height - expected_hh_ratio).abs() < 1e-5);
+            let extents = collider_half_extents(&app, car);
+            assert!(
+                (extents.x - spec.size.hw).abs() < 1e-4,
+                "{kind:?} collider hw"
+            );
+            assert!(
+                (extents.y - spec.size.hh).abs() < 1e-4,
+                "{kind:?} collider hh"
+            );
+            assert!(
+                (extents.z - spec.size.hl).abs() < 1e-4,
+                "{kind:?} collider hl"
+            );
+
+            // Spawn height is the kind's resting height plus the spawn clearance.
+            assert!(
+                (y - (ground_offset + SPAWN_CLEARANCE)).abs() < 1e-4,
+                "{kind:?} spawn height {y} != {}",
+                ground_offset + SPAWN_CLEARANCE
+            );
+
+            // The kind's visual root sits below the body so the body bottom is
+            // on the ground when the wheels rest on it.
+            let children: Vec<(Entity, Vec3, bool)> = {
+                let world = app.world_mut();
+                let mut query = world.query::<(Entity, &Transform, &ChildOf, &Name)>();
+                query
+                    .iter(world)
+                    .filter(|(_, _, parent, _)| parent.0 == car)
+                    .map(|(entity, tf, _, name)| {
+                        (entity, tf.translation, name.as_str() == "vehicle-visual")
+                    })
+                    .collect()
+            };
+            assert_eq!(children.len(), 1, "{kind:?} one visual root child");
+            let (visual_root, visual_pos, is_visual) = children[0];
+            assert!(is_visual);
+            assert!(
+                (visual_pos.y + ground_offset).abs() < 1e-4,
+                "{kind:?} visual root y {} != -{ground_offset}",
+                visual_pos.y
+            );
+            let body_children: Vec<Vec3> = {
+                let world = app.world_mut();
+                let mut query = world.query::<(&Transform, &ChildOf)>();
+                query
+                    .iter(world)
+                    .filter(|(_, parent)| parent.0 == visual_root)
+                    .map(|(tf, _)| tf.translation)
+                    .collect()
+            };
+            assert_eq!(body_children.len(), 1, "{kind:?} one body mesh child");
+            assert!((body_children[0].y - dims.height * 0.5).abs() < 1e-4);
+
+            // Physics wheels use the kind's wheel size and are scaled to it.
+            let wheels = app
+                .world()
+                .entity(car)
+                .get::<CarWheels>()
+                .expect("CarWheels")
+                .entities;
+            for wheel in wheels {
+                let entity = app.world().entity(wheel);
+                let wheel_data = entity.get::<bevy_garage_car::Wheel>().expect("Wheel");
+                assert!((wheel_data.radius - wheel_radius(kind)).abs() < 1e-5);
+                assert!((wheel_data.width - wheel_width(kind)).abs() < 1e-5);
+                let tf = entity.get::<Transform>().expect("wheel Transform");
+                let expected_scale = Vec3::new(
+                    wheel_radius(kind) * 2.,
+                    wheel_width(kind),
+                    wheel_radius(kind) * 2.,
+                );
+                assert!((tf.scale - expected_scale).length() < 1e-4);
+            }
+        }
+
+        // Larger kinds spawn higher above the ground.
+        let sedan_y = spawn_heights
+            .iter()
+            .find(|(k, _)| *k == VehicleKind::Sedan)
+            .unwrap()
+            .1;
+        let bus_y = spawn_heights
+            .iter()
+            .find(|(k, _)| *k == VehicleKind::Bus)
+            .unwrap()
+            .1;
+        assert_eq!(sedan_y, 0.47, "Sedan keeps the original spawn height");
+        assert!(bus_y > sedan_y);
+    }
+
+    #[test]
+    fn hijack_bus_has_heavy_slow_spec_and_proportional_torque() {
+        let bus = vehicle_spec(VehicleKind::Bus);
+        let sedan = vehicle_spec(VehicleKind::Sedan);
+        assert_eq!(bus.max_speed, 25.0);
+        assert_eq!(vehicle_spec(VehicleKind::Truck).max_speed, 28.0);
+        assert!((sedan.max_speed - 45.0).abs() < 1e-5);
+        assert!((bus.wheel_max_torque / VehicleKind::Bus.mass() - TORQUE_PER_KG).abs() < 1e-4);
+        assert!((sedan.wheel_max_torque / VehicleKind::Sedan.mass() - TORQUE_PER_KG).abs() < 1e-4);
+        assert!(bus.wheel_max_torque > sedan.wheel_max_torque);
     }
 }

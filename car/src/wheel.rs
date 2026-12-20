@@ -46,6 +46,40 @@ pub fn spawn_wheel(
     car_transform: Transform,
     joint: ImpulseJoint,
 ) -> Entity {
+    #[cfg(feature = "graphics")]
+    let entity = spawn_wheel_with_props(
+        cmd,
+        wheel_gl,
+        spec,
+        mount,
+        car_transform,
+        joint,
+        15.,
+        Vec3::ONE * 0.3,
+    );
+    #[cfg(not(feature = "graphics"))]
+    let entity =
+        spawn_wheel_with_props(cmd, spec, mount, car_transform, joint, 15., Vec3::ONE * 0.3);
+    entity
+}
+
+/// Spawns a wheel with an explicit mass and principal inertia (used by cars
+/// whose body mass differs from the default 1000 kg).
+///
+/// The wheel gltf scene is assumed to be unit-sized (1 m diameter, 1 m wide);
+/// the entity transform scales it to `2 * radius` diameter and `width`, so the
+/// rendered wheel matches the physics wheel for any radius.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_wheel_with_props(
+    cmd: &mut Commands,
+    #[cfg(feature = "graphics")] wheel_gl: &Handle<WorldAsset>,
+    spec: &WheelSpec,
+    mount: &WheelMount,
+    car_transform: Transform,
+    joint: ImpulseJoint,
+    mass: f32,
+    principal_inertia: Vec3,
+) -> Entity {
     let wheel = Wheel::new(spec, mount.front, mount.left);
     let diameter = wheel.radius * 2.;
 
@@ -73,8 +107,8 @@ pub fn spawn_wheel(
             ActiveHooks::MODIFY_SOLVER_CONTACTS,
             ColliderMassProperties::MassProperties(MassProperties {
                 local_center_of_mass: Vec3::ZERO,
-                mass: 15.,
-                principal_inertia: Vec3::ONE * 0.3,
+                mass,
+                principal_inertia,
                 ..default()
             }),
             CollisionGroups::new(CAR_TRAINING_GROUP, STATIC_GROUP),
