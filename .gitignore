@@ -21,3 +21,5 @@ dev.db
 data.duckdb
 screenshot.png
 .serena/
+/world_check_boundary_*.png
+/vehicle_showcase_*.png
