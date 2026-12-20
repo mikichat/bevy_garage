@@ -1,5 +1,6 @@
 pub mod asphalt;
 pub mod car_track;
+pub mod city;
 pub mod config;
 pub mod decor;
 pub mod ground;
@@ -36,7 +37,7 @@ pub struct TrackPlugin;
 impl Plugin for TrackPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(TrackConfig::default())
-            .add_plugins(ShadersPlugin)
+            .add_plugins((ShadersPlugin, city::CityPlugin))
             .init_resource::<MaterialHandle>()
             .add_systems(
                 Startup,
