@@ -72,6 +72,26 @@ impl CarSpec {
         }
     }
 
+    /// Overrides the four wheel mounts with an explicit axle layout (local
+    /// metres, forward +Z): left/right wheels at `±half_track`, the front axle
+    /// at `front_z` and the rear axle at `rear_z`. The mount height keeps the
+    /// same ride-height rule as `with_body`, so `ground_offset()` is unchanged.
+    pub fn with_axles(mut self, half_track: f32, front_z: f32, rear_z: f32) -> Self {
+        let y = -self.size.hh + self.wheel_radius - RIDE_HEIGHT;
+        let anchors: [(Vec3, bool, bool); 4] = [
+            (Vec3::new(half_track, y, front_z), true, false), // front right
+            (Vec3::new(-half_track, y, front_z), true, true), // front left
+            (Vec3::new(half_track, y, rear_z), false, false), // rear right
+            (Vec3::new(-half_track, y, rear_z), false, true), // rear left
+        ];
+        self.wheel_mount = anchors.map(|a| WheelMount {
+            anchor: a.0,
+            front: a.1,
+            left: a.2,
+        });
+        self
+    }
+
     /// Height of the body origin above the ground when the car rests on its
     /// wheels: the wheel centre sits `mount.anchor.y` below the origin and the
     /// wheel radius reaches down to the ground.
@@ -160,6 +180,24 @@ mod tests {
             assert_eq!(a.left, b.left);
         }
         assert_eq!(custom.ground_offset(), default.ground_offset());
+    }
+
+    #[test]
+    fn with_axles_places_explicit_front_and_rear_mounts() {
+        let base = CarSpec::with_body(0.9, 0.35, 2.3, 0.33, 0.22, 45., 1560.);
+        let offset = base.ground_offset();
+        let spec = base.with_axles(0.77, 1.40, -1.45);
+        assert_eq!(spec.ground_offset(), offset);
+        let anchors: Vec<(Vec3, bool, bool)> = spec
+            .wheel_mount
+            .iter()
+            .map(|m| (m.anchor, m.front, m.left))
+            .collect();
+        let y = -0.35 + 0.33 - RIDE_HEIGHT;
+        assert_eq!(anchors[0], (Vec3::new(0.77, y, 1.40), true, false));
+        assert_eq!(anchors[1], (Vec3::new(-0.77, y, 1.40), true, true));
+        assert_eq!(anchors[2], (Vec3::new(0.77, y, -1.45), false, false));
+        assert_eq!(anchors[3], (Vec3::new(-0.77, y, -1.45), false, true));
     }
 
     #[test]
