@@ -12,8 +12,10 @@ pub use roads::*;
 pub use streaming::*;
 pub use traffic::*;
 
-/// Intersections per side of the square street grid.
-pub const GRID: usize = 24;
+/// Intersections per side of the square street grid. Odd, so intersection centers
+/// sit on multiples of `BLOCK` and every chunk boundary (a multiple of `CHUNK_SIZE`)
+/// runs through intersections, never through a block or the middle of a road.
+pub const GRID: usize = 25;
 /// Distance between neighbouring intersection centers.
 pub const BLOCK: f32 = 120.;
 /// Half width of the asphalt (one lane per direction plus shoulder).
@@ -167,10 +169,15 @@ impl RoadGraph {
         (min - Vec2::splat(BLOCK), max + Vec2::splat(BLOCK))
     }
 
-    /// Spawn transform for the player car: on the lane leaving the node nearest the
-    /// origin, facing along the lane (car forward is +Z), at the track's spawn height.
+    /// Spawn transform for the player car at the start of the game.
     pub fn player_spawn_transform(&self) -> Transform {
-        let from = self.nearest_node(Vec3::ZERO);
+        self.spawn_transform_near(Vec3::ZERO)
+    }
+
+    /// Spawn transform for a car on the lane leaving the node nearest `p`, facing
+    /// along the lane (car forward is +Z), at the track's spawn height.
+    pub fn spawn_transform_near(&self, p: Vec3) -> Transform {
+        let from = self.nearest_node(p);
         let edge = self.node_edges[from][0];
         let (start, end) = self.lane(edge, from);
         let dir = (end - start).normalize();
@@ -224,7 +231,7 @@ impl Plugin for WorldPlugin {
                     signal_light_system,
                     traffic_spawn_system.after(chunk_streaming_system),
                     traffic_drive_system.after(traffic_spawn_system),
-                    enter_exit_car_system,
+                    enter_exit_car_system.after(bevy_garage_car::CarSet::Input),
                     player_on_foot_system.after(enter_exit_car_system),
                 ),
             );

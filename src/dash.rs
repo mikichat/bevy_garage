@@ -241,7 +241,7 @@ pub fn dash_speed_update_system(
         Query<&mut Text, With<RideDistanceText>>,
         Query<&mut Text, With<LapText>>,
     )>,
-    mut cars: Query<(&Velocity, &CarTrack), With<Player>>,
+    mut cars: Query<(&Velocity, Option<&CarTrack>), With<Player>>,
 ) {
     for (velocity, car_track) in cars.iter_mut() {
         let mps = velocity.linear.length();
@@ -253,6 +253,11 @@ pub fn dash_speed_update_system(
         if let Ok(mut text) = texts.p1().single_mut() {
             text.0 = format!("{:.1}km/h", kmph);
         }
+
+        // Open-world cars have no track progress.
+        let Some(car_track) = car_track else {
+            continue;
+        };
 
         if let Ok(mut text) = texts.p2().single_mut() {
             text.0 = format!("{:.1}m", car_track.track_position);

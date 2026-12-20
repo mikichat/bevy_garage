@@ -67,6 +67,31 @@ pub fn open_world_app(app: &mut App) -> &mut App {
                 spawn_world_car_start_system.after(car_start_system),
             ),
         )
+        .add_systems(Update, respawn_world_car_system)
+}
+
+/// Shift+Space in `input_system` despawns the player car and asks for a new one.
+/// In the open world, put it back on the lane nearest to where it was.
+fn respawn_world_car_system(
+    mut events: MessageReader<SpawnCarOnTrackEvent>,
+    mut cmd: Commands,
+    car_res: Res<CarRes>,
+    graph: Res<bevy_garage_world::RoadGraph>,
+    player: Query<&Transform, With<bevy_garage_car::Player>>,
+    mut last_position: Local<Vec3>,
+) {
+    if let Ok(tf) = player.single() {
+        *last_position = tf.translation;
+    }
+    for _ in events.read() {
+        bevy_garage_car::spawn_car(
+            &mut cmd,
+            car_res.car_scene.as_ref().unwrap(),
+            car_res.wheel_scene.as_ref().unwrap(),
+            true,
+            graph.spawn_transform_near(*last_position),
+        );
+    }
 }
 
 fn spawn_world_car_start_system(
