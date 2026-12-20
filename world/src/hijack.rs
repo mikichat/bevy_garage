@@ -3,7 +3,9 @@ use bevy::prelude::*;
 use bevy_garage_car::{spawn_car_with_spec, CarRes, CarSpec, CarWheels};
 use bevy_rapier3d::prelude::Velocity;
 
-use crate::{spawn_vehicle_visual, HijackRequest, NpcCar, VehicleKind, VehicleModels};
+use crate::{
+    spawn_vehicle_visual, HijackRequest, NpcCar, VehicleColor, VehicleKind, VehicleModels,
+};
 
 /// Extra clearance above the resting body height when a hijacked car spawns,
 /// matching the original 0.47 m spawn for the 0.41 m-resting Sedan (it drops
@@ -187,13 +189,17 @@ pub fn hijack_system(
         );
         commands
             .entity(car)
-            .insert((kind, HijackMomentum(forward * request.speed)));
+            .insert((
+                kind,
+                VehicleColor(request.color_index),
+                HijackMomentum(forward * request.speed),
+            ));
         spawn_vehicle_visual(
             &mut commands,
             car,
             &models,
             kind,
-            kind as usize,
+            request.color_index,
             ground_offset,
             false,
         );
@@ -250,6 +256,7 @@ mod tests {
             transform: npc_transform,
             speed: SPEED,
             kind,
+            color_index: 0,
         });
         app.update();
         player_cars(app).into_iter().next().expect("hijacked car").0
@@ -317,6 +324,7 @@ mod tests {
             transform: npc_transform,
             speed: SPEED,
             kind: VehicleKind::Sedan,
+            color_index: 0,
         });
         app.update();
 
@@ -370,6 +378,7 @@ mod tests {
             transform: Transform::from_xyz(1., 1.05, 2.),
             speed: 0.,
             kind: VehicleKind::Sedan,
+            color_index: 0,
         });
         app.update();
 
@@ -389,6 +398,7 @@ mod tests {
             transform,
             speed: 5.,
             kind: VehicleKind::Sedan,
+            color_index: 0,
         });
         app.update();
 

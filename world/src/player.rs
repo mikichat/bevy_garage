@@ -4,7 +4,9 @@ use bevy_garage_car::{Car, CarWheels, Player, CAR_TRAINING_GROUP, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
 use std::f32::consts::TAU;
 
-use crate::{chunk_of, ChunkMember, HijackRequest, NpcCar, VehicleKind, ENTER_RANGE};
+use crate::{
+    chunk_of, ChunkMember, HijackRequest, NpcCar, VehicleColor, VehicleKind, ENTER_RANGE,
+};
 
 /// Sideways offset of the exit spot from the car center (car local +X is left).
 const EXIT_OFFSET: f32 = 2.5;
@@ -409,7 +411,16 @@ pub fn enter_exit_car_system(
         Option<&ParkedCar>,
         Option<&VehicleKind>,
     )>,
-    npcs: Query<(Entity, &Transform, &NpcCar, Option<&VehicleKind>), Without<Car>>,
+    npcs: Query<
+        (
+            Entity,
+            &Transform,
+            &NpcCar,
+            Option<&VehicleKind>,
+            Option<&VehicleColor>,
+        ),
+        Without<Car>,
+    >,
     mut velocities: Query<&mut Velocity>,
     parked_cars: Query<(Entity, &ParkedCar)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -448,20 +459,21 @@ pub fn enter_exit_car_system(
             .iter()
             .map(|(_, tf, kind, _, _)| (*tf, *kind))
             .collect();
-        let npc_candidates: Vec<(Entity, Transform, f32, VehicleKind)> = npcs
+        let npc_candidates: Vec<(Entity, Transform, f32, VehicleKind, usize)> = npcs
             .iter()
-            .map(|(entity, tf, npc, kind)| {
+            .map(|(entity, tf, npc, kind, color)| {
                 (
                     entity,
                     *tf,
                     npc.speed,
                     kind.copied().unwrap_or(VehicleKind::Sedan),
+                    color.map_or(0, |c| c.0),
                 )
             })
             .collect();
         let npc_entries: Vec<(Transform, Option<VehicleKind>)> = npc_candidates
             .iter()
-            .map(|(_, tf, _, kind)| (*tf, Some(*kind)))
+            .map(|(_, tf, _, kind, _)| (*tf, Some(*kind)))
             .collect();
         let Some(target) = choose_entry(
             character_tf.translation,
@@ -474,12 +486,13 @@ pub fn enter_exit_car_system(
         let index = match target {
             EntryTarget::Car(index) => index,
             EntryTarget::Npc(index) => {
-                let (npc_entity, transform, speed, kind) = npc_candidates[index];
+                let (npc_entity, transform, speed, kind, color_index) = npc_candidates[index];
                 hijack_requests.write(HijackRequest {
                     npc: npc_entity,
                     transform,
                     speed,
                     kind,
+                    color_index,
                 });
                 commands.entity(character_entity).despawn();
                 return;

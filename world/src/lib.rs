@@ -272,7 +272,13 @@ pub struct HijackRequest {
     pub speed: f32,
     /// Body type of the hijacked NPC; the physical car keeps this look and size.
     pub kind: VehicleKind,
+    /// Paint color index of the hijacked NPC (`VehicleColor`), kept by the car.
+    pub color_index: usize,
 }
+
+/// Paint color index (into `VehicleModels`) of an NPC car or a hijacked car.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleColor(pub usize);
 
 pub struct WorldPlugin;
 
