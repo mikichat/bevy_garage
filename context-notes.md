@@ -94,3 +94,4 @@
 - 탈취 차종: 사용자 선택 "겉모양 유지". 버스를 뺏으면 버스 외형·크기·무게의 물리 차량이 된다. 플레이어 원래 스포츠카는 그대로.
 - `VehicleKind`는 `NpcCar` 필드가 아니라 별도 컴포넌트(기존 `NpcCar {..}` 리터럴·테스트를 깨지 않기 위해). 없으면 Sedan으로 취급.
 - 외형 좌표 규약: `spawn_vehicle_visual`이 부모 아래 `(0, -ground_offset, 0)`에 시각 루트를 만들고, 차체는 지면 y=0부터 `dims()` 높이, +Z 전방. NPC는 바퀴까지 그리고, 물리 차량은 물리 바퀴가 따로 렌더되므로 `with_wheels=false`.
+- 워커 (run_5dfca121e738): vk-models ctx_118cf2b0ad36, vk-traffic ctx_e71ff29e7e1c, vk-hijack ctx_1c78875fd871, vk-player ctx_058e7febac4d. Haiku 통합 리뷰는 병합 후.
