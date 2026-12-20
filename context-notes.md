@@ -61,3 +61,11 @@
 - F를 눌렀을 때 물리 차와 NPC 차 중 더 가까운 쪽을 고른다. 범위는 둘 다 `ENTER_RANGE`(4 m, lib.rs로 이동).
 - 안내 문구(prompt.rs)는 탈취를 플레이어가 알아챌 수 있게 하는 최소 UI다. world 크레이트에 `bevy_text`·`bevy_ui` 기능을 추가했다(단독 `cargo test -p bevy_garage_world` 빌드용).
 - 플레이 검증은 사용자 선택에 따라 deskcrew 백그라운드 입력만 쓴다. `--real`은 쓰지 않는다.
+
+## 워커 (run_5dfca121e738)
+
+- hijack-select: ctx_f5bbbb534114
+- hijack-swap: ctx_9799ad946f75
+- hijack-prompt: ctx_fec8898e2c74
+- 리뷰 보류 항목(차단 이슈 없음): 탈취 직후 1프레임 동안 속도 0이라 하차가 허용됨(F가 연속 두 프레임에 눌려야 해서 실사용 영향 작음), `CarRes` 씬이 None이면 플레이어가 사라짐(Startup에서 항상 설정돼 도달 불가), NPC 높이 0.7 → 물리 차 0.47 스냅 문서 불일치, 바퀴 각속도 미설정, `MAX_EXIT_SPEED` 중복. 필요하면 다음 작업에서 정리한다.
+- deskcrew 백그라운드 `key --hold`로는 이동이 확인되지 않았다. 지속 입력이 필요한 플레이 확인(청크 경계 주행, NPC 신호 정지)은 `--real` 허용이나 사용자 직접 플레이가 필요하다.

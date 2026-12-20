@@ -35,10 +35,10 @@
 목표: 도보 상태에서 NPC 차(키네마틱) 옆에서 F를 누르면 그 자리에서 운전 가능한 물리 차량으로 교체해 탄다.
 
 - [x] 공유 뼈대: `HijackRequest` 메시지, `ENTER_RANGE` 공용화, `hijack.rs`·`prompt.rs` 스텁, world에 `bevy_text`·`bevy_ui` 기능
-- [ ] F 입력 대상 선택에 NPC 차 포함: `world/src/player.rs` (워커 hijack-select)
-- [ ] NPC → 물리 차 교체: `world/src/hijack.rs` (워커 hijack-swap)
-- [ ] F 키 안내 문구 UI: `world/src/prompt.rs` (워커 hijack-prompt)
-- [ ] 병합 후 빌드·테스트
-- [ ] 통합 리뷰 (Haiku, 읽기 전용)
-- [ ] deskcrew 백그라운드 입력으로 플레이 확인: 탈취, 청크 경계 주행, 하차·재탑승, NPC 신호 정지 (안 되면 결과만 보고)
-- [ ] 푸시
+- [x] F 입력 대상 선택에 NPC 차 포함: `world/src/player.rs` (워커 hijack-select, ccd2ef9)
+- [x] NPC → 물리 차 교체: `world/src/hijack.rs` (워커 hijack-swap, 2f7ca02, 다음 프레임 속도 이어받기)
+- [x] F 키 안내 문구 UI: `world/src/prompt.rs` (워커 hijack-prompt, 0dccae2)
+- [x] 병합 후 빌드·테스트 (world 58 passed)
+- [x] 통합 리뷰 (Haiku, 차단 이슈 없음: low 2·nit 4)
+- [x] deskcrew 백그라운드 입력 플레이 확인: F 하차·안내 문구(Exit/Enter/Steal) 정상, F 반복 입력 중 탈취 후 차가 속도를 이어받아 교차로까지 이동·재탑승 확인, 패닉 없음. W 유지 입력은 백그라운드에서 이동이 확인되지 않아 청크 경계 주행·NPC 신호 정지는 미확인
+- [x] 푸시
