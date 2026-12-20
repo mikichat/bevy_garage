@@ -27,8 +27,9 @@ use bevy_garage::open_world_app;
 use bevy_garage_camera::CarCameraPlugin;
 use bevy_garage_car::Player;
 use bevy_garage_world::{
-    chunk_of, ActiveChunks, ChunkMember, NpcCar, Pedestrian, RoadGraph, Signal, VehicleKind,
-    CROSSWALK_WIDTH, PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
+    chunk_of, ActiveChunks, ChunkMember, CornerGraph, NpcCar, PedLinkKind, PedWalker, Pedestrian,
+    RoadGraph, Signal, VehicleKind, CROSSWALK_WIDTH, PED_CROSS_SPEED, ROAD_HALF_WIDTH,
+    SIDEWALK_CENTER,
 };
 use bevy_rapier3d::prelude::Velocity;
 
@@ -207,6 +208,33 @@ struct CarTrack {
     turn_was_some: bool,
 }
 
+/// Per-frame NPC state kept for conflict diagnostics.
+struct NpcDiag {
+    entity: Entity,
+    transform: Transform,
+    kind: VehicleKind,
+    speed: f32,
+    cruise: f32,
+    progress: f32,
+    turn: bool,
+    edge: usize,
+    from: usize,
+    next_edge: Option<usize>,
+    signal: Signal,
+}
+
+/// Per-frame pedestrian state kept for conflict diagnostics.
+struct PedDiag {
+    entity: Entity,
+    pos: Vec3,
+    state: &'static str,
+    waiting: bool,
+    link: usize,
+    next: Option<usize>,
+    progress: f32,
+    speed: f32,
+}
+
 struct CheckState {
     last_chunk: Option<IVec2>,
     boundaries: u32,
@@ -302,7 +330,8 @@ fn observe_world(
     players: Query<(&Transform, &Velocity), With<Player>>,
     members: Query<(), With<ChunkMember>>,
     npcs: Query<(Entity, &NpcCar, &Transform, Option<&VehicleKind>)>,
-    peds: Query<(Entity, &Transform), With<Pedestrian>>,
+    peds: Query<(Entity, &Transform, Option<&PedWalker>), With<Pedestrian>>,
+    corner_graph: Option<Res<CornerGraph>>,
     mut state: Local<CheckState>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -377,7 +406,7 @@ fn observe_world(
 
     // NPC stop and red-run checks.
     let mut live: HashSet<Entity> = HashSet::new();
-    let mut npc_positions: Vec<(Entity, Vec3, Quat, VehicleKind)> = Vec::new();
+    let mut npc_positions: Vec<NpcDiag> = Vec::new();
     for (entity, car, npc_tf, kind) in &npcs {
         let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
         let half_length = kind.dims().half_length();
@@ -385,9 +414,21 @@ fn observe_world(
         if state.seen_npcs.insert(entity) {
             *state.spawned_kinds.entry(kind).or_insert(0) += 1;
         }
-        npc_positions.push((entity, npc_tf.translation, npc_tf.rotation, kind));
         let to_node = graph.other(car.edge, car.from);
         let axis = graph.edges[car.edge].axis;
+        npc_positions.push(NpcDiag {
+            entity,
+            transform: *npc_tf,
+            kind,
+            speed: car.speed,
+            cruise: car.cruise,
+            progress: car.progress,
+            turn: car.turn.is_some(),
+            edge: car.edge,
+            from: car.from,
+            next_edge: car.next_edge,
+            signal: graph.signal(to_node, axis, t),
+        });
         let mut stop_signal: Option<Signal> = None;
         let mut red_run = false;
         {
@@ -446,10 +487,31 @@ fn observe_world(
     state.tracks.retain(|entity, _| live.contains(entity));
 
     // Pedestrian metrics: crosswalk entries and illegal starts.
-    let mut ped_positions: Vec<(Entity, Vec3)> = Vec::new();
-    for (entity, ped_tf) in &peds {
+    let mut ped_positions: Vec<PedDiag> = Vec::new();
+    for (entity, ped_tf, walker) in &peds {
         let pos = ped_tf.translation;
-        ped_positions.push((entity, pos));
+        let state_label = match walker {
+            Some(w) if w.waiting => "waiting",
+            Some(w) => match corner_graph
+                .as_ref()
+                .and_then(|cg| cg.links.get(w.link))
+                .map(|link| link.kind)
+            {
+                Some(PedLinkKind::Crossing { .. }) => "crossing",
+                _ => "sidewalk",
+            },
+            None => "unknown",
+        };
+        ped_positions.push(PedDiag {
+            entity,
+            pos,
+            state: state_label,
+            waiting: walker.is_some_and(|w| w.waiting),
+            link: walker.map_or(usize::MAX, |w| w.link),
+            next: walker.and_then(|w| w.next),
+            progress: walker.map_or(0.0, |w| w.progress),
+            speed: walker.map_or(0.0, |w| w.speed),
+        });
         let crosswalk = crosswalk_at(&graph, pos);
         let previous = state.ped_crosswalk.insert(entity, crosswalk).flatten();
         if let Some((node, edge)) = crosswalk {
@@ -487,7 +549,7 @@ fn observe_world(
             state.ped_green_counted.remove(&entity);
         }
     }
-    let live_peds: HashSet<Entity> = ped_positions.iter().map(|(e, _)| *e).collect();
+    let live_peds: HashSet<Entity> = ped_positions.iter().map(|p| p.entity).collect();
     state.ped_crosswalk.retain(|e, _| live_peds.contains(e));
     state.ped_green_counted.retain(|e| live_peds.contains(e));
     if t >= PED_AVG_START_TIME {
@@ -498,19 +560,58 @@ fn observe_world(
     // NPC/pedestrian proximity: count each pair entering conflict distance
     // once, not every frame it stays close.
     let mut near_pairs: HashSet<(Entity, Entity)> = HashSet::new();
-    for &(npc_entity, npc_pos, npc_rot, kind) in &npc_positions {
-        for &(ped_entity, ped_pos) in &ped_positions {
-            if npc_ped_conflict(npc_pos, npc_rot, kind, ped_pos) {
-                near_pairs.insert((npc_entity, ped_entity));
+    for npc in &npc_positions {
+        for ped in &ped_positions {
+            if npc_ped_conflict(
+                npc.transform.translation,
+                npc.transform.rotation,
+                npc.kind,
+                ped.pos,
+            ) {
+                near_pairs.insert((npc.entity, ped.entity));
             }
         }
     }
     for &(npc_entity, ped_entity) in &near_pairs {
         if !state.conflict_pairs.contains(&(npc_entity, ped_entity)) {
             state.npc_ped_conflicts += 1;
+            let Some(npc) = npc_positions.iter().find(|n| n.entity == npc_entity) else {
+                continue;
+            };
+            let Some(ped) = ped_positions.iter().find(|p| p.entity == ped_entity) else {
+                continue;
+            };
+            let rel = ped.pos - npc.transform.translation;
+            let local = npc.transform.rotation.inverse() * Vec3::new(rel.x, 0.0, rel.z);
+            let dims = npc.kind.dims();
             println!(
-                "NPC_PED_CONFLICT t={:.2} npc={:?} ped={:?}",
-                t, npc_entity, ped_entity
+                "NPC_PED_CONFLICT t={:.2} npc={:?} ped={:?} kind={} speed={:.2} cruise={:.2} progress={:.2} turn={} edge={} from={} next_edge={:?} signal={:?} npc_pos=({:.2},{:.2}) ped_pos=({:.2},{:.2}) ped_state={} ped_waiting={} ped_link={} ped_next={:?} ped_progress={:.2} ped_speed={:.2} local=({:.2},{:.2}) half=({:.2},{:.2})",
+                t,
+                npc_entity,
+                ped_entity,
+                kind_label(npc.kind),
+                npc.speed,
+                npc.cruise,
+                npc.progress,
+                npc.turn,
+                npc.edge,
+                npc.from,
+                npc.next_edge,
+                npc.signal,
+                npc.transform.translation.x,
+                npc.transform.translation.z,
+                ped.pos.x,
+                ped.pos.z,
+                ped.state,
+                ped.waiting,
+                ped.link,
+                ped.next,
+                ped.progress,
+                ped.speed,
+                local.x,
+                local.z,
+                dims.width * 0.5,
+                dims.half_length(),
             );
         }
     }
