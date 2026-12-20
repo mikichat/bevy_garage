@@ -10,3 +10,12 @@
 - 워커 3개가 파일 하나씩만 수정해 병합 충돌을 없앤다. 시스템 이름은 `mod.rs`에 고정했고 워커는 시그니처(파라미터)만 바꾼다.
 - 통합 리뷰 워커(Haiku)는 세 구현 결과가 있어야 하므로 병합 후 시작한다.
 - 워커는 의존성 재빌드를 피하려고 `CARGO_TARGET_DIR=C:/Users/cmy/bevy_garage/target`을 공유한다. 동시 빌드는 cargo 잠금으로 직렬화된다.
+
+## 워커 (run_5dfca121e738)
+
+- city-buildings: ctx_7aaa8b015eb0
+- city-traffic-lights: ctx_374c6599d6fc
+- city-pedestrians: ctx_8d9b6d11e037
+- 신호등 배치 검사: 스펙의 `is_clear(p, 1., SIDEWALK_INNER)`는 9.5 m 지점 기둥을 전부 거부하는 스펙 오류였다. 워커가 `is_clear(p, 1., SIDEWALK_INNER - 1.)`(9 m 기준)로 바꿨고 타당하다.
+- 리뷰 반영 범위: 우측 신호등 반사 행렬(det -1) 버그와 보행자 매 프레임 `is_clear`(fps 116→86 추정 원인)만 수정한다. `WALL_OFFSET` 리터럴 중복, 빌딩 죽은 분기, `distance_to_track` 제곱거리 최적화(시작 1회)는 범위 밖 정리라 보류한다.
+- 성능: 도시 추가 후 debug fps 약 116 → 86, 보행자 매 프레임 검사 제거 후 약 93. 남은 비용은 엔티티 수(빌딩·지붕 1278, 보행자 약 1500)와 신호등 PointLight 25개로 추정한다.
