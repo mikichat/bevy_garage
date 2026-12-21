@@ -280,12 +280,18 @@ pub struct HijackRequest {
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VehicleColor(pub usize);
 
+/// Seconds added to the local clock when evaluating traffic signals. 0 in single
+/// player; the network client sets it so every player sees the same lights.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct SignalClockOffset(pub f64);
+
 pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(RoadGraph::grid(GRID, BLOCK))
             .init_resource::<ActiveChunks>()
+            .init_resource::<SignalClockOffset>()
             .add_message::<ChunkLoaded>()
             .add_message::<ChunkUnloaded>()
             .add_message::<HijackRequest>()

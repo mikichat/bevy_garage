@@ -1,0 +1,9 @@
+[package]
+name = "bevy_garage_server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bevy_garage_net = { workspace = true }
+renet = { workspace = true }
+renet_netcode = { workspace = true }

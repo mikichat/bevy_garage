@@ -93,3 +93,14 @@
 - [x] clippy 오류(vehicle.rs:493 오탐)·경고 정리·`dbg!` 제거 (워커 p6-clippy, MCode, 0d93f9b)
 - [x] 병합 후 남은 clippy 경고 정리(p6-clippy 5132896): `cargo clippy --workspace --all-targets` 경고 0. cfg 기능 플래그는 빈 feature 대신 `[lints.rust] check-cfg`로 선언(지휘자)
 - [x] 병합·테스트 126개(world 105, track 10, car 6, camera 5)·`open_world_check` PASS·성능 전후 수치 확인·푸시
+
+# 오픈월드 7차: 멀티플레이 서버
+
+목표: 여러 명이 같은 도시에 접속해 서로의 차·캐릭터를 본다. 전용 서버(`cargo run -p bevy_garage_server`)와 접속용 클라이언트를 만든다.
+
+- [x] 공유 뼈대: `net/`(프로토콜), `server/`·`net_client/` 자리표시, `SignalClockOffset` (지휘자)
+- [ ] 전용 서버: 접속·상태 검증·스냅샷 방송: `server/` (워커 mp-server, MCode)
+- [ ] 게임 클라이언트 접속·원격 플레이어 표시: `net_client/`, `examples/open_world.rs` (워커 mp-client, MCode)
+- [ ] 신호등 시계를 서버 시간에 맞춤: `world/src/{roads,traffic,pedestrian}.rs` (워커 mp-clock, Haiku)
+- [ ] 병합 후 봇 클라이언트·UDP 종단 테스트·README (MCode), 보안·정확성 리뷰 (Haiku)
+- [ ] 최종 검증: 테스트, clippy 경고 0, 서버 1개 + 게임 창 2개 실행 확인, 푸시

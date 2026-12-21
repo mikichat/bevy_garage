@@ -1,0 +1,9 @@
+[package]
+name = "bevy_garage_net"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+postcard = { version = "1", features = ["use-std"] }
+renet = { workspace = true }
+serde = { version = "1", features = ["derive"] }

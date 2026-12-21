@@ -23,6 +23,9 @@ members = [
     # "db_client",
     # "ios",
     "track-convert",
+    "net",
+    "net_client",
+    "server",
     # "overture_maps",
     # "renet",
 ]
@@ -75,6 +78,8 @@ bevy_garage_camera = { path = "./camera" }
 bevy_garage_car = { path = "./car", default-features = false }
 # bevy_garage_dsp = { path = "./dsp" }
 bevy_garage_light = { path = "./light" }
+bevy_garage_net = { path = "./net" }
+bevy_garage_net_client = { path = "./net_client" }
 # bevy_garage_nn = { path = "./nn" }
 bevy_garage_track = { path = "./track" }
 bevy_garage_world = { path = "./world" }
@@ -93,6 +98,8 @@ cfg-if = "1.0.5"
 #     "sqlite-create-many",
 # ] }
 rand = "0.10"
+renet = { version = "2.0.1", default-features = false }
+renet_netcode = "2.0.1"
 # serde = { version = "1", features = ["derive"] }  # used by disabled nn/api/db_client/renet
 # serde_json = "1"                                   # used by disabled nn/api
 # tokio = { version = "1", features = ["full"] }      # used by disabled nn/api/db_client/trainer
@@ -138,3 +145,7 @@ bevy_garage_world = { workspace = true }
 bevy_rapier3d = { workspace = true, features = ["debug-render-3d", "to-bevy-mesh"] }
 uuid = { workspace = true }
 # virtual_joystick = { version = "2.2.0", optional = true }
+
+# UDP sockets are not available in the browser build.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy_garage_net_client = { workspace = true }

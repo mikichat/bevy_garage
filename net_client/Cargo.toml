@@ -1,0 +1,13 @@
+[package]
+name = "bevy_garage_net_client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+bevy = { workspace = true, default-features = false }
+bevy_garage_car = { workspace = true, features = ["graphics"] }
+bevy_garage_net = { workspace = true }
+bevy_garage_world = { workspace = true }
+bevy_rapier3d = { workspace = true }
+renet = { workspace = true }
+renet_netcode = { workspace = true }
