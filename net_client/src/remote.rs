@@ -311,7 +311,7 @@ fn attach_race_car_visual(commands: &mut Commands, root: Entity, car_res: Option
     let diameter = spec.wheel_radius * 2.;
     for mount in &spec.wheel_mount {
         let transform = Transform::from_translation(mount.anchor)
-            .with_rotation(Quat::from_axis_angle(Vec3::Y, std::f32::consts::PI))
+            .with_rotation(remote_wheel_rotation(mount.left))
             .with_scale(Vec3::new(diameter, spec.wheel_width, diameter));
         commands.spawn((
             Name::new("remote-wheel"),
@@ -321,6 +321,18 @@ fn attach_race_car_visual(commands: &mut Commands, root: Entity, car_res: Option
             ChildOf(root),
         ));
     }
+}
+
+/// Rotation that puts a remote wheel's local Y axle along the car's X axis,
+/// mirroring the joint axes in `car/src/joint.rs`: the left wheel's -Y and the
+/// right wheel's +Y both point along car +X (the wheel mesh spins around Y).
+fn remote_wheel_rotation(is_left: bool) -> Quat {
+    let align = if is_left {
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+    } else {
+        Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2)
+    };
+    align * Quat::from_axis_angle(Vec3::Y, std::f32::consts::PI)
 }
 
 /// Height of a kind's visual parent origin above the ground, matching the

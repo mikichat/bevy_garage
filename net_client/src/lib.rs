@@ -251,6 +251,7 @@ fn cleanup_disconnected(
 fn net_message_system(
     mut commands: Commands,
     time: Res<Time>,
+    config: Res<NetConfig>,
     mut inbox: ResMut<NetInbox>,
     mut session: ResMut<NetSession>,
     mut clock_sync: ResMut<ClockSync>,
@@ -275,6 +276,7 @@ fn net_message_system(
                 slot,
                 world_time,
             } => {
+                println!("{}", welcome_line(config.server, slot));
                 session.my_id = Some(id);
                 if let Some(entry) = remotes.map.remove(&id) {
                     despawn_remote(&mut commands, entry.entity);
@@ -319,6 +321,10 @@ fn net_message_system(
             }
         }
     }
+}
+
+fn welcome_line(server: SocketAddr, slot: u8) -> String {
+    format!("net_client: connected to {server} (slot {slot})")
 }
 
 /// Returns whether `tick` is newer than the last accepted snapshot tick.
@@ -509,6 +515,14 @@ mod tests {
     }
 
     #[test]
+    fn welcome_line_mentions_server_and_slot() {
+        let line = welcome_line("127.0.0.1:5000".parse().unwrap(), 3);
+        assert!(line.contains("127.0.0.1:5000"));
+        assert!(line.contains("slot 3"));
+        assert!(!line.contains('\n'));
+    }
+
+    #[test]
     fn snapshot_ticks_must_strictly_increase() {
         let mut last = None;
         assert!(accept_tick(&mut last, 0));
@@ -665,6 +679,10 @@ mod tests {
             },
         );
         app.insert_resource(models)
+            .insert_resource(NetConfig {
+                server: "127.0.0.1:5000".parse().expect("test server address"),
+                name: "tester".to_string(),
+            })
             .insert_resource(CarRes {
                 car_scene: Some(Handle::default()),
                 wheel_scene: Some(Handle::default()),
@@ -755,6 +773,41 @@ mod tests {
                 .get::<bevy_rapier3d::prelude::Collider>()
                 .is_none());
         }
+    }
+
+    #[test]
+    fn remote_race_car_wheels_align_their_axle_with_car_x_axis() {
+        let mut app = remote_test_app();
+        push_snapshot(&mut app, 1, 10.0, vec![(2, remote_state(5.0, Body::RaceCar))]);
+        let race = app.world().resource::<RemotePlayers>().map[&2].entity;
+        let mut query = app.world_mut().query::<(&Transform, &ChildOf)>();
+        let world = app.world();
+        let wheels: Vec<(Transform, bool)> = query
+            .iter(world)
+            .filter(|(_, child)| child.parent() == race)
+            .map(|(transform, _)| (*transform, transform.translation.x < 0.0))
+            .collect();
+        assert_eq!(wheels.len(), 4);
+        let mut left = 0;
+        let mut right = 0;
+        for (transform, is_left) in &wheels {
+            // joint.rs aligns the left wheel's -Y and the right wheel's +Y with car +X.
+            let joint_axis = if *is_left { -Vec3::Y } else { Vec3::Y };
+            let aligned = transform.rotation * joint_axis;
+            assert!(
+                aligned.abs_diff_eq(Vec3::X, 1e-4),
+                "left={is_left} wheel axis {aligned:?} is not along car X"
+            );
+            let local_y = transform.rotation * Vec3::Y;
+            assert!((local_y.x.abs() - 1.0).abs() < 1e-4, "local Y not along X: {local_y:?}");
+            assert!(local_y.y.abs() < 1e-4 && local_y.z.abs() < 1e-4);
+            if *is_left {
+                left += 1;
+            } else {
+                right += 1;
+            }
+        }
+        assert_eq!((left, right), (2, 2));
     }
 
     #[test]
