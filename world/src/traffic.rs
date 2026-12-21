@@ -8,8 +8,8 @@ use std::collections::HashSet;
 
 use crate::{
     chunk_of, spawn_vehicle_visual, ActiveChunks, CornerGraph, PedLinkKind, PedWalker, Pedestrian,
-    RoadGraph, Signal, VehicleColor, VehicleKind, VehicleModels, CROSSWALK_WIDTH, LANE_LENGTH,
-    ROAD_HALF_WIDTH, SIDEWALK_CENTER,
+    RoadGraph, Signal, SignalClockOffset, VehicleColor, VehicleKind, VehicleModels,
+    CROSSWALK_WIDTH, LANE_LENGTH, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
 };
 
 /// Upper bound on simultaneously live NPC cars.
@@ -1129,8 +1129,10 @@ type TrafficObstaclesQuery<'w, 's> = Query<
     ),
 >;
 
+#[allow(clippy::too_many_arguments)]
 pub fn traffic_drive_system(
     time: Res<Time>,
+    clock: Res<SignalClockOffset>,
     graph: Res<RoadGraph>,
     corner_graph: Option<Res<CornerGraph>>,
     mut npcs: Query<(Entity, &mut NpcCar, &mut Transform, Option<&VehicleKind>), With<NpcCar>>,
@@ -1142,7 +1144,7 @@ pub fn traffic_drive_system(
     if dt <= 0.0 || npcs.is_empty() {
         return;
     }
-    let now = time.elapsed_secs();
+    let now = clock.signal_time(time.elapsed_secs_f64());
     let rng = rng.get_or_insert_with(|| StdRng::seed_from_u64(DRIVE_SEED));
     let crosswalk_graph: Option<&CornerGraph> = corner_graph.as_deref();
     // Player in a car or on foot, plus every physical car including parked ones.

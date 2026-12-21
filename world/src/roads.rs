@@ -1,8 +1,8 @@
 // 지면·청크별 도로/인도/빌딩/신호등 메시를 생성하고 신호등 색을 갱신하는 시스템
 use crate::{
-    chunk_bounds, chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal, BLOCK,
-    CROSSWALK_WIDTH, GRID, LANE_LENGTH, LANE_OFFSET, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
-    SIDEWALK_WIDTH, STOP_LINE_OFFSET,
+    chunk_bounds, chunk_of, ChunkLoaded, ChunkMember, RoadAxis, RoadGraph, Signal,
+    SignalClockOffset, BLOCK, CROSSWALK_WIDTH, GRID, LANE_LENGTH, LANE_OFFSET, ROAD_HALF_WIDTH,
+    SIDEWALK_CENTER, SIDEWALK_WIDTH, STOP_LINE_OFFSET,
 };
 use bevy::asset::RenderAssetUsages;
 use bevy::light::NotShadowCaster;
@@ -1092,6 +1092,7 @@ pub fn spawn_chunk_system(
 /// Updates signal light visuals from `RoadGraph::signal`.
 pub fn signal_light_system(
     time: Res<Time>,
+    clock: Res<SignalClockOffset>,
     graph: Res<RoadGraph>,
     assets: Option<Res<WorldAssets>>,
     mut lamps: Query<(&SignalLamp, &mut MeshMaterial3d<StandardMaterial>)>,
@@ -1099,7 +1100,7 @@ pub fn signal_light_system(
     let Some(assets) = assets else {
         return;
     };
-    let t = time.elapsed_secs();
+    let t = clock.signal_time(time.elapsed_secs_f64());
     for (lamp, mut material) in &mut lamps {
         let signal = graph.signal(lamp.node, lamp.axis, t);
         let wanted = assets.signal_material(signal);

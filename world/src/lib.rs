@@ -285,6 +285,14 @@ pub struct VehicleColor(pub usize);
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct SignalClockOffset(pub f64);
 
+impl SignalClockOffset {
+    /// Signal time in `[0, SIGNAL_CYCLE)` for a local elapsed time in seconds. The
+    /// offset is added and reduced modulo the cycle in f64, then narrowed to f32.
+    pub fn signal_time(&self, local_elapsed: f64) -> f32 {
+        (local_elapsed + self.0).rem_euclid(f64::from(SIGNAL_CYCLE)) as f32
+    }
+}
+
 pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
@@ -396,5 +404,53 @@ mod tests {
         let (min, max) = chunk_bounds(IVec2::new(-1, 1));
         assert_eq!(min, Vec2::new(-CHUNK_SIZE, CHUNK_SIZE));
         assert_eq!(max, Vec2::new(0., 2. * CHUNK_SIZE));
+    }
+
+    #[test]
+    fn zero_signal_offset_keeps_local_signals() {
+        let g = RoadGraph::grid(4, BLOCK);
+        let offset = SignalClockOffset::default();
+        let mut t = 0.0f32;
+        while t < SIGNAL_CYCLE {
+            for node in 0..g.nodes.len() {
+                for axis in [RoadAxis::X, RoadAxis::Z] {
+                    assert_eq!(
+                        g.signal(node, axis, offset.signal_time(f64::from(t))),
+                        g.signal(node, axis, t),
+                        "node {node} t {t}"
+                    );
+                }
+            }
+            t += 0.25;
+        }
+    }
+
+    #[test]
+    fn signal_offset_aligns_clients_with_different_local_clocks() {
+        let g = RoadGraph::grid(4, BLOCK);
+        // Shared server time; each client's local clock started at a different moment.
+        let server_time = 1_000_037.25;
+        let (local_a, local_b) = (1_000.25, 4_321.75);
+        let offset_a = SignalClockOffset(server_time - local_a);
+        let offset_b = SignalClockOffset(server_time - local_b);
+        assert_ne!(
+            SignalClockOffset::default().signal_time(local_a),
+            SignalClockOffset::default().signal_time(local_b)
+        );
+        for step in 0..400 {
+            let dt = f64::from(step) * 0.25;
+            let a = offset_a.signal_time(local_a + dt);
+            let b = offset_b.signal_time(local_b + dt);
+            assert_eq!(a, b, "step {step}");
+            for node in 0..g.nodes.len() {
+                for axis in [RoadAxis::X, RoadAxis::Z] {
+                    assert_eq!(
+                        g.signal(node, axis, a),
+                        g.signal(node, axis, b),
+                        "node {node} step {step}"
+                    );
+                }
+            }
+        }
     }
 }
