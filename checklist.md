@@ -103,7 +103,8 @@
 - [x] 게임 클라이언트 접속·원격 플레이어 표시: `net_client/`, `examples/open_world.rs` (워커 mp-client, MCode, afa125d)
 - [x] 실행 확인에서 나온 수정: 원격 레이스카 바퀴 자세, 시작 위치 이동 부작용 확인, 접속 성공 표시 (워커 mp-client, 43e67e5)
 - [x] 게임 창 2개 확인: 상대 차·도보 캐릭터 위치, 신호등 3회 비교 일치
-- [ ] 봇을 플레이어 출발 도로로 옮기고 차종별 원격 표시 확인 (워커 mp-server)
+- [x] 봇을 플레이어 출발 도로로 옮기고 차종별 원격 표시 확인 (워커 mp-server, 52b57fc)
+- [ ] 시작 위치 이동이 간헐적으로 무시되어 두 차가 겹치는 문제, 의존성 경고 (워커 mp-client)
 - [x] 신호등 시계를 서버 시간에 맞춤: `world/src/{roads,traffic,pedestrian}.rs` (워커 mp-clock, Haiku, ef3f7b9, world 테스트 107개 통과)
 - [x] 봇 클라이언트·UDP 테스트·README (워커 mp-server, a70344c·57b9a76): 봇 16개 20초, 각 596 스냅샷(약 30 Hz), 시계 오차 약 0.005%
 - [x] 서버 보안·정확성 리뷰 (Haiku, 11건: high 3, medium 4, low 4)
