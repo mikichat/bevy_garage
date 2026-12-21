@@ -61,10 +61,14 @@ fn run(config: ServerConfig) -> ExitCode {
     };
 
     println!("listening on {}", server.local_addr());
-    let dt = Duration::from_nanos(1_000_000_000 / u64::from(TICK_HZ));
+    let tick = Duration::from_secs_f64(1.0 / f64::from(TICK_HZ));
+    let mut last_tick = Instant::now();
+    let mut next_tick = last_tick + tick;
     loop {
-        let started = Instant::now();
-        if let Err(err) = server.tick(dt) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(last_tick);
+        last_tick = now;
+        if let Err(err) = server.tick(elapsed) {
             eprintln!("tick error: {err}");
         }
         for activity in server.take_activity() {
@@ -73,8 +77,15 @@ fn run(config: ServerConfig) -> ExitCode {
                 Activity::Left { id } => println!("left id={id}"),
             }
         }
-        if let Some(remaining) = dt.checked_sub(started.elapsed()) {
-            thread::sleep(remaining);
+        let now = Instant::now();
+        if now < next_tick {
+            thread::sleep(next_tick - now);
+        }
+        let after_sleep = Instant::now();
+        next_tick += tick;
+        if next_tick <= after_sleep {
+            // Skip missed ticks after a long stall instead of bursting them.
+            next_tick = after_sleep + tick;
         }
     }
 }
