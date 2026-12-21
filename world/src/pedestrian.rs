@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{
-    chunk_of, ActiveChunks, NpcCar, Pedestrian, RoadAxis, RoadGraph, VehicleKind,
-    CROSSWALK_WIDTH, PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
+    chunk_of, ActiveChunks, NpcCar, Pedestrian, RoadAxis, RoadGraph, SignalClockOffset,
+    VehicleKind, CROSSWALK_WIDTH, PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
 };
 
 /// Pedestrians targeted per active chunk.
@@ -903,6 +903,7 @@ type PedestrianPlayerCarsQuery<'w, 's> = Query<
 pub fn pedestrian_walk_system(
     mut commands: Commands,
     time: Res<Time>,
+    clock: Res<SignalClockOffset>,
     roads: Res<RoadGraph>,
     corner_graph: Option<Res<CornerGraph>>,
     mut peds: PedestrianWalkPedsQuery,
@@ -920,7 +921,7 @@ pub fn pedestrian_walk_system(
     let Some(cg) = corner_graph else {
         return;
     };
-    let now = time.elapsed_secs();
+    let now = clock.signal_time(time.elapsed_secs_f64());
     let rng = rng.get_or_insert_with(|| StdRng::seed_from_u64(WALK_SEED));
 
     // Only moving player-driven cars (including hijacked ones) can hit anyone.
@@ -1426,6 +1427,7 @@ mod tests {
             walker,
             PedLegs { left, right },
         ));
+        app.init_resource::<SignalClockOffset>();
         app.add_systems(Update, pedestrian_walk_system);
         app.world_mut()
             .resource_mut::<Time<()>>()
@@ -1569,6 +1571,7 @@ mod tests {
         }
 
         // Walk for a while: pedestrians move and swing their legs.
+        app.init_resource::<SignalClockOffset>();
         app.add_systems(
             Update,
             pedestrian_walk_system.after(pedestrian_spawn_system),
@@ -1665,6 +1668,7 @@ mod tests {
             car.insert(kind);
         }
         let car = car.id();
+        app.init_resource::<SignalClockOffset>();
         app.add_systems(Update, pedestrian_walk_system);
         (app, ped, car)
     }
