@@ -1,5 +1,27 @@
 // 오픈월드 멀티플레이 전용 서버: 접속 관리, 상태 검증, 스냅샷 방송
-use std::{error::Error, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    error::Error,
+    net::{SocketAddr, UdpSocket},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use bevy_garage_net::{
+    connection_config, decode, encode, Body, ClientMessage, PlayerId, PlayerState, ServerMessage,
+    MAX_NAME_CHARS, PROTOCOL_ID, RELIABLE, TICK_HZ, UNRELIABLE, VEHICLE_KINDS,
+};
+use renet::{ClientId, RenetServer, ServerEvent};
+use renet_netcode::{NetcodeServerTransport, ServerAuthentication, ServerConfig as NetcodeConfig};
+
+pub const MAX_PLAYERS: usize = 64;
+const MAX_BAD_MESSAGES: u32 = 100;
+const MAX_MESSAGES_PER_CLIENT_PER_TICK: usize = 32;
+const MAX_SPEED_MPS: f32 = 120.0;
+const MOVE_MARGIN_M: f32 = 10.0;
+const WORLD_LIMIT_XZ: f32 = 1700.0;
+const WORLD_MIN_Y: f32 = -50.0;
+const WORLD_MAX_Y: f32 = 200.0;
+const QUAT_NORM_TOLERANCE: f32 = 0.05;
 
 pub struct ServerConfig {
     /// Port 0 picks a free port; read it back with `GameServer::local_addr`.
@@ -7,24 +29,894 @@ pub struct ServerConfig {
     pub max_players: usize,
 }
 
-pub struct GameServer {}
+/// Entry/exit notices for the binary to print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Activity {
+    Joined { id: PlayerId, slot: u8, name: String },
+    Left { id: PlayerId },
+}
+
+pub struct GameServer {
+    renet: RenetServer,
+    transport: NetcodeServerTransport,
+    local_addr: SocketAddr,
+    world_time: Duration,
+    snapshot_timer: f64,
+    snapshot_tick: u32,
+    clients: HashMap<ClientId, Client>,
+    activity: Vec<Activity>,
+}
+
+struct Client {
+    player: Option<Player>,
+    bad_messages: u32,
+}
+
+struct Player {
+    id: PlayerId,
+    name: String,
+    slot: u8,
+    last_seq: Option<u32>,
+    last_state: Option<PlayerState>,
+    last_state_time: Duration,
+}
 
 impl GameServer {
-    pub fn new(_config: ServerConfig) -> Result<Self, Box<dyn Error>> {
-        todo!("mp-server")
+    pub fn new(config: ServerConfig) -> Result<Self, Box<dyn Error>> {
+        if config.max_players == 0 || config.max_players > MAX_PLAYERS {
+            return Err(format!("max_players must be in 1..={MAX_PLAYERS}").into());
+        }
+
+        let socket = UdpSocket::bind(config.bind)?;
+        let local_addr = socket.local_addr()?;
+        let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+        let netcode_config = NetcodeConfig {
+            current_time,
+            max_clients: config.max_players,
+            protocol_id: PROTOCOL_ID,
+            public_addresses: vec![local_addr],
+            authentication: ServerAuthentication::Unsecure,
+        };
+        let transport = NetcodeServerTransport::new(netcode_config, socket)?;
+        let renet = RenetServer::new(connection_config());
+
+        Ok(Self {
+            renet,
+            transport,
+            local_addr,
+            world_time: Duration::ZERO,
+            snapshot_timer: 0.0,
+            snapshot_tick: 0,
+            clients: HashMap::new(),
+            activity: Vec::new(),
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        todo!("mp-server")
+        self.local_addr
     }
 
     /// Players that completed `Hello`.
     pub fn player_count(&self) -> usize {
-        todo!("mp-server")
+        self.clients.values().filter(|client| client.player.is_some()).count()
+    }
+
+    /// Drains join/leave notices accumulated since the last call.
+    pub fn take_activity(&mut self) -> Vec<Activity> {
+        std::mem::take(&mut self.activity)
     }
 
     /// Advances the server by `dt`: receives, validates, broadcasts, sends.
-    pub fn tick(&mut self, _dt: Duration) -> Result<(), Box<dyn Error>> {
-        todo!("mp-server")
+    pub fn tick(&mut self, dt: Duration) -> Result<(), Box<dyn Error>> {
+        self.world_time = self.world_time.saturating_add(dt);
+        self.renet.update(dt);
+        // Transport errors are per-packet or per-socket failures; keep serving the rest.
+        if let Err(err) = self.transport.update(dt, &mut self.renet) {
+            eprintln!("transport error: {err}");
+        }
+
+        self.handle_events();
+
+        for client_id in self.renet.clients_id() {
+            if self.clients.contains_key(&client_id) {
+                self.process_client_messages(client_id);
+            }
+        }
+
+        const EPSILON_SECS: f64 = 1e-9;
+        let interval = 1.0 / f64::from(TICK_HZ);
+        self.snapshot_timer += dt.as_secs_f64();
+        if self.snapshot_timer + EPSILON_SECS >= interval {
+            self.snapshot_timer = (self.snapshot_timer - interval).max(0.0);
+            if self.snapshot_timer + EPSILON_SECS >= interval {
+                // Do not burst snapshots after a long stall.
+                self.snapshot_timer = 0.0;
+            }
+            self.send_snapshot();
+        }
+
+        self.transport.send_packets(&mut self.renet);
+        Ok(())
+    }
+
+    fn handle_events(&mut self) {
+        while let Some(event) = self.renet.get_event() {
+            match event {
+                ServerEvent::ClientConnected { client_id } => {
+                    self.clients.insert(
+                        client_id,
+                        Client {
+                            player: None,
+                            bad_messages: 0,
+                        },
+                    );
+                }
+                ServerEvent::ClientDisconnected { client_id, .. } => {
+                    if let Some(client) = self.clients.remove(&client_id) {
+                        if let Some(player) = client.player {
+                            let message = encode(&ServerMessage::Left { id: player.id });
+                            self.send_to_joined_except(client_id, RELIABLE.into(), message);
+                            self.activity.push(Activity::Left { id: player.id });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_client_messages(&mut self, client_id: ClientId) {
+        let mut messages = Vec::new();
+        let channels: [u8; 2] = [RELIABLE.into(), UNRELIABLE.into()];
+        for channel in channels {
+            while messages.len() < MAX_MESSAGES_PER_CLIENT_PER_TICK {
+                match self.renet.receive_message(client_id, channel) {
+                    Some(bytes) => messages.push(bytes),
+                    None => break,
+                }
+            }
+        }
+
+        let mut newest_state: Option<(u32, PlayerState)> = None;
+        for bytes in messages {
+            if !self.renet.is_connected(client_id) {
+                break;
+            }
+            match decode::<ClientMessage>(&bytes) {
+                Some(ClientMessage::Hello { name }) => self.handle_hello(client_id, &name),
+                Some(ClientMessage::State { seq, state }) => {
+                    self.stage_state(client_id, seq, &state, &mut newest_state);
+                }
+                None => self.record_bad_message(client_id),
+            }
+        }
+        if let Some((seq, state)) = newest_state {
+            if self.renet.is_connected(client_id) {
+                self.apply_state(client_id, seq, state);
+            }
+        }
+    }
+
+    fn record_bad_message(&mut self, client_id: ClientId) {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        client.bad_messages += 1;
+        if client.bad_messages >= MAX_BAD_MESSAGES {
+            self.renet.disconnect(client_id);
+        }
+    }
+
+    fn handle_hello(&mut self, client_id: ClientId, raw_name: &str) {
+        let Some(client) = self.clients.get(&client_id) else {
+            return;
+        };
+        if client.player.is_some() {
+            return;
+        }
+
+        let id: PlayerId = client_id;
+        let name = sanitize_name(raw_name);
+        let slot = self.lowest_free_slot();
+        let world_time = self.world_time.as_secs_f64();
+
+        let mut existing: Vec<(PlayerId, String, u8)> = self
+            .clients
+            .values()
+            .filter_map(|client| {
+                client
+                    .player
+                    .as_ref()
+                    .map(|player| (player.id, player.name.clone(), player.slot))
+            })
+            .collect();
+        existing.sort_by_key(|(_, _, slot)| *slot);
+
+        let welcome = encode(&ServerMessage::Welcome { id, slot, world_time });
+        self.renet.send_message(client_id, RELIABLE, welcome);
+        for (existing_id, existing_name, _) in existing {
+            let joined = encode(&ServerMessage::Joined {
+                id: existing_id,
+                name: existing_name,
+            });
+            self.renet.send_message(client_id, RELIABLE, joined);
+        }
+
+        let client = self.clients.get_mut(&client_id).expect("client exists");
+        client.player = Some(Player {
+            id,
+            name: name.clone(),
+            slot,
+            last_seq: None,
+            last_state: None,
+            last_state_time: self.world_time,
+        });
+
+        let joined = encode(&ServerMessage::Joined {
+            id,
+            name: name.clone(),
+        });
+        self.send_to_joined_except(client_id, RELIABLE.into(), joined);
+        self.activity.push(Activity::Joined { id, slot, name });
+    }
+
+    /// Keeps only the newest state that validates against the previous tick's anchor.
+    fn stage_state(
+        &self,
+        client_id: ClientId,
+        seq: u32,
+        state: &PlayerState,
+        newest: &mut Option<(u32, PlayerState)>,
+    ) {
+        if let Some((staged_seq, _)) = newest {
+            if !is_fresh_seq(seq, Some(*staged_seq)) {
+                return;
+            }
+        }
+        let Some(client) = self.clients.get(&client_id) else {
+            return;
+        };
+        let Some(player) = client.player.as_ref() else {
+            return;
+        };
+        let last_approved = player
+            .last_state
+            .as_ref()
+            .map(|state| (state.position, player.last_state_time));
+        let Some(normalized) = validate_state(state, seq, player.last_seq, last_approved, self.world_time) else {
+            return;
+        };
+        *newest = Some((seq, normalized));
+    }
+
+    fn apply_state(&mut self, client_id: ClientId, seq: u32, state: PlayerState) {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        let Some(player) = client.player.as_mut() else {
+            return;
+        };
+        player.last_seq = Some(seq);
+        player.last_state = Some(state);
+        player.last_state_time = self.world_time;
+    }
+
+    fn send_snapshot(&mut self) {
+        let mut players: Vec<(PlayerId, PlayerState)> = self
+            .clients
+            .values()
+            .filter_map(|client| {
+                let player = client.player.as_ref()?;
+                Some((player.id, player.last_state?))
+            })
+            .collect();
+        players.sort_by_key(|(id, _)| *id);
+
+        self.snapshot_tick = self.snapshot_tick.wrapping_add(1);
+        let message = encode(&ServerMessage::Snapshot {
+            tick: self.snapshot_tick,
+            world_time: self.world_time.as_secs_f64(),
+            players,
+        });
+
+        let joined: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(id, client)| client.player.is_some().then_some(*id))
+            .collect();
+        for client_id in joined {
+            self.renet.send_message(client_id, UNRELIABLE, message.clone());
+        }
+    }
+
+    fn send_to_joined_except(&mut self, except: ClientId, channel: u8, message: Vec<u8>) {
+        let targets: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter(|(id, client)| **id != except && client.player.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for client_id in targets {
+            self.renet.send_message(client_id, channel, message.clone());
+        }
+    }
+
+    fn lowest_free_slot(&self) -> u8 {
+        for slot in 0..=u8::MAX {
+            let taken = self
+                .clients
+                .values()
+                .any(|client| client.player.as_ref().is_some_and(|player| player.slot == slot));
+            if !taken {
+                return slot;
+            }
+        }
+        u8::MAX
+    }
+}
+
+/// Strips control characters, trims outer whitespace, and truncates to `MAX_NAME_CHARS`.
+pub fn sanitize_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let name: String = cleaned.trim().chars().take(MAX_NAME_CHARS).collect();
+    if name.is_empty() {
+        "Player".to_string()
+    } else {
+        name
+    }
+}
+
+/// Rejects equal or older sequence numbers, accounting for wraparound.
+pub fn is_fresh_seq(seq: u32, last_seq: Option<u32>) -> bool {
+    match last_seq {
+        None => true,
+        Some(last) => {
+            let diff = seq.wrapping_sub(last);
+            diff != 0 && diff < u32::MAX / 2
+        }
+    }
+}
+
+/// Stateless state checks; returns the state with its rotation normalized.
+pub fn validate_and_normalize(state: &PlayerState) -> Option<PlayerState> {
+    let position = state.position;
+    let rotation = state.rotation;
+    let velocity = state.velocity;
+    if !position.iter().all(|v| v.is_finite())
+        || !rotation.iter().all(|v| v.is_finite())
+        || !velocity.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    if position[0].abs() > WORLD_LIMIT_XZ
+        || position[2].abs() > WORLD_LIMIT_XZ
+        || !(WORLD_MIN_Y..=WORLD_MAX_Y).contains(&position[1])
+    {
+        return None;
+    }
+    let norm = rotation.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if (norm - 1.0).abs() > QUAT_NORM_TOLERANCE {
+        return None;
+    }
+    let normalized_rotation = [
+        rotation[0] / norm,
+        rotation[1] / norm,
+        rotation[2] / norm,
+        rotation[3] / norm,
+    ];
+    let speed = velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if speed > MAX_SPEED_MPS {
+        return None;
+    }
+    if let Body::Vehicle { kind, .. } = state.body {
+        if kind >= VEHICLE_KINDS {
+            return None;
+        }
+    }
+    Some(PlayerState {
+        position,
+        rotation: normalized_rotation,
+        velocity,
+        body: state.body,
+    })
+}
+
+/// Checks movement from the last approved position against elapsed server time.
+pub fn travel_allowed(last: [f32; 3], next: [f32; 3], elapsed: Duration) -> bool {
+    let dx = f64::from(next[0]) - f64::from(last[0]);
+    let dy = f64::from(next[1]) - f64::from(last[1]);
+    let dz = f64::from(next[2]) - f64::from(last[2]);
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    let allowed = elapsed.as_secs_f64() * f64::from(MAX_SPEED_MPS) + f64::from(MOVE_MARGIN_M);
+    distance <= allowed
+}
+
+/// Full rule check: fresh sequence, valid state, and plausible movement.
+pub fn validate_state(
+    state: &PlayerState,
+    seq: u32,
+    last_seq: Option<u32>,
+    last_approved: Option<([f32; 3], Duration)>,
+    now: Duration,
+) -> Option<PlayerState> {
+    if !is_fresh_seq(seq, last_seq) {
+        return None;
+    }
+    let normalized = validate_and_normalize(state)?;
+    if let Some((last_position, last_time)) = last_approved {
+        let elapsed = now.saturating_sub(last_time);
+        if !travel_allowed(last_position, normalized.position, elapsed) {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use renet::{DefaultChannel, RenetClient};
+    use renet_netcode::{ClientAuthentication, NetcodeClientTransport};
+    use std::{
+        thread,
+        time::Instant,
+    };
+
+    fn state_at(position: [f32; 3]) -> PlayerState {
+        PlayerState {
+            position,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            velocity: [0.0, 0.0, 0.0],
+            body: Body::Foot,
+        }
+    }
+
+    struct TestClient {
+        renet: RenetClient,
+        transport: NetcodeClientTransport,
+        messages: Vec<ServerMessage>,
+    }
+
+    impl TestClient {
+        fn new(server_addr: SocketAddr, client_id: u64) -> Self {
+            let renet = RenetClient::new(connection_config());
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let authentication = ClientAuthentication::Unsecure {
+                protocol_id: PROTOCOL_ID,
+                client_id,
+                server_addr,
+                user_data: None,
+            };
+            let transport = NetcodeClientTransport::new(current_time, authentication, socket).unwrap();
+            Self {
+                renet,
+                transport,
+                messages: Vec::new(),
+            }
+        }
+
+        fn pump(&mut self, dt: Duration) {
+            self.renet.update(dt);
+            let _ = self.transport.update(dt, &mut self.renet);
+            self.collect();
+            self.flush();
+        }
+
+        fn collect(&mut self) {
+            let channels: [u8; 2] = [RELIABLE.into(), UNRELIABLE.into()];
+            for channel in channels {
+                while let Some(bytes) = self.renet.receive_message(channel) {
+                    if let Some(message) = decode::<ServerMessage>(&bytes) {
+                        self.messages.push(message);
+                    }
+                }
+            }
+        }
+
+        fn send(&mut self, channel: DefaultChannel, message: &ClientMessage) {
+            self.renet.send_message(channel, encode(message));
+        }
+
+        fn flush(&mut self) {
+            let _ = self.transport.send_packets(&mut self.renet);
+        }
+
+        fn welcome(&self) -> Option<(PlayerId, u8)> {
+            self.messages.iter().find_map(|message| match message {
+                ServerMessage::Welcome { id, slot, .. } => Some((*id, *slot)),
+                _ => None,
+            })
+        }
+    }
+
+    fn wait_until(
+        server: &mut GameServer,
+        clients: &mut [TestClient],
+        timeout: Duration,
+        mut condition: impl FnMut(&GameServer, &[TestClient]) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let dt = Duration::from_millis(2);
+        loop {
+            server.tick(dt).unwrap();
+            for client in clients.iter_mut() {
+                client.pump(dt);
+            }
+            if condition(server, clients) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for condition");
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn has_snapshot_with(client: &TestClient, id: PlayerId, state: PlayerState) -> bool {
+        client.messages.iter().any(|message| match message {
+            ServerMessage::Snapshot { players, .. } => players
+                .iter()
+                .any(|(player_id, player_state)| *player_id == id && *player_state == state),
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn sanitize_name_cleans_and_limits_input() {
+        assert_eq!(sanitize_name("  Alice\t "), "Alice");
+        assert_eq!(sanitize_name("A\u{0}\u{1}B"), "AB");
+        assert_eq!(sanitize_name("   \u{7}"), "Player");
+        assert_eq!(sanitize_name(""), "Player");
+        let long = "x".repeat(MAX_NAME_CHARS + 10);
+        assert_eq!(sanitize_name(&long).chars().count(), MAX_NAME_CHARS);
+        let multibyte = "가".repeat(MAX_NAME_CHARS + 5);
+        assert_eq!(sanitize_name(&multibyte).chars().count(), MAX_NAME_CHARS);
+        assert_eq!(sanitize_name("  홍길동  "), "홍길동");
+    }
+
+    #[test]
+    fn stale_and_equal_seqs_are_ignored() {
+        assert!(is_fresh_seq(0, None));
+        assert!(is_fresh_seq(2, Some(1)));
+        assert!(!is_fresh_seq(1, Some(1)));
+        assert!(!is_fresh_seq(0, Some(1)));
+        assert!(is_fresh_seq(0, Some(u32::MAX)));
+
+        let state = state_at([0.0, 0.0, 0.0]);
+        let now = Duration::from_secs(1);
+        assert!(validate_state(&state, 1, Some(1), None, now).is_none());
+        assert!(validate_state(&state, 0, Some(1), None, now).is_none());
+        assert!(validate_state(&state, 2, Some(1), None, now).is_some());
+    }
+
+    #[test]
+    fn stateless_rules_reject_bad_states() {
+        let valid = state_at([1.0, 2.0, 3.0]);
+        assert_eq!(validate_and_normalize(&valid), Some(valid));
+
+        let mut nan_pos = valid;
+        nan_pos.position[0] = f32::NAN;
+        assert!(validate_and_normalize(&nan_pos).is_none());
+
+        let mut inf_vel = valid;
+        inf_vel.velocity[1] = f32::INFINITY;
+        assert!(validate_and_normalize(&inf_vel).is_none());
+
+        let mut nan_rot = valid;
+        nan_rot.rotation[3] = f32::NAN;
+        assert!(validate_and_normalize(&nan_rot).is_none());
+
+        for position in [
+            [1700.1, 0.0, 0.0],
+            [-1700.1, 0.0, 0.0],
+            [0.0, 0.0, 1700.1],
+            [0.0, 0.0, -1700.1],
+            [0.0, -50.1, 0.0],
+            [0.0, 200.1, 0.0],
+        ] {
+            let mut state = valid;
+            state.position = position;
+            assert!(validate_and_normalize(&state).is_none(), "position {position:?}");
+        }
+        let mut edge = valid;
+        edge.position = [1700.0, 200.0, -1700.0];
+        assert!(validate_and_normalize(&edge).is_some());
+        edge.position = [0.0, -50.0, 0.0];
+        assert!(validate_and_normalize(&edge).is_some());
+
+        let mut fast = valid;
+        fast.velocity = [120.0, 0.0, 0.0];
+        assert!(validate_and_normalize(&fast).is_some());
+        fast.velocity = [121.0, 0.0, 0.0];
+        assert!(validate_and_normalize(&fast).is_none());
+
+        let mut checked = valid;
+        checked.body = Body::Vehicle {
+            kind: VEHICLE_KINDS - 1,
+            color: 0,
+        };
+        assert!(validate_and_normalize(&checked).is_some());
+        checked.body = Body::Vehicle {
+            kind: VEHICLE_KINDS,
+            color: 0,
+        };
+        assert!(validate_and_normalize(&checked).is_none());
+    }
+
+    #[test]
+    fn rotation_tolerates_small_error_and_is_normalized() {
+        let mut state = state_at([0.0, 0.0, 0.0]);
+        state.rotation = [0.0, 0.0, 0.0, 1.02];
+        let normalized = validate_and_normalize(&state).unwrap();
+        let norm = normalized.rotation.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+        assert!((normalized.rotation[3] - 1.0).abs() < 1e-4);
+
+        state.rotation = [0.0, 0.0, 0.0, 0.0];
+        assert!(validate_and_normalize(&state).is_none());
+        state.rotation = [0.0, 0.0, 0.0, 2.0];
+        assert!(validate_and_normalize(&state).is_none());
+    }
+
+    #[test]
+    fn travel_limit_grows_with_elapsed_time() {
+        let last = [0.0, 0.0, 0.0];
+        assert!(travel_allowed(last, [10.0, 0.0, 0.0], Duration::ZERO));
+        assert!(!travel_allowed(last, [10.1, 0.0, 0.0], Duration::ZERO));
+        assert!(travel_allowed(last, [130.0, 0.0, 0.0], Duration::from_secs(1)));
+        assert!(!travel_allowed(last, [130.1, 0.0, 0.0], Duration::from_secs(1)));
+
+        let teleport = state_at([900.0, 0.0, 900.0]);
+        let start = Duration::from_secs(2);
+        assert!(validate_state(&teleport, 2, Some(1), Some(([0.0, 0.0, 0.0], start)), start + Duration::from_secs(1)).is_none());
+        let later = start + Duration::from_secs(20);
+        assert!(validate_state(&teleport, 2, Some(1), Some(([0.0, 0.0, 0.0], start)), later).is_some());
+    }
+
+    #[test]
+    fn join_snapshot_and_leave_flow() {
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        assert_ne!(server.local_addr().port(), 0);
+        let addr = server.local_addr();
+
+        let mut clients = vec![TestClient::new(addr, 101), TestClient::new(addr, 202)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients.iter().all(|client| client.renet.is_connected())
+        });
+        assert_eq!(server.player_count(), 0);
+
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "  Alice\t ".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1 && clients[0].welcome().is_some()
+        });
+        let (id_a, slot_a) = clients[0].welcome().unwrap();
+        assert_eq!(id_a, 101);
+        assert_eq!(slot_a, 0);
+        let welcome = clients[0].messages.iter().find_map(|message| match message {
+            ServerMessage::Welcome { world_time, .. } => Some(*world_time),
+            _ => None,
+        });
+        assert!(welcome.is_some_and(|t| t.is_finite() && t >= 0.0));
+
+        clients[1].send(RELIABLE, &ClientMessage::Hello { name: "Bob".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 2 && clients[1].welcome().is_some()
+        });
+        assert_eq!(clients[1].welcome(), Some((202, 1)));
+        assert!(clients[1].messages.contains(&ServerMessage::Joined {
+            id: 101,
+            name: "Alice".to_string(),
+        }));
+        assert!(clients[0].messages.contains(&ServerMessage::Joined {
+            id: 202,
+            name: "Bob".to_string(),
+        }));
+        assert!(!clients[1].messages.contains(&ServerMessage::Joined {
+            id: 202,
+            name: "Bob".to_string(),
+        }));
+        let activity = server.take_activity();
+        assert_eq!(activity.len(), 2);
+        assert!(activity.contains(&Activity::Joined {
+            id: 101,
+            slot: 0,
+            name: "Alice".to_string(),
+        }));
+        assert!(activity.contains(&Activity::Joined {
+            id: 202,
+            slot: 1,
+            name: "Bob".to_string(),
+        }));
+
+        let dt = Duration::from_millis(2);
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Mallory".to_string() });
+        for _ in 0..20 {
+            server.tick(dt).unwrap();
+            for client in clients.iter_mut() {
+                client.pump(dt);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(server.player_count(), 2);
+        assert!(server.take_activity().is_empty());
+        let welcomes = clients[0]
+            .messages
+            .iter()
+            .filter(|message| matches!(message, ServerMessage::Welcome { .. }))
+            .count();
+        assert_eq!(welcomes, 1);
+        assert!(clients[1]
+            .messages
+            .iter()
+            .all(|message| !matches!(message, ServerMessage::Joined { name, .. } if name.as_str() == "Mallory")));
+
+        let state = state_at([10.0, 1.0, 10.0]);
+        clients[0].send(UNRELIABLE, &ClientMessage::State { seq: 1, state });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients.iter().all(|client| has_snapshot_with(client, 101, state))
+        });
+        assert!(clients[0].messages.iter().any(|message| match message {
+            ServerMessage::Snapshot { players, .. } => players
+                .iter()
+                .any(|(id, player)| *id == 101 && *player == state),
+            _ => false,
+        }));
+
+        clients[0].flush();
+        clients[0].transport.disconnect();
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1
+                && clients[1].messages.contains(&ServerMessage::Left { id: 101 })
+        });
+        assert_eq!(server.take_activity(), vec![Activity::Left { id: 101 }]);
+
+        clients.push(TestClient::new(addr, 303));
+        let newcomer = clients.len() - 1;
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[newcomer].renet.is_connected()
+        });
+        clients[newcomer].send(RELIABLE, &ClientMessage::Hello { name: "Cara".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 2 && clients[newcomer].welcome().is_some()
+        });
+        assert_eq!(clients[newcomer].welcome(), Some((303, 0)));
+        assert!(clients[1].messages.contains(&ServerMessage::Joined {
+            id: 303,
+            name: "Cara".to_string(),
+        }));
+    }
+
+    #[test]
+    fn snapshot_respects_tick_rate_for_short_dt() {
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 404)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[0].renet.is_connected()
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Dana".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1 && clients[0].welcome().is_some()
+        });
+        clients[0].messages.clear();
+
+        let dt = Duration::from_millis(5);
+        for _ in 0..60 {
+            server.tick(dt).unwrap();
+            clients[0].pump(dt);
+            thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..5 {
+            clients[0].pump(Duration::from_millis(0));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let snapshots = clients[0]
+            .messages
+            .iter()
+            .filter(|message| matches!(message, ServerMessage::Snapshot { .. }))
+            .count();
+        assert!((6..=11).contains(&snapshots), "expected about 9 snapshots at {TICK_HZ} Hz, got {snapshots}");
+    }
+
+    #[test]
+    fn malformed_messages_are_capped_per_tick_and_disconnect() {
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 77)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            clients[0].renet.is_connected() && server.clients.contains_key(&77)
+        });
+
+        let dt = Duration::from_millis(2);
+        clients[0].send(UNRELIABLE, &ClientMessage::State {
+            seq: 1,
+            state: state_at([0.0, 0.0, 0.0]),
+        });
+        for _ in 0..10 {
+            server.tick(dt).unwrap();
+            clients[0].pump(dt);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(server.player_count(), 0);
+
+        let junk = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..5 {
+            junk.send_to(&[0xab; 32], addr).unwrap();
+        }
+
+        for _ in 0..MAX_BAD_MESSAGES {
+            clients[0].renet.send_message(RELIABLE, vec![0xff_u8; 2]);
+        }
+        clients[0].flush();
+        thread::sleep(Duration::from_millis(10));
+
+        server.tick(dt).unwrap();
+        let client = server.clients.get(&77).expect("client still tracked");
+        assert_eq!(client.bad_messages, MAX_MESSAGES_PER_CLIENT_PER_TICK as u32);
+        assert!(server.renet.is_connected(77));
+
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            !server.clients.contains_key(&77)
+        });
+        assert!(!server.clients.contains_key(&77));
+        assert_eq!(server.player_count(), 0);
+    }
+
+    #[test]
+    fn multiple_states_in_one_tick_accept_only_newest_valid() {
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 505)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[0].renet.is_connected()
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Eve".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1 && clients[0].welcome().is_some()
+        });
+
+        let start = state_at([20.0, 0.47, 2.5]);
+        clients[0].send(UNRELIABLE, &ClientMessage::State { seq: 1, state: start });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .get(&505)
+                .and_then(|client| client.player.as_ref())
+                .and_then(|player| player.last_state)
+                == Some(start)
+        });
+
+        for step in 1..=20u32 {
+            let state = state_at([20.0 + step as f32 * 10.0, 0.47, 2.5]);
+            clients[0].send(UNRELIABLE, &ClientMessage::State { seq: 1 + step, state });
+        }
+        clients[0].flush();
+        thread::sleep(Duration::from_millis(10));
+
+        server.tick(Duration::from_millis(1)).unwrap();
+        let player = server
+            .clients
+            .get(&505)
+            .and_then(|client| client.player.as_ref())
+            .expect("player still joined");
+        let accepted = player.last_state.expect("state accepted");
+        assert_eq!(player.last_seq, Some(2));
+        assert_eq!(accepted.position, [30.0, 0.47, 2.5]);
     }
 }

@@ -40,6 +40,33 @@ fast builds cargo config example: https://github.com/bevyengine/bevy/blob/main/.
 
 <https://bevyengine.org/learn/book/getting-started/setup/>
 
+## Multiplayer
+
+The open-world multiplayer server is a standalone UDP server (no Bevy window):
+
+```sh
+cargo run -p bevy_garage_server -- --bind 0.0.0.0:5000 --max-players 16
+```
+
+`--bind` defaults to `127.0.0.1:5000` and `--max-players` defaults to 16
+(valid range 1..=64). Start the game client with:
+
+```sh
+cargo run --example open_world -- --connect <ip:port> --name <name>
+```
+
+To test a server without a GUI, run bot clients that join, drive back and forth
+on the road near the origin and print snapshot statistics on exit (defaults:
+`--connect 127.0.0.1:5000`, `--count 1`, `--seconds 0` runs until stopped):
+
+```sh
+cargo run -p bevy_garage_server --example bot -- --connect 127.0.0.1:5000 --count 16 --seconds 20
+```
+
+Limitations: NPC cars and pedestrians are not synchronized, players do not
+collide with each other, and there is no authentication or encryption, so the
+server is intended for trusted LAN use only.
+
 ## Neural network
 ```sh
 cargo r -r --features="nn"
