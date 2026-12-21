@@ -176,13 +176,22 @@ impl GameServer {
             }
         }
 
+        let mut newest_state: Option<(u32, PlayerState)> = None;
         for bytes in messages {
             if !self.renet.is_connected(client_id) {
                 break;
             }
             match decode::<ClientMessage>(&bytes) {
-                Some(message) => self.handle_message(client_id, message),
+                Some(ClientMessage::Hello { name }) => self.handle_hello(client_id, &name),
+                Some(ClientMessage::State { seq, state }) => {
+                    self.stage_state(client_id, seq, &state, &mut newest_state);
+                }
                 None => self.record_bad_message(client_id),
+            }
+        }
+        if let Some((seq, state)) = newest_state {
+            if self.renet.is_connected(client_id) {
+                self.apply_state(client_id, seq, state);
             }
         }
     }
@@ -194,13 +203,6 @@ impl GameServer {
         client.bad_messages += 1;
         if client.bad_messages >= MAX_BAD_MESSAGES {
             self.renet.disconnect(client_id);
-        }
-    }
-
-    fn handle_message(&mut self, client_id: ClientId, message: ClientMessage) {
-        match message {
-            ClientMessage::Hello { name } => self.handle_hello(client_id, &name),
-            ClientMessage::State { seq, state } => self.handle_state(client_id, seq, &state),
         }
     }
 
@@ -257,7 +259,19 @@ impl GameServer {
         self.activity.push(Activity::Joined { id, slot, name });
     }
 
-    fn handle_state(&mut self, client_id: ClientId, seq: u32, state: &PlayerState) {
+    /// Keeps only the newest state that validates against the previous tick's anchor.
+    fn stage_state(
+        &self,
+        client_id: ClientId,
+        seq: u32,
+        state: &PlayerState,
+        newest: &mut Option<(u32, PlayerState)>,
+    ) {
+        if let Some((staged_seq, _)) = newest {
+            if !is_fresh_seq(seq, Some(*staged_seq)) {
+                return;
+            }
+        }
         let Some(client) = self.clients.get(&client_id) else {
             return;
         };
@@ -271,11 +285,18 @@ impl GameServer {
         let Some(normalized) = validate_state(state, seq, player.last_seq, last_approved, self.world_time) else {
             return;
         };
+        *newest = Some((seq, normalized));
+    }
 
-        let client = self.clients.get_mut(&client_id).expect("client exists");
-        let player = client.player.as_mut().expect("player exists");
+    fn apply_state(&mut self, client_id: ClientId, seq: u32, state: PlayerState) {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        let Some(player) = client.player.as_mut() else {
+            return;
+        };
         player.last_seq = Some(seq);
-        player.last_state = Some(normalized);
+        player.last_state = Some(state);
         player.last_state_time = self.world_time;
     }
 
@@ -851,5 +872,51 @@ mod tests {
         });
         assert!(!server.clients.contains_key(&77));
         assert_eq!(server.player_count(), 0);
+    }
+
+    #[test]
+    fn multiple_states_in_one_tick_accept_only_newest_valid() {
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 505)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[0].renet.is_connected()
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Eve".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1 && clients[0].welcome().is_some()
+        });
+
+        let start = state_at([20.0, 0.47, 2.5]);
+        clients[0].send(UNRELIABLE, &ClientMessage::State { seq: 1, state: start });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .get(&505)
+                .and_then(|client| client.player.as_ref())
+                .and_then(|player| player.last_state)
+                == Some(start)
+        });
+
+        for step in 1..=20u32 {
+            let state = state_at([20.0 + step as f32 * 10.0, 0.47, 2.5]);
+            clients[0].send(UNRELIABLE, &ClientMessage::State { seq: 1 + step, state });
+        }
+        clients[0].flush();
+        thread::sleep(Duration::from_millis(10));
+
+        server.tick(Duration::from_millis(1)).unwrap();
+        let player = server
+            .clients
+            .get(&505)
+            .and_then(|client| client.player.as_ref())
+            .expect("player still joined");
+        let accepted = player.last_state.expect("state accepted");
+        assert_eq!(player.last_seq, Some(2));
+        assert_eq!(accepted.position, [30.0, 0.47, 2.5]);
     }
 }
