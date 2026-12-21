@@ -65,7 +65,9 @@ cargo run -p bevy_garage_server --example bot -- --connect 127.0.0.1:5000 --coun
 
 Limitations: NPC cars and pedestrians are not synchronized, players do not
 collide with each other, and there is no authentication or encryption, so the
-server is intended for trusted LAN use only.
+server is intended for trusted LAN use only. The renet 2.0.1 transport can also
+panic on crafted fragmented packets, so do not expose the server to the public
+internet.
 
 ## Neural network
 ```sh
