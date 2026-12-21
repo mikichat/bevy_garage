@@ -101,6 +101,6 @@
 - [x] 공유 뼈대: `net/`(프로토콜), `server/`·`net_client/` 자리표시, `SignalClockOffset` (지휘자)
 - [ ] 전용 서버: 접속·상태 검증·스냅샷 방송: `server/` (워커 mp-server, MCode)
 - [ ] 게임 클라이언트 접속·원격 플레이어 표시: `net_client/`, `examples/open_world.rs` (워커 mp-client, MCode)
-- [ ] 신호등 시계를 서버 시간에 맞춤: `world/src/{roads,traffic,pedestrian}.rs` (워커 mp-clock, Haiku)
+- [x] 신호등 시계를 서버 시간에 맞춤: `world/src/{roads,traffic,pedestrian}.rs` (워커 mp-clock, Haiku, ef3f7b9, world 테스트 107개 통과)
 - [ ] 병합 후 봇 클라이언트·UDP 종단 테스트·README (MCode), 보안·정확성 리뷰 (Haiku)
 - [ ] 최종 검증: 테스트, clippy 경고 0, 서버 1개 + 게임 창 2개 실행 확인, 푸시
