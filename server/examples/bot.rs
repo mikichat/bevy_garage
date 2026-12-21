@@ -16,22 +16,35 @@ use renet_netcode::{ClientAuthentication, NetcodeClientTransport};
 
 const MAX_BOTS: usize = 64;
 // Road coordinates copied from world/src/lib.rs. RoadGraph::grid(GRID = 25,
-// BLOCK = 120) centers the grid on the origin; player_spawn_transform() takes the
-// center node's first edge, whose right-hand lane runs from (10, 0, 2.5) to
-// (110, 0, 2.5) along +X, and places the spawn 10 m along it at y = 0.47.
-const LANE_START_X: f32 = 10.0;
-const LANE_END_X: f32 = 110.0;
-const LANE_LENGTH: f32 = LANE_END_X - LANE_START_X;
-const LANE_DIR_X: f32 = 1.0;
-const SPAWN_X: f32 = LANE_START_X + 10.0;
-const SPAWN_Y: f32 = 0.47;
-const LANE_Z: f32 = 2.5;
+// BLOCK = 120) centers the grid on the origin, so node 312 sits at (0, 0, 0).
+// Edges are appended row by row while scanning nodes: node 287 at (0, 0, -120)
+// adds its +Z edge to node 312 before node 311 at (-120, 0, 0) adds its +X edge,
+// so node_edges[312][0] is the 287 -> 312 edge. player_spawn_transform() calls
+// lane(edge, 312): dir = -Z, right = +X, lane from (2.5, 0, -10) to
+// (2.5, 0, -110), spawn = start + dir * 10 + y 0.47 = (2.5, 0.47, -20) facing -Z.
+// The opposite lane, lane(edge, 287), runs from (-2.5, 0, -110) to
+// (-2.5, 0, -10) along +Z; bots patrol it ahead of the spawn, z = -45..-95.
+const OPPOSITE_LANE_X: f32 = -2.5;
+const PATROL_NEAR_Z: f32 = -45.0;
+const PATROL_FAR_Z: f32 = -95.0;
+const PATROL_LENGTH: f32 = PATROL_NEAR_Z - PATROL_FAR_Z;
 const BOT_SPACING_M: f32 = 7.0;
 const BOT_SPEED_MPS: f32 = 8.0;
-const PING_PONG_HALF_DISTANCE_M: f32 = LANE_LENGTH * 0.2;
-const BODY_HOLD_SECS: f32 = 2.0;
-const ROT_POS_X: [f32; 4] = [0.0, 0.707_106_77, 0.0, 0.707_106_77];
-const ROT_NEG_X: [f32; 4] = [0.0, -0.707_106_77, 0.0, 0.707_106_77];
+// Body origin heights above the road (ground y = 0) that net_client's remote
+// visuals expect. RaceCar: CarSpec::default().ground_offset() = 0.35 + 0.06.
+// Foot: character capsule center = GROUND_Y + (CHARACTER_HALF_HEIGHT 0.6 +
+// CHARACTER_RADIUS 0.3) = 0.9. Vehicle: net_client/src/remote.rs
+// vehicle_ground_offset(kind) = 0.35 * dims.height / Sedan.height(1.45) + 0.06,
+// with VehicleKind::dims().height from world/src/vehicle.rs.
+const RACECAR_ORIGIN_Y: f32 = 0.41;
+const FOOT_ORIGIN_Y: f32 = 0.9;
+const SEDAN_HEIGHT: f32 = 1.45;
+const BODY_HALF_HEIGHT_RATIO: f32 = 0.35;
+const RIDE_HEIGHT: f32 = 0.06;
+const VEHICLE_HEIGHTS: [f32; 6] = [1.45, 1.50, 1.80, 2.30, 3.20, 3.00];
+// Local forward is +Z: identity faces +Z, yaw 180 degrees faces -Z.
+const ROT_POS_Z: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+const ROT_NEG_Z: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
 
 const USAGE: &str =
     "Usage: bot [--connect <ip:port>] [--count <1..=64>] [--seconds <n>]\n  --seconds 0 runs until stopped\n";
@@ -89,34 +102,43 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     }))
 }
 
-fn body_for(bot_index: usize, elapsed: f32) -> Body {
-    let step = (bot_index + (elapsed / BODY_HOLD_SECS) as usize) % 8;
-    match step {
+fn body_for(bot_index: usize) -> Body {
+    match bot_index % 8 {
         0 => Body::RaceCar,
         1..=6 => Body::Vehicle {
-            kind: (step - 1) as u8,
+            kind: (bot_index % 8 - 1) as u8,
             color: (bot_index % 6) as u8,
         },
         _ => Body::Foot,
     }
 }
 
+fn body_origin_y(body: Body) -> f32 {
+    match body {
+        Body::RaceCar => RACECAR_ORIGIN_Y,
+        Body::Foot => FOOT_ORIGIN_Y,
+        Body::Vehicle { kind, .. } => {
+            let height = *VEHICLE_HEIGHTS.get(kind as usize).unwrap_or(&SEDAN_HEIGHT);
+            BODY_HALF_HEIGHT_RATIO * height / SEDAN_HEIGHT + RIDE_HEIGHT
+        }
+    }
+}
+
 fn bot_state(bot_index: usize, elapsed: f32) -> PlayerState {
-    let phase = (elapsed * BOT_SPEED_MPS).rem_euclid(4.0 * PING_PONG_HALF_DISTANCE_M);
-    let (offset, moving_positive) = if phase < PING_PONG_HALF_DISTANCE_M {
-        (phase, true)
-    } else if phase < 3.0 * PING_PONG_HALF_DISTANCE_M {
-        (2.0 * PING_PONG_HALF_DISTANCE_M - phase, false)
+    let cycle = 2.0 * PATROL_LENGTH;
+    let path = (elapsed * BOT_SPEED_MPS + bot_index as f32 * BOT_SPACING_M).rem_euclid(cycle);
+    let (z, moving_far) = if path < PATROL_LENGTH {
+        (PATROL_NEAR_Z - path, true)
     } else {
-        (phase - 4.0 * PING_PONG_HALF_DISTANCE_M, true)
+        (PATROL_FAR_Z + (path - PATROL_LENGTH), false)
     };
-    let x = SPAWN_X + BOT_SPACING_M * bot_index as f32 + offset * LANE_DIR_X;
-    let direction = if moving_positive { 1.0 } else { -1.0 };
+    let body = body_for(bot_index);
+    let direction_z = if moving_far { -1.0 } else { 1.0 };
     PlayerState {
-        position: [x, SPAWN_Y, LANE_Z],
-        rotation: if moving_positive { ROT_POS_X } else { ROT_NEG_X },
-        velocity: [BOT_SPEED_MPS * direction * LANE_DIR_X, 0.0, 0.0],
-        body: body_for(bot_index, elapsed),
+        position: [OPPOSITE_LANE_X, body_origin_y(body), z],
+        rotation: if moving_far { ROT_NEG_Z } else { ROT_POS_Z },
+        velocity: [0.0, 0.0, BOT_SPEED_MPS * direction_z],
+        body,
     }
 }
 
@@ -306,6 +328,80 @@ fn main() -> ExitCode {
             eprintln!("error: {message}");
             eprint!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_follows_bot_number_fixed() {
+        assert_eq!(body_for(0), Body::RaceCar);
+        for kind in 0..6u8 {
+            assert_eq!(
+                body_for(1 + kind as usize),
+                Body::Vehicle {
+                    kind,
+                    color: ((1 + kind as usize) % 6) as u8,
+                }
+            );
+        }
+        assert_eq!(body_for(7), Body::Foot);
+        assert_eq!(body_for(8), Body::RaceCar);
+        assert_eq!(body_for(15), Body::Foot);
+        assert_eq!(body_for(16), Body::RaceCar);
+    }
+
+    #[test]
+    fn body_heights_match_remote_visual_offsets() {
+        assert_eq!(body_origin_y(Body::RaceCar), 0.41);
+        assert_eq!(body_origin_y(Body::Foot), 0.9);
+        let sedan = body_origin_y(Body::Vehicle { kind: 0, color: 0 });
+        assert!((sedan - 0.41).abs() < 1e-6);
+        let bus = body_origin_y(Body::Vehicle { kind: 4, color: 0 });
+        assert!((bus - 0.832_413_8).abs() < 1e-5);
+        let truck = body_origin_y(Body::Vehicle { kind: 5, color: 0 });
+        assert!((truck - 0.784_137_9).abs() < 1e-5);
+        for kind in 0..6u8 {
+            let y = body_origin_y(Body::Vehicle { kind, color: 0 });
+            assert!(y > 0.4 && y < 0.9, "kind {kind} y {y}");
+        }
+    }
+
+    #[test]
+    fn bots_patrol_opposite_lane_ahead_of_spawn() {
+        for index in 0..32usize {
+            let body = body_for(index);
+            let y = body_origin_y(body);
+            let mut saw_neg_z = false;
+            let mut saw_pos_z = false;
+            for step in 0..=2000 {
+                let t = step as f32 * 0.01;
+                let state = bot_state(index, t);
+                assert_eq!(state.position[0], -2.5);
+                assert_eq!(state.position[1], y);
+                let z = state.position[2];
+                assert!((-95.001..=-44.999).contains(&z), "z {z}");
+                assert!(z < -20.0);
+                assert_eq!(state.body, body);
+                let vz = state.velocity[2];
+                assert_eq!(vz.abs(), 8.0);
+                if vz < 0.0 {
+                    saw_neg_z = true;
+                    assert_eq!(state.rotation, [0.0, 1.0, 0.0, 0.0]);
+                } else {
+                    saw_pos_z = true;
+                    assert_eq!(state.rotation, [0.0, 0.0, 0.0, 1.0]);
+                }
+                let next = bot_state(index, t + 0.0005);
+                let dz = next.position[2] - z;
+                if dz.abs() > 1e-3 {
+                    assert_eq!(dz.signum(), vz.signum(), "index {index} t {t}");
+                }
+            }
+            assert!(saw_neg_z && saw_pos_z);
         }
     }
 }
