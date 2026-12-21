@@ -105,5 +105,5 @@
 - [x] 신호등 시계를 서버 시간에 맞춤: `world/src/{roads,traffic,pedestrian}.rs` (워커 mp-clock, Haiku, ef3f7b9, world 테스트 107개 통과)
 - [x] 봇 클라이언트·UDP 테스트·README (워커 mp-server, a70344c·57b9a76): 봇 16개 20초, 각 596 스냅샷(약 30 Hz), 시계 오차 약 0.005%
 - [x] 서버 보안·정확성 리뷰 (Haiku, 11건: high 3, medium 4, low 4)
-- [ ] 리뷰 수정: 큰 UDP 패킷 처리, Hello 제한 시간 5초, 채널 메모리 256 KiB, 봇 LAN bind (워커 mp-server)
+- [x] 리뷰 수정: 큰 UDP 패킷 처리, Hello 제한 시간 5초, 채널 메모리 256 KiB, 봇 LAN bind (워커 mp-server, b41a5a5·3532dfc·4e4603e·18313be): 봇 64개 15초, 30 Hz, 플레이어 수 64
 - [ ] 최종 검증: 테스트, clippy 경고 0, 서버 1개 + 게임 창 2개 실행 확인, 푸시
