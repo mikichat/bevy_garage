@@ -100,7 +100,8 @@
 
 - [x] 공유 뼈대: `net/`(프로토콜), `server/`·`net_client/` 자리표시, `SignalClockOffset` (지휘자)
 - [x] 전용 서버: 접속·상태 검증·스냅샷 방송: `server/` (워커 mp-server, MCode, 37a2410·e3d1632·b932f0e)
-- [ ] 게임 클라이언트 접속·원격 플레이어 표시: `net_client/`, `examples/open_world.rs` (워커 mp-client, MCode)
+- [x] 게임 클라이언트 접속·원격 플레이어 표시: `net_client/`, `examples/open_world.rs` (워커 mp-client, MCode, afa125d)
+- [ ] 실행 확인에서 나온 수정: 원격 레이스카 바퀴 자세, 시작 위치 이동 부작용 확인, 접속 성공 표시 (워커 mp-client)
 - [x] 신호등 시계를 서버 시간에 맞춤: `world/src/{roads,traffic,pedestrian}.rs` (워커 mp-clock, Haiku, ef3f7b9, world 테스트 107개 통과)
 - [x] 봇 클라이언트·UDP 테스트·README (워커 mp-server, a70344c·57b9a76): 봇 16개 20초, 각 596 스냅샷(약 30 Hz), 시계 오차 약 0.005%
 - [ ] 보안·정확성 리뷰 (Haiku)
