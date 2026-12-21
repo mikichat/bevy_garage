@@ -16,6 +16,7 @@ use renet_netcode::{NetcodeServerTransport, ServerAuthentication, ServerConfig a
 pub const MAX_PLAYERS: usize = 64;
 const MAX_BAD_MESSAGES: u32 = 100;
 const MAX_MESSAGES_PER_CLIENT_PER_TICK: usize = 32;
+const MAX_TRANSPORT_RETRIES: usize = 64;
 const MAX_SPEED_MPS: f32 = 120.0;
 const MOVE_MARGIN_M: f32 = 10.0;
 const WORLD_LIMIT_XZ: f32 = 1700.0;
@@ -110,10 +111,7 @@ impl GameServer {
     pub fn tick(&mut self, dt: Duration) -> Result<(), Box<dyn Error>> {
         self.world_time = self.world_time.saturating_add(dt);
         self.renet.update(dt);
-        // Transport errors are per-packet or per-socket failures; keep serving the rest.
-        if let Err(err) = self.transport.update(dt, &mut self.renet) {
-            eprintln!("transport error: {err}");
-        }
+        self.update_transport(dt);
 
         self.handle_events();
 
@@ -137,6 +135,34 @@ impl GameServer {
 
         self.transport.send_packets(&mut self.renet);
         Ok(())
+    }
+
+    /// Drains transport work even when one datagram fails to receive (Windows rejects
+    /// datagrams larger than the 1400-byte buffer). Retries use a zero duration so the
+    /// netcode clock, timeouts, keepalives and duplicate disconnects are not advanced
+    /// again, and the log stays at most one line per tick.
+    fn update_transport(&mut self, dt: Duration) {
+        let mut first_error: Option<String> = None;
+        let mut step = dt;
+        let mut retries = 0;
+        loop {
+            match self.transport.update(step, &mut self.renet) {
+                Ok(()) => break,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err.to_string());
+                    }
+                    if retries >= MAX_TRANSPORT_RETRIES {
+                        break;
+                    }
+                    retries += 1;
+                    step = Duration::ZERO;
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            eprintln!("transport error: {error} (retries: {retries})");
+        }
     }
 
     fn handle_events(&mut self) {
@@ -918,5 +944,42 @@ mod tests {
         let accepted = player.last_state.expect("state accepted");
         assert_eq!(player.last_seq, Some(2));
         assert_eq!(accepted.position, [30.0, 0.47, 2.5]);
+    }
+
+    #[test]
+    fn oversized_datagrams_do_not_block_same_tick_messages() {
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 606)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[0].renet.is_connected()
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Frank".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1 && clients[0].welcome().is_some()
+        });
+
+        let raw = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..5 {
+            raw.send_to(&[0x5a; 2000], addr).unwrap();
+        }
+        thread::sleep(Duration::from_millis(2));
+        let state = state_at([21.0, 0.47, 2.5]);
+        clients[0].send(UNRELIABLE, &ClientMessage::State { seq: 1, state });
+        clients[0].flush();
+        thread::sleep(Duration::from_millis(10));
+
+        server.tick(Duration::from_millis(2)).unwrap();
+        let player = server
+            .clients
+            .get(&606)
+            .and_then(|client| client.player.as_ref())
+            .expect("player still joined");
+        assert_eq!(player.last_seq, Some(1));
+        assert_eq!(player.last_state, Some(state));
     }
 }
