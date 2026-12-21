@@ -72,7 +72,10 @@ pub const RELIABLE: DefaultChannel = DefaultChannel::ReliableOrdered;
 
 /// Channel setup; both peers must use the same one.
 pub fn connection_config() -> ConnectionConfig {
-    let channels: Vec<ChannelConfig> = DefaultChannel::config();
+    let mut channels: Vec<ChannelConfig> = DefaultChannel::config();
+    for channel in &mut channels {
+        channel.max_memory_usage_bytes = 256 * 1024;
+    }
     ConnectionConfig {
         server_channels_config: channels.clone(),
         client_channels_config: channels,
