@@ -1,7 +1,7 @@
 // 멀티플레이 서버를 GUI 없이 시험하는 봇 클라이언트 예제
 use std::{
     error::Error,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     process::ExitCode,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -131,12 +131,17 @@ struct Bot {
     last_players: usize,
     first_snapshot: Option<(f64, Instant)>,
     last_snapshot: Option<(f64, Instant)>,
+    error_reported: bool,
 }
 
 impl Bot {
     fn new(server_addr: SocketAddr, client_id: u64, index: usize) -> Result<Self, Box<dyn Error>> {
         let renet = RenetClient::new(connection_config());
-        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        let bind_addr = match server_addr {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let socket = UdpSocket::bind(bind_addr)?;
         let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
         let authentication = ClientAuthentication::Unsecure {
             protocol_id: PROTOCOL_ID,
@@ -156,12 +161,23 @@ impl Bot {
             last_players: 0,
             first_snapshot: None,
             last_snapshot: None,
+            error_reported: false,
         })
+    }
+
+    fn report_error_once(&mut self, context: &str, error: &impl std::fmt::Display) {
+        if !self.error_reported {
+            self.error_reported = true;
+            eprintln!("{} {context} error: {error}", self.name);
+        }
     }
 
     fn update(&mut self, dt: Duration, elapsed: f32, index: usize) {
         self.renet.update(dt);
-        let _ = self.transport.update(dt, &mut self.renet);
+        let update_result = self.transport.update(dt, &mut self.renet);
+        if let Err(err) = update_result {
+            self.report_error_once("receive", &err);
+        }
         self.collect();
 
         if self.renet.is_connected() && !self.hello_sent {
@@ -183,7 +199,10 @@ impl Bot {
                 }),
             );
         }
-        let _ = self.transport.send_packets(&mut self.renet);
+        let send_result = self.transport.send_packets(&mut self.renet);
+        if let Err(err) = send_result {
+            self.report_error_once("send", &err);
+        }
     }
 
     fn collect(&mut self) {
