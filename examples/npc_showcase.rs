@@ -56,6 +56,8 @@ const CAR_LINEUP_GAP: f32 = 1.5;
 const SHOT_PEOPLE: &str = "target/npc_showcase_people.png";
 const SHOT_PEOPLE_CLOSE: &str = "target/npc_showcase_people_close.png";
 const SHOT_CARS: &str = "target/npc_showcase_cars.png";
+const SHOT_CAR_FRONT_CLOSE: &str = "target/npc_showcase_car_front_close.png";
+const SHOT_CAR_REAR_CLOSE: &str = "target/npc_showcase_car_rear_close.png";
 const SETTLE_SECS: f32 = 2.0;
 const SHOT_GAP_SECS: f32 = 1.0;
 
@@ -457,11 +459,13 @@ fn percentile(sorted: &[f32], q: f32) -> f32 {
 /// One screenshot: the camera view to set, then the file to save.
 type Shot = (fn() -> Transform, &'static str);
 
-/// Shots in order.
-const SHOTS: [Shot; 3] = [
+/// Shots in order: the wide views, then the sedan close-ups at eye height (1.6 m).
+const SHOTS: [Shot; 5] = [
     (people_wide_camera, SHOT_PEOPLE),
     (people_close_camera, SHOT_PEOPLE_CLOSE),
     (cars_camera, SHOT_CARS),
+    (car_front_close_camera, SHOT_CAR_FRONT_CLOSE),
+    (car_rear_close_camera, SHOT_CAR_REAR_CLOSE),
 ];
 
 /// Lineup for the screenshots. Spawns once the models are ready, then for each shot
@@ -526,8 +530,42 @@ fn cars_camera() -> Transform {
     Transform::from_xyz(4.2, 13.5, -4.).looking_at(Vec3::new(0.5, 1.8, -40.), Vec3::Y)
 }
 
+/// Eye-height view of the sedan from its front-left, 3/4 front. The sedan is the
+/// leftmost car in its row, so the left side is free of neighbours.
+fn car_front_close_camera() -> Transform {
+    car_close_camera(Vec3::new(-3.0, 1.6, 4.6))
+}
+
+/// Eye-height view of the sedan from its rear-left, 3/4 rear.
+fn car_rear_close_camera() -> Transform {
+    car_close_camera(Vec3::new(-3.0, 1.6, -4.6))
+}
+
+/// `local_eye` is in the sedan's own frame (front +Z). It is rotated by the lineup yaw.
+fn car_close_camera(local_eye: Vec3) -> Transform {
+    let yaw = Quat::from_rotation_y(CAR_LINEUP_YAW);
+    let center = Vec3::new(lineup_x()[0], 0., CAR_ROW_Z[0]);
+    let eye = center + yaw * local_eye;
+    Transform::from_translation(eye).looking_at(center + Vec3::Y * 0.8, Vec3::Y)
+}
+
 fn person_x(i: usize) -> f32 {
     (i as f32 - (SHOWCASE_PEOPLE as f32 - 1.) * 0.5) * PERSON_SPACING
+}
+
+/// Centre x of each kind in one car row (the same for every row), left to right.
+fn lineup_x() -> [f32; 6] {
+    let extents = VehicleKind::ALL.map(|kind| {
+        let d = kind.dims();
+        d.width * 0.5 * CAR_LINEUP_YAW.cos().abs() + d.length * 0.5 * CAR_LINEUP_YAW.sin().abs()
+    });
+    let total = extents.iter().sum::<f32>() * 2. + CAR_LINEUP_GAP * (extents.len() - 1) as f32;
+    let mut cursor = -total * 0.5;
+    extents.map(|extent| {
+        let x = cursor + extent;
+        cursor += extent * 2. + CAR_LINEUP_GAP;
+        x
+    })
 }
 
 fn spawn_showcase(commands: &mut Commands, npc: &NpcModelAssets) {
@@ -542,23 +580,11 @@ fn spawn_showcase(commands: &mut Commands, npc: &NpcModelAssets) {
         spawn_person_model(commands, parent, npc, i as u8);
     }
     let yaw = Quat::from_rotation_y(CAR_LINEUP_YAW);
+    let xs = lineup_x();
     for (row, &z) in CAR_ROW_Z.iter().enumerate() {
         let paint = CAR_ROW_PAINT[row];
-        let extents: Vec<f32> = VehicleKind::ALL
-            .iter()
-            .map(|kind| {
-                let d = kind.dims();
-                d.width * 0.5 * CAR_LINEUP_YAW.cos().abs()
-                    + d.length * 0.5 * CAR_LINEUP_YAW.sin().abs()
-            })
-            .collect();
-        let total =
-            extents.iter().sum::<f32>() * 2. + CAR_LINEUP_GAP * (VehicleKind::ALL.len() - 1) as f32;
-        let mut cursor = -total * 0.5;
-        for (kind, extent) in VehicleKind::ALL.iter().zip(&extents) {
+        for (kind, &x) in VehicleKind::ALL.iter().zip(&xs) {
             let dims = kind.dims();
-            let x = cursor + extent;
-            cursor += extent * 2. + CAR_LINEUP_GAP;
             let parent = commands
                 .spawn((
                     Name::new(format!("showcase-{kind:?}")),
