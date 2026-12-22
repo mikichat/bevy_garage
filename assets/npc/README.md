@@ -41,3 +41,18 @@ python tools/npc_3d/build_person.py --raw <raw.npz> --front <front 컷아웃> --
 ```
 
 컷아웃은 `tools/npc_3d/refine_cutout.py`로 먼저 정리한다 (알파 3px 깎기, 배경 halo 제거).
+
+## 차량 (car_sedan.glb)
+
+- 치수 4.6 x 1.8 x 1.45 m (길이 Z, 폭 X, 높이 Y). 바닥 y=0, 정면 +Z, 좌우 대칭. 원점은 차 중심 바닥이다.
+- 삼각형 약 2,100개 (6,000 이하), 파일 약 0.41 MB.
+- 노드: `car_sedan` (루트) > `car_body` (차체 메시) + `wheel_FL`, `wheel_FR`, `wheel_RL`, `wheel_RR` (바퀴 4개).
+  바퀴 노드의 translation은 (±0.77, 0.33, 앞 1.40 / 뒤 -1.45)이고, 원점이 축 중심이다. 바퀴 반지름 0.33, 폭 0.22 (vehicle.rs Sedan).
+- 재질 (차체 메시 프리미티브 5개):
+  - `body_paint`: 옆·지붕·보닛·앞뒤 도색. 텍스처는 회색조 휘도이고, 색은 `baseColorFactor`(선형 RGB, 기본 0.82 0.82 0.84)다.
+    **도색 색은 이 재질의 `baseColorFactor`만 바꾸면 된다.**
+  - `glass`: 옆 창과 앞·뒤 유리.
+  - `underbody_trim`: 밑면, 휠 아치(바퀴 자리), 범퍼 하단, 앞 그릴.
+  - `light_head`, `light_tail`: 앞·뒤 등화 quad.
+- 바퀴 재질은 `tyre`(타이어), `rim`(휠 디스크)이다.
+- 재생성: `tools/npc_3d/build_car.py --kind sedan --side <옆> --front <앞> --rear <뒤> --out assets/npc/car_sedan.glb --work-dir <작업 폴더>`.
