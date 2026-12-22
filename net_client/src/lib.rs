@@ -1,6 +1,7 @@
 // 오픈월드 멀티플레이 클라이언트: 서버 접속, 내 상태 전송, 다른 플레이어 표시
 mod npcs;
 mod remote;
+mod remote_anim;
 
 use bevy::prelude::*;
 use bevy_garage_car::{spawn_car, Car, CarRes, CarWheels, Player};
@@ -58,6 +59,9 @@ impl Plugin for NetClientPlugin {
                 net_message_system,
                 net_send_state_system,
                 interpolate_remote_players_system,
+                remote_anim::link_remote_glb_wheels_system,
+                remote_anim::animate_remote_cars_system,
+                remote_anim::animate_remote_feet_system,
                 npcs::interpolate_server_npcs_system,
                 npcs::expire_server_npcs_system,
             )
