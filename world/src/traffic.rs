@@ -3586,3 +3586,39 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod kind_drive_tests {
+    use crate::hijack::vehicle_spec;
+    use crate::VehicleKind;
+    use bevy_garage_car::drive_harness::{idle_drift, measure, median_metrics};
+
+    const SETTLE_S: f32 = 2.0;
+
+    #[test]
+    fn parked_vehicles_of_every_kind_stay_put_for_60s_without_input() {
+        let mut failures = Vec::new();
+        for kind in VehicleKind::ALL {
+            let d = idle_drift(vehicle_spec(kind), kind.mass(), SETTLE_S);
+            if d.displacement > 1.5 || d.max_avg_speed_1s > 0.05 {
+                failures.push(format!(
+                    "{kind:?}: 순이동 {:.3} m, 1 s 평균 최대 {:.4} m/s",
+                    d.displacement, d.max_avg_speed_1s
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "정지 실패:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    #[ignore = "종별 구동 지표 중앙값 출력용(착지 뒤 시작 시점 3회)"]
+    fn print_kind_drive_metrics() {
+        for kind in VehicleKind::ALL {
+            let runs: Vec<_> = [1.0f32, 1.5, 2.0]
+                .iter()
+                .map(|&s| measure(|| vehicle_spec(kind), kind.mass(), s))
+                .collect();
+            eprintln!("KIND {kind:?} {}", median_metrics(&runs).summary());
+        }
+    }
+}

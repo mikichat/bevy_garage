@@ -64,7 +64,7 @@ fn body_half_height(kind: VehicleKind) -> f32 {
 /// the per-kind maximum steering angle.
 /// The 4-wheel physical rear axle sits at the midpoint of the visual rear
 /// axles, so the 3-axle Truck gets one rear pair between its two rear axles.
-fn vehicle_spec(kind: VehicleKind) -> CarSpec {
+pub(crate) fn vehicle_spec(kind: VehicleKind) -> CarSpec {
     let dims = kind.dims();
     let wheels = kind.wheel_layout();
     let mut spec = CarSpec::with_body(
