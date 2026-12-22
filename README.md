@@ -92,9 +92,9 @@ npx prisma studio
 
 ## Key bindings
 
-- UP, DOWN, LEFT, RIGHT - drive
+- UP, DOWN, LEFT, RIGHT or W, S, A, D - drive (in free camera, arrow keys only)
 - 1, 2, 3, 4, 5, 6 - camera views
-- 0 - free camera with WASDQE(SHIFT) control and mouse
+- 0 - free camera with WASDQE(SHIFT) control and mouse (WASD moves the camera, not the car)
 - RIGHT MOUSE DRAG - rotate view while held
 - MOUSE WHEEL - zoom in/out (camera distance in third-person views, FOV in Driver, Windshield and Free)
 - R - debug mode
