@@ -394,6 +394,7 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
     nz = Nn[..., 2]
     # 옆면(nz~0)일수록 앞/뒤를 50:50으로 섞는다. (앞면=1, 뒷면=0)
     wf = smoothstep(-0.42, 0.42, nz)
+    head = np.zeros(cov.shape)
     if neck_y is not None:
         # 머리는 앞 사진을 우선한다. 뒤 사진의 머리카락이 볼·턱 옆면에 섞여 어두운 얼룩이 되는 것을 막는다.
         head = smoothstep(neck_y - 0.05, neck_y, P[..., 1])
@@ -418,7 +419,15 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
         num = ndi.gaussian_filter(col_valid * w[..., None], sigma=(s, s, 0))
         smooth = num / np.maximum(den, 1e-6)[..., None]
         col = np.where(valid[..., None], col_valid, np.where((den > 1e-3)[..., None], smooth, near))
-    col = tone_down_shading(col, valid, strength=0.3, sigma=size / 20.0)
+    # 음영 완화는 머리 밖에만 적용한다 (얼굴은 앞 사진 색을 그대로 쓴다).
+    toned = tone_down_shading(col, valid, strength=0.3, sigma=size / 20.0)
+    col = np.where((head > 0.5)[..., None], col, toned)
+    # 음영 완화로 어두워진 평균 밝기를 원본 사진 샘플 평균에 맞춘다.
+    lum_w = np.array([0.299, 0.587, 0.114])
+    m = valid
+    if m.any():
+        gain = float((col_valid @ lum_w)[m].mean()) / max(float((col @ lum_w)[m].mean()), 1e-6)
+        col = col * gain
     col = np.clip(col, 0, 1).astype(np.float32)
     bad_sample = cov & (~valid)
     return col, {"front_weight_mean": float(wf[cov].mean()), "covered_ratio": float(cov.mean()),
