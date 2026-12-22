@@ -85,6 +85,11 @@ const PERSON_HALF_WIDTH: f32 = 0.3;
 const OBSTACLE_LOOKAHEAD_MIN: f32 = 20.0;
 /// Margin added to the comfortable stopping distance when deriving the look-ahead.
 const OBSTACLE_LOOKAHEAD_MARGIN: f32 = 2.0;
+/// Stopping room (m) at or below which a car holds its place behind a car obstacle. It
+/// holds until that car leaves its corridor. Without the hold, a car that moves away
+/// slowly (pushed, or rolling) reopens the room each frame, so the NPC keeps closing in
+/// and drives on behind it.
+const CAR_HOLD_ROOM: f32 = 0.1;
 /// Obstacles farther than this horizontally from a car never block it; covers the
 /// longest obstacle look-ahead at cruise speed plus both bodies' extents and
 /// keeps the pre-filter cheap (up to 300 pedestrians are live at once). Worst
@@ -612,6 +617,15 @@ fn obstacle_speed_limit(distance: f32) -> f32 {
     }
 }
 
+/// Whether a car holds its place: its nearest car obstacle is within `CAR_HOLD_ROOM` of
+/// stopping room, or it already holds and that car is still in the corridor.
+fn car_hold(car_room: Option<f32>, holding: bool) -> bool {
+    match car_room {
+        Some(room) => holding || room <= CAR_HOLD_ROOM,
+        None => false,
+    }
+}
+
 /// Smoothly moves `current` toward `target` using the acceleration limit and a
 /// `brake` deceleration limit.
 fn approach_speed_with_brake(current: f32, target: f32, dt: f32, brake: f32) -> f32 {
@@ -965,6 +979,10 @@ pub struct TrafficDriveScratch {
     lane_buckets: LaneBuckets,
     obstacle_buckets: ObstacleBuckets,
     nearby: Vec<Obstacle>,
+    /// Car obstacles of `nearby` only, for the car hold.
+    nearby_cars: Vec<Obstacle>,
+    /// NPC cars holding their place behind a car obstacle.
+    held: HashSet<Entity>,
 }
 
 /// Reusable per-frame scratch buffer of `traffic_spawn_system`.
@@ -1031,7 +1049,7 @@ pub fn traffic_spawn_system(
     graph: Res<RoadGraph>,
     active: Res<ActiveChunks>,
     npcs: Query<(Entity, &NpcCar, &Transform, Option<&VehicleKind>), With<NpcCar>>,
-    player: Query<&Transform, (With<Player>, Without<NpcCar>)>,
+    cars: SpawnCarsQuery,
     models: Option<Res<VehicleModels>>,
     caps: Option<Res<NpcPopulationCaps>>,
     mut cache: Local<Option<LoadedLaneCache>>,
@@ -1075,12 +1093,15 @@ pub fn traffic_spawn_system(
         return;
     }
 
-    let player_poses: Vec<(Vec3, Vec3)> = player
+    // Every physical car keeps spawns out of its radius, including a car left parked
+    // after its player got out. Only the player's car also keeps its front clear.
+    let car_poses: Vec<(Vec3, Vec3, bool)> = cars
         .iter()
-        .map(|tf| {
+        .map(|(tf, is_player)| {
             (
                 tf.translation,
                 flat(tf.rotation * Vec3::Z).normalize_or_zero(),
+                is_player,
             )
         })
         .collect();
@@ -1105,8 +1126,13 @@ pub fn traffic_spawn_system(
         if !active.0.contains(&chunk_of(ground)) {
             continue;
         }
-        if player_poses.iter().any(|&(player_pos, player_forward)| {
-            spawn_point_blocked_by_player(player_pos, player_forward, ground)
+        if car_poses.iter().any(|&(car_pos, car_forward, is_player)| {
+            if is_player {
+                spawn_point_blocked_by_player(car_pos, car_forward, ground)
+            } else {
+                flat(ground - car_pos).length_squared()
+                    < PLAYER_SPAWN_CLEARANCE * PLAYER_SPAWN_CLEARANCE
+            }
         }) {
             continue;
         }
@@ -1352,6 +1378,10 @@ pub(crate) fn follow_target(
 /// Moves NPC cars along lanes, turns at intersections, obeys signals, keeps distance
 /// from the car ahead, and stops for the player or any physical car in front of it.
 /// Player cars, physical cars and pedestrians that NPC traffic must avoid.
+/// Physical cars (the player's, parked and hijacked ones), with whether each is the player's.
+type SpawnCarsQuery<'w, 's> =
+    Query<'w, 's, (&'static Transform, Has<Player>), (With<Car>, Without<NpcCar>)>;
+
 type TrafficObstaclesQuery<'w, 's> = Query<
     'w,
     's,
@@ -1481,6 +1511,9 @@ pub fn traffic_drive_system(
     }
     scratch.lane_buckets.rebuild(snapshots);
     scratch.obstacle_buckets.rebuild(obstacle_list);
+    scratch
+        .held
+        .retain(|entity| scratch.snapshot_index.contains_key(entity));
 
     let physics = if physics_driven {
         rapier.single().ok()
@@ -1564,6 +1597,29 @@ pub fn traffic_drive_system(
                 obstacle_limit = obstacle_speed_limit(room);
                 target_speed = target_speed.min(obstacle_limit);
                 stop_cap = stop_cap.min(car.progress + room);
+            }
+
+            // A car obstacle that is (nearly) touching holds this car until it leaves the
+            // corridor, so a car that moves away slowly is not followed into it.
+            scratch.nearby_cars.clear();
+            scratch
+                .nearby_cars
+                .extend(nearby_obstacles.iter().filter(|o| !o.is_person).copied());
+            let car_room = blocking_obstacle_room(
+                my_pos,
+                my_forward,
+                &scratch.nearby_cars,
+                lookahead,
+                my_half_length,
+                my_half_width,
+            );
+            if car_hold(car_room, scratch.held.contains(&entity)) {
+                scratch.held.insert(entity);
+                obstacle_limit = 0.0;
+                target_speed = 0.0;
+                stop_cap = stop_cap.min(car.progress);
+            } else {
+                scratch.held.remove(&entity);
             }
 
             target_speed = target_speed.clamp(0.0, car.cruise);
@@ -3050,7 +3106,8 @@ mod tests {
                     if *npc_ref.get::<RigidBody>().unwrap() == RigidBody::KinematicVelocityBased {
                         npc_ref.get_mut::<Velocity>().unwrap().linear = Vec3::Z * npc_speed;
                     } else {
-                        npc_ref.get_mut::<Transform>().unwrap().translation.z += npc_speed * PHYSICS_DT;
+                        npc_ref.get_mut::<Transform>().unwrap().translation.z +=
+                            npc_speed * PHYSICS_DT;
                     }
                 }
                 app.update();
@@ -3065,8 +3122,20 @@ mod tests {
             }
             // Gap between the car's rear and the NPC's front: negative means the NPC
             // has passed through the car.
-            let target_z = app.world().entity(target).get::<Transform>().unwrap().translation.z;
-            let npc_z = app.world().entity(npc).get::<Transform>().unwrap().translation.z;
+            let target_z = app
+                .world()
+                .entity(target)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .z;
+            let npc_z = app
+                .world()
+                .entity(npc)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .z;
             let gap = target_z - npc_z - npc_half - target_half_length;
             results.push((npc_speed, max_target_speed, gap));
         }
@@ -3177,13 +3246,343 @@ mod tests {
             assert!(!overlap, "player and NPC car overlap at frame {frame}");
         }
 
-        let player_pos = app.world().entity(player).get::<Transform>().unwrap().translation;
-        let npc_pos = app.world().entity(npc).get::<Transform>().unwrap().translation;
+        let player_pos = app
+            .world()
+            .entity(player)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
+        let npc_pos = app
+            .world()
+            .entity(npc)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
         let player_lateral = flat(player_pos - lane_ground).dot(lane_right).abs();
-        assert!(player_lateral > 3.0, "player never left the lane: {player_lateral} m");
+        assert!(
+            player_lateral > 3.0,
+            "player never left the lane: {player_lateral} m"
+        );
         assert!(
             flat(npc_pos - npc_start).length() > 50.0,
             "NPC stopped driving instead of yielding"
+        );
+    }
+
+    /// A car that moves forward slowly ahead of a stopped NPC (pushed, or rolling away)
+    /// must not be followed. The NPC stops at its gap and keeps its place while the car
+    /// stays in its corridor, and never drives into the car.
+    #[test]
+    fn npc_holds_its_gap_behind_a_car_that_moves_away_slowly() {
+        use bevy::world_serialization::WorldAsset;
+        use bevy_garage_car::spawn_car_with_spec;
+
+        let models = {
+            let mut meshes = Assets::<Mesh>::default();
+            let mut materials = Assets::<StandardMaterial>::default();
+            VehicleModels::build(&mut meshes, &mut materials)
+        };
+        let mut app = physics_test_app(&models);
+        let graph = RoadGraph::grid(crate::GRID, BLOCK);
+        app.insert_resource(RoadGraph::grid(crate::GRID, BLOCK))
+            .insert_resource(SignalClockOffset::default())
+            .add_systems(Update, traffic_drive_system);
+        let spec = CarSpec::default();
+        let kind = VehicleKind::Sedan;
+        let wheel_scene = Handle::<WorldAsset>::default();
+        let npc_car = NpcCar {
+            edge: 0,
+            from: 0,
+            progress: 10.0,
+            speed: 14.0,
+            cruise: 14.0,
+            next_edge: None,
+            turn: None,
+        };
+        let (npc_ground, fwd) = car_pose(&graph, &npc_car);
+        // The harness ground covers only the origin, so lay a plate under this lane.
+        app.world_mut().spawn((
+            Transform::from_xyz(npc_ground.x, -0.5, npc_ground.z),
+            RigidBody::Fixed,
+            Collider::cuboid(200.0, 0.5, 200.0),
+            Friction::coefficient(1.0),
+        ));
+        let car_ground = car_pose(
+            &graph,
+            &NpcCar {
+                edge: 0,
+                from: 0,
+                progress: 50.0,
+                speed: 0.0,
+                cruise: 0.0,
+                next_edge: None,
+                turn: None,
+            },
+        )
+        .0;
+        let car = {
+            let mut commands = app.world_mut().commands();
+            spawn_car_with_spec(
+                &mut commands,
+                None,
+                &wheel_scene,
+                true,
+                Transform::from_translation(car_ground + Vec3::Y * (spec.ground_offset() + 0.06))
+                    .with_rotation(yaw_rotation(fwd)),
+                CarSpec::default(),
+                1000.0,
+            )
+        };
+        app.world_mut().flush();
+        app.finish();
+        for _ in 0..120 {
+            app.update();
+        }
+        let npc = {
+            let mut commands = app.world_mut().commands();
+            spawn_npc_car(
+                &mut commands,
+                &models,
+                kind,
+                0,
+                npc_car,
+                npc_ground + Vec3::Y * kind.dims().height * 0.5,
+                yaw_rotation(fwd),
+            )
+        };
+        app.world_mut().flush();
+
+        let push = fwd * 0.5;
+        let car_half = spec.size.hl;
+        let npc_half = kind.dims().half_length();
+        let mut hold_frame = None;
+        let mut progress_at_hold = 0.0_f32;
+        let mut last = (0.0_f32, 0.0_f32);
+        for frame in 0..60 * 20 {
+            {
+                let mut car_ref = app.world_mut().entity_mut(car);
+                let mut velocity = car_ref.get_mut::<Velocity>().unwrap();
+                velocity.linear = Vec3::new(push.x, velocity.linear.y, push.z);
+            }
+            app.update();
+            let car_tf = *app.world().entity(car).get::<Transform>().unwrap();
+            let npc_tf = *app.world().entity(npc).get::<Transform>().unwrap();
+            let logic = app.world().entity(npc).get::<NpcCar>().unwrap();
+            let (logic_speed, logic_progress) = (logic.speed, logic.progress);
+            let gap = flat(car_tf.translation - npc_tf.translation).dot(fwd) - car_half - npc_half;
+            last = (gap, logic_speed);
+            assert!(
+                gap > -0.05,
+                "frame {frame}: NPC drove into the car (gap {gap} m)"
+            );
+            if hold_frame.is_none() && gap < 1.0 && logic_speed < 0.05 {
+                hold_frame = Some(frame);
+                progress_at_hold = logic_progress;
+            }
+            // After it has stopped at its gap it must not follow the car forward.
+            if let Some(start) = hold_frame {
+                if frame >= start + 60 {
+                    assert!(
+                        logic_speed < 0.05,
+                        "frame {frame}: NPC follows the car at {logic_speed} m/s (gap {gap} m)"
+                    );
+                    assert!(
+                        logic_progress - progress_at_hold < 0.05,
+                        "frame {frame}: NPC advanced {} m behind a car it had stopped for",
+                        logic_progress - progress_at_hold
+                    );
+                }
+            }
+        }
+        assert!(
+            hold_frame.is_some(),
+            "the NPC never stopped behind the car (final gap {} m, speed {} m/s)",
+            last.0,
+            last.1
+        );
+    }
+
+    /// The `NpcSim` server path: the same drive system without physics, with the car
+    /// moved by the test each frame like a player the server updates from the client.
+    #[test]
+    fn headless_npc_holds_its_gap_behind_a_car_that_moves_away_slowly() {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+
+        let models = {
+            let mut meshes = Assets::<Mesh>::default();
+            let mut materials = Assets::<StandardMaterial>::default();
+            VehicleModels::build(&mut meshes, &mut materials)
+        };
+        let graph = RoadGraph::grid(crate::GRID, BLOCK);
+        let mut app = App::new();
+        app.add_plugins((TransformPlugin, TimePlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(PHYSICS_DT),
+            ))
+            .insert_resource(RoadGraph::grid(crate::GRID, BLOCK))
+            .insert_resource(SignalClockOffset::default())
+            .add_systems(Update, traffic_drive_system);
+        let kind = VehicleKind::Sedan;
+        let npc_car = NpcCar {
+            edge: 0,
+            from: 0,
+            progress: 10.0,
+            speed: 14.0,
+            cruise: 14.0,
+            next_edge: None,
+            turn: None,
+        };
+        let (npc_ground, fwd) = car_pose(&graph, &npc_car);
+        let car_ground = car_pose(
+            &graph,
+            &NpcCar {
+                progress: 50.0,
+                ..npc_car
+            },
+        )
+        .0;
+        let car = app
+            .world_mut()
+            .spawn((
+                Player,
+                Car::default(),
+                CarSpec::default(),
+                Transform::from_translation(car_ground + Vec3::Y * 0.5)
+                    .with_rotation(yaw_rotation(fwd)),
+            ))
+            .id();
+        let npc = {
+            let mut commands = app.world_mut().commands();
+            spawn_npc_car(
+                &mut commands,
+                &models,
+                kind,
+                0,
+                npc_car,
+                npc_ground + Vec3::Y * kind.dims().height * 0.5,
+                yaw_rotation(fwd),
+            )
+        };
+        app.world_mut().flush();
+        app.update();
+
+        let push = fwd * 0.5;
+        let car_half = CarSpec::default().size.hl;
+        let npc_half = kind.dims().half_length();
+        let mut hold_frame = None;
+        let mut progress_at_hold = 0.0_f32;
+        let mut last = (0.0_f32, 0.0_f32);
+        for frame in 0..60 * 20 {
+            {
+                let mut car_tf = app.world_mut().entity_mut(car);
+                let mut tf = car_tf.get_mut::<Transform>().unwrap();
+                tf.translation += push * PHYSICS_DT;
+            }
+            app.update();
+            let car_tf = *app.world().entity(car).get::<Transform>().unwrap();
+            let npc_tf = *app.world().entity(npc).get::<Transform>().unwrap();
+            let logic = app.world().entity(npc).get::<NpcCar>().unwrap();
+            let (logic_speed, logic_progress) = (logic.speed, logic.progress);
+            let gap = flat(car_tf.translation - npc_tf.translation).dot(fwd) - car_half - npc_half;
+            last = (gap, logic_speed);
+            assert!(
+                gap > -0.05,
+                "frame {frame}: NPC drove into the car (gap {gap} m)"
+            );
+            if hold_frame.is_none() && gap < 1.0 && logic_speed < 0.05 {
+                hold_frame = Some(frame);
+                progress_at_hold = logic_progress;
+            }
+            if let Some(start) = hold_frame {
+                if frame >= start + 60 {
+                    assert!(
+                        logic_speed < 0.05,
+                        "frame {frame}: NPC follows the car at {logic_speed} m/s"
+                    );
+                    assert!(
+                        logic_progress - progress_at_hold < 0.05,
+                        "frame {frame}: NPC advanced {} m behind a car it had stopped for",
+                        logic_progress - progress_at_hold
+                    );
+                }
+            }
+        }
+        assert!(
+            hold_frame.is_some(),
+            "the NPC never stopped behind the car (final gap {} m, speed {} m/s)",
+            last.0,
+            last.1
+        );
+    }
+
+    /// An NPC that starts with its front past a stopped car's rear must stop there, not
+    /// drive on through the car.
+    #[test]
+    fn npc_starting_against_a_stopped_car_stops_without_driving_on() {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+
+        let models = {
+            let mut meshes = Assets::<Mesh>::default();
+            let mut materials = Assets::<StandardMaterial>::default();
+            VehicleModels::build(&mut meshes, &mut materials)
+        };
+        let graph = RoadGraph::grid(crate::GRID, BLOCK);
+        let mut app = App::new();
+        app.add_plugins((TransformPlugin, TimePlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(PHYSICS_DT),
+            ))
+            .insert_resource(RoadGraph::grid(crate::GRID, BLOCK))
+            .insert_resource(SignalClockOffset::default())
+            .add_systems(Update, traffic_drive_system);
+        let kind = VehicleKind::Sedan;
+        let npc_car = NpcCar {
+            edge: 0,
+            from: 0,
+            progress: 10.0,
+            speed: 8.0,
+            cruise: 8.0,
+            next_edge: None,
+            turn: None,
+        };
+        let (npc_ground, fwd) = car_pose(&graph, &npc_car);
+        // Car centre 0.3 m ahead of the NPC's front bumper: already overlapping.
+        let car_centre =
+            npc_ground + fwd * (kind.dims().half_length() - 0.3 + CarSpec::default().size.hl);
+        app.world_mut().spawn((
+            Player,
+            Car::default(),
+            CarSpec::default(),
+            Transform::from_translation(car_centre + Vec3::Y * 0.5)
+                .with_rotation(yaw_rotation(fwd)),
+        ));
+        let npc = {
+            let mut commands = app.world_mut().commands();
+            spawn_npc_car(
+                &mut commands,
+                &models,
+                kind,
+                0,
+                npc_car,
+                npc_ground + Vec3::Y * kind.dims().height * 0.5,
+                yaw_rotation(fwd),
+            )
+        };
+        app.world_mut().flush();
+        // Braking from 8 m/s at the comfortable 4 m/s^2 takes 2 s; allow 5 s.
+        for _ in 0..300 {
+            app.update();
+        }
+        let logic = app.world().entity(npc).get::<NpcCar>().unwrap();
+        assert!(
+            logic.speed < 0.05,
+            "NPC still driving at {} m/s",
+            logic.speed
+        );
+        assert!(
+            logic.progress < 10.0 + 0.1,
+            "NPC drove on to progress {} through the car",
+            logic.progress
         );
     }
 }
