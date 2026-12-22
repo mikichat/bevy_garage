@@ -306,23 +306,39 @@ impl Plugin for WorldPlugin {
             .add_message::<ChunkLoaded>()
             .add_message::<ChunkUnloaded>()
             .add_message::<HijackRequest>()
-            .add_systems(Startup, (world_ground_start_system, vehicle_models_start_system))
+            .add_systems(
+                Startup,
+                (
+                    world_ground_start_system,
+                    vehicle_models_start_system,
+                    pedestrian_assets_start_system,
+                ),
+            )
             .add_systems(
                 Update,
                 (
                     chunk_streaming_system,
                     spawn_chunk_system.after(chunk_streaming_system),
                     signal_light_system,
-                    traffic_spawn_system.after(chunk_streaming_system),
+                    traffic_spawn_system
+                        .after(chunk_streaming_system)
+                        .run_if(npc::local_npc_authority),
                     traffic_drive_system
                         .after(traffic_spawn_system)
-                        .after(pedestrian_walk_system),
+                        .after(pedestrian_walk_system)
+                        .run_if(npc::local_npc_authority),
                     enter_exit_car_system.after(bevy_garage_car::CarSet::Input),
                     player_on_foot_system.after(enter_exit_car_system),
                     hijack_system.after(enter_exit_car_system),
                     interaction_prompt_system.after(hijack_system),
-                    pedestrian_spawn_system.after(chunk_streaming_system),
-                    pedestrian_walk_system.after(pedestrian_spawn_system),
+                    pedestrian_spawn_system
+                        .after(chunk_streaming_system)
+                        .run_if(npc::local_npc_authority),
+                    pedestrian_walk_system
+                        .after(pedestrian_spawn_system)
+                        .run_if(npc::local_npc_authority),
+                    npc_car_puppet_system,
+                    npc_ped_puppet_system,
                 ),
             );
     }
