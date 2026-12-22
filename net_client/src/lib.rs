@@ -2,7 +2,7 @@
 mod remote;
 
 use bevy::prelude::*;
-use bevy_garage_car::{Car, CarRes, CarWheels, Player};
+use bevy_garage_car::{spawn_car, Car, CarRes, CarWheels, Player};
 use bevy_garage_net::{
     connection_config, decode, encode, Body, ClientMessage, PlayerId, PlayerState, ServerMessage,
     PROTOCOL_ID, RELIABLE, TICK_HZ, UNRELIABLE,
@@ -105,6 +105,7 @@ pub(crate) struct NetSession {
     hello_sent: bool,
     my_id: Option<PlayerId>,
     slot_applied: bool,
+    pending_slot: Option<u8>,
     last_tick: Option<u32>,
     state_seq: u32,
     state_acc: f32,
@@ -236,6 +237,7 @@ fn cleanup_disconnected(
     session.hello_sent = false;
     session.my_id = None;
     session.slot_applied = false;
+    session.pending_slot = None;
     session.last_tick = None;
     session.state_seq = 0;
     session.state_acc = 0.0;
@@ -262,7 +264,6 @@ fn net_message_system(
     mut meshes: Option<ResMut<Assets<Mesh>>>,
     mut materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut cars: OffsetCarQuery,
-    mut other_transforms: Query<&mut Transform, Without<Car>>,
 ) {
     if !session.connected {
         inbox.0.clear();
@@ -283,10 +284,11 @@ fn net_message_system(
                 }
                 let offset = clock_sync.observe(world_time, time.elapsed_secs_f64());
                 clock.0 = offset;
-                if !session.slot_applied {
-                    session.slot_applied = true;
-                    if slot > 0 {
-                        apply_spawn_slot(&mut cars, &mut other_transforms, slot);
+                if !session.slot_applied && session.pending_slot.is_none() {
+                    if slot == 0 {
+                        session.slot_applied = true;
+                    } else {
+                        session.pending_slot = Some(slot);
                     }
                 }
             }
@@ -321,6 +323,12 @@ fn net_message_system(
             }
         }
     }
+    if let Some(slot) = session.pending_slot {
+        if apply_spawn_slot(&mut commands, car_res.as_deref(), &mut cars, slot) {
+            session.pending_slot = None;
+            session.slot_applied = true;
+        }
+    }
 }
 
 fn welcome_line(server: SocketAddr, slot: u8) -> String {
@@ -344,27 +352,44 @@ fn slot_offset(slot: u8) -> f32 {
     (slot % slots_per_lane) as f32 * SPAWN_SLOT_SPACING
 }
 
+/// Teleports the player car to its spawn slot by respawning it at the moved pose.
+///
+/// Editing `Transform` in place is not reliable once the car's glTF scene adds
+/// children: Rapier's manual transform propagation runs without
+/// `mark_dirty_trees`, so `GlobalTransform` stays stale, change detection misses
+/// the edit, and writeback restores the old position. Returns false when the
+/// car or its scene handles are not available yet, so the caller retries later.
 fn apply_spawn_slot(
+    commands: &mut Commands,
+    car_res: Option<&CarRes>,
     cars: &mut OffsetCarQuery,
-    other_transforms: &mut Query<&mut Transform, Without<Car>>,
     slot: u8,
-) {
+) -> bool {
     let offset = slot_offset(slot);
     if offset == 0.0 {
-        return;
+        return true;
     }
-    let Ok((mut transform, wheels)) = cars.single_mut() else {
-        return;
+    let Ok((entity, transform, wheels)) = cars.single_mut() else {
+        return false;
     };
-    let displacement = transform.rotation * Vec3::Z * offset;
-    transform.translation += displacement;
-    if let Some(wheels) = wheels {
-        for &wheel in &wheels.entities {
-            if let Ok(mut wheel_transform) = other_transforms.get_mut(wheel) {
-                wheel_transform.translation += displacement;
-            }
-        }
+    let Some(car_res) = car_res else {
+        return false;
+    };
+    let (Some(car_scene), Some(wheel_scene)) =
+        (car_res.car_scene.as_ref(), car_res.wheel_scene.as_ref())
+    else {
+        return false;
+    };
+    let moved = Transform {
+        translation: transform.translation + transform.rotation * Vec3::Z * offset,
+        ..*transform
+    };
+    commands.entity(entity).despawn();
+    if let Some(mut wheels) = wheels {
+        wheels.despawn(commands);
     }
+    spawn_car(commands, car_scene, wheel_scene, true, moved);
+    true
 }
 
 type LocalCarQuery<'w, 's> = Query<
@@ -384,7 +409,11 @@ type LocalFootQuery<'w, 's> = Query<'w, 's, &'static Transform, (With<FootCharac
 type OffsetCarQuery<'w, 's> = Query<
     'w,
     's,
-    (&'static mut Transform, Option<&'static CarWheels>),
+    (
+        Entity,
+        &'static Transform,
+        Option<&'static mut CarWheels>,
+    ),
     (With<Car>, With<Player>),
 >;
 
@@ -889,34 +918,222 @@ mod tests {
         assert_eq!(world.resource::<SignalClockOffset>().0, clock_after_good);
     }
 
+    #[derive(Clone, Copy, Debug)]
+    struct CarPose {
+        body: Vec3,
+        wheels: [Vec3; 4],
+    }
+
+    fn spawn_test_car(app: &mut App, translation: Vec3) -> Entity {
+        let scene = Handle::<WorldAsset>::default();
+        let car = {
+            let mut commands = app.world_mut().commands();
+            bevy_garage_car::spawn_car_with_spec(
+                &mut commands,
+                Some(&scene),
+                &scene,
+                true,
+                Transform::from_translation(translation),
+                bevy_garage_car::CarSpec::default(),
+                1000.0,
+            )
+        };
+        app.world_mut().flush();
+        car
+    }
+
+    /// Returns the current player car pose and asserts a single `Player` marker.
+    fn current_car_pose(app: &mut App) -> CarPose {
+        let world = app.world_mut();
+        let mut cars_query = world.query_filtered::<(
+            Entity,
+            &Transform,
+            &CarWheels,
+        ), (With<Car>, With<Player>)>();
+        let cars: Vec<(Entity, Transform, [Entity; 4])> = cars_query
+            .iter(world)
+            .map(|(entity, transform, wheels)| (entity, *transform, wheels.entities))
+            .collect();
+        assert_eq!(cars.len(), 1, "expected exactly one player car");
+        let (_, body, wheels) = cars[0];
+        let mut players = world.query_filtered::<Entity, With<Player>>();
+        assert_eq!(
+            players.iter(world).count(),
+            1,
+            "expected exactly one Player entity"
+        );
+        let mut wheel_query = world.query::<&Transform>();
+        let wheels = wheels.map(|wheel| {
+            wheel_query
+                .get(world, wheel)
+                .expect("wheel entity is alive")
+                .translation
+        });
+        CarPose {
+            body: body.translation,
+            wheels,
+        }
+    }
+
+    fn welcome_offset_probe_app() -> App {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use bevy::transform::TransformPlugin;
+        use bevy_garage_car::{CarSpec, STATIC_GROUP};
+        use bevy_rapier3d::prelude::{
+            Collider, ColliderScale, CollisionGroups, Friction, Group, NoUserData,
+            RapierPhysicsPlugin, Restitution, RigidBody, TimestepMode,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            TransformPlugin,
+            TimePlugin,
+            RapierPhysicsPlugin::<NoUserData>::default(),
+        ));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f64(1.0 / 144.0),
+        ));
+        app.insert_resource(TimestepMode::Interpolated {
+            dt: 1.0 / 60.0,
+            time_scale: 1.0,
+            substeps: 20,
+        });
+        app.insert_resource(NetConfig {
+            server: "127.0.0.1:5000".parse().expect("test server"),
+            name: "tester".to_string(),
+        })
+        .insert_resource(NetSession {
+            connected: true,
+            ..default()
+        })
+        .insert_resource(NetInbox::default())
+        .insert_resource(ClockSync::default())
+        .insert_resource(SignalClockOffset::default())
+        .insert_resource(RemotePlayers::default())
+        .insert_resource(CarRes {
+            car_scene: Some(Handle::default()),
+            wheel_scene: Some(Handle::default()),
+            show_rays: false,
+        })
+        .add_systems(Update, net_message_system);
+
+        app.world_mut().spawn((
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            RigidBody::Fixed,
+            Collider::cuboid(1000.0, 0.5, 1000.0),
+            ColliderScale::Absolute(Vec3::ONE),
+            Friction::coefficient(3.0),
+            Restitution::coefficient(0.0),
+            CollisionGroups::new(STATIC_GROUP, Group::ALL),
+        ));
+
+        let car_scene = Handle::<WorldAsset>::default();
+        let wheel_scene = Handle::<WorldAsset>::default();
+        let car = {
+            let mut commands = app.world_mut().commands();
+            bevy_garage_car::spawn_car_with_spec(
+                &mut commands,
+                Some(&car_scene),
+                &wheel_scene,
+                true,
+                Transform::from_xyz(0.0, 0.41, 0.0),
+                CarSpec::default(),
+                1000.0,
+            )
+        };
+        app.world_mut().flush();
+        app.finish();
+        let wheels = app
+            .world()
+            .entity(car)
+            .get::<CarWheels>()
+            .expect("spawned car has wheels")
+            .entities;
+        // A loaded glTF scene instance parents its root under the body and each
+        // wheel. That child hierarchy triggers the parallel transform propagation
+        // path where in-place Transform edits were being reverted by writeback.
+        for parent in std::iter::once(car).chain(wheels) {
+            let child = app
+                .world_mut()
+                .spawn((Transform::default(), Visibility::Inherited))
+                .id();
+            app.world_mut().entity_mut(parent).add_child(child);
+        }
+        app
+    }
+
+    fn run_welcome_probe(welcome_frame: Option<usize>, total_frames: usize) -> CarPose {
+        let mut app = welcome_offset_probe_app();
+        for frame in 0..total_frames {
+            if Some(frame) == welcome_frame {
+                app.world_mut()
+                    .resource_mut::<NetInbox>()
+                    .0
+                    .push(ServerMessage::Welcome {
+                        id: 1,
+                        slot: 1,
+                        world_time: 0.0,
+                    });
+            }
+            app.update();
+        }
+        current_car_pose(&mut app)
+    }
+
+    #[test]
+    fn welcome_spawn_offset_survives_every_receive_frame_at_144_fps() {
+        let mut failures = Vec::new();
+        for welcome_frame in 0..=20 {
+            let total_frames = welcome_frame + 31;
+            let baseline = run_welcome_probe(None, total_frames);
+            let shifted = run_welcome_probe(Some(welcome_frame), total_frames);
+            let body_delta = shifted.body - baseline.body;
+            let expected = Vec3::new(0.0, 0.0, 7.0);
+            // Allow suspension settling and straight-line creep differences.
+            let tolerance = 0.5;
+            if !body_delta.abs_diff_eq(expected, tolerance) {
+                failures.push(format!(
+                    "frame {welcome_frame}: body delta {body_delta:?} != {expected:?}"
+                ));
+            }
+            for (index, (wheel, base_wheel)) in shifted
+                .wheels
+                .iter()
+                .zip(baseline.wheels.iter())
+                .enumerate()
+            {
+                let delta = *wheel - *base_wheel;
+                if !delta.abs_diff_eq(expected, tolerance) {
+                    failures.push(format!(
+                        "frame {welcome_frame}: wheel {index} delta {delta:?} != {expected:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "slot offset lost at 144 fps:\n{}",
+            failures.join("\n")
+        );
+    }
+
     #[test]
     fn welcome_moves_car_and_all_four_wheels_once() {
         let mut app = remote_test_app();
-        let wheel_entities: Vec<Entity> = (0..4)
-            .map(|i| {
-                app.world_mut()
-                    .spawn(Transform::from_xyz(i as f32, 0.4, 0.0))
-                    .id()
-            })
-            .collect();
-        let wheel_transforms: Vec<Transform> = wheel_entities
-            .iter()
-            .map(|e| *app.world().entity(*e).get::<Transform>().unwrap())
-            .collect();
-        let car = app
-            .world_mut()
-            .spawn((
-                Player,
-                Car::default(),
-                CarWheels::new([
-                    wheel_entities[0],
-                    wheel_entities[1],
-                    wheel_entities[2],
-                    wheel_entities[3],
-                ]),
-                Transform::from_xyz(0.0, 0.41, 0.0),
-            ))
-            .id();
+        let old_car = spawn_test_car(&mut app, Vec3::new(0.0, 0.41, 0.0));
+        let old_wheels = app
+            .world()
+            .entity(old_car)
+            .get::<CarWheels>()
+            .expect("spawned car has wheels")
+            .entities;
+        let before: [Vec3; 4] = old_wheels.map(|wheel| {
+            app.world()
+                .entity(wheel)
+                .get::<Transform>()
+                .expect("wheel transform")
+                .translation
+        });
 
         app.world_mut()
             .resource_mut::<NetInbox>()
@@ -928,16 +1145,18 @@ mod tests {
             });
         app.update();
 
+        assert!(app.world().get_entity(old_car).is_err());
+        for old_wheel in old_wheels {
+            assert!(app.world().get_entity(old_wheel).is_err());
+        }
+        let shifted = current_car_pose(&mut app);
         let expected = Vec3::new(0.0, 0.0, 14.0);
         assert!(approx_vec(
-            app.world().entity(car).get::<Transform>().unwrap().translation,
+            shifted.body,
             Vec3::new(0.0, 0.41, 0.0) + expected
         ));
-        for (entity, before) in wheel_entities.iter().zip(wheel_transforms.iter()) {
-            assert!(approx_vec(
-                app.world().entity(*entity).get::<Transform>().unwrap().translation,
-                before.translation + expected
-            ));
+        for (wheel, before) in shifted.wheels.iter().zip(before) {
+            assert!(approx_vec(*wheel, before + expected));
         }
         assert!((app.world().resource::<SignalClockOffset>().0 - 5.0).abs() < 0.5);
 
@@ -951,10 +1170,35 @@ mod tests {
                 world_time: 5.1,
             });
         app.update();
-        assert!(approx_vec(
-            app.world().entity(car).get::<Transform>().unwrap().translation,
-            Vec3::new(0.0, 0.41, 14.0)
-        ));
+        let again = current_car_pose(&mut app);
+        assert!(approx_vec(again.body, Vec3::new(0.0, 0.41, 14.0)));
+    }
+
+    #[test]
+    fn welcome_before_car_exists_applies_offset_when_car_spawns() {
+        let mut app = remote_test_app();
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::Welcome {
+                id: 1,
+                slot: 1,
+                world_time: 5.0,
+            });
+        app.update();
+        {
+            let session = app.world().resource::<NetSession>();
+            assert!(!session.slot_applied);
+            assert_eq!(session.pending_slot, Some(1));
+        }
+
+        spawn_test_car(&mut app, Vec3::new(0.0, 0.41, 0.0));
+        app.update();
+        let shifted = current_car_pose(&mut app);
+        assert!(approx_vec(shifted.body, Vec3::new(0.0, 0.41, 7.0)));
+        let session = app.world().resource::<NetSession>();
+        assert!(session.slot_applied);
+        assert_eq!(session.pending_slot, None);
     }
 
     #[test]

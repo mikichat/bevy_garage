@@ -11,3 +11,7 @@ bevy_garage_world = { workspace = true }
 bevy_rapier3d = { workspace = true }
 renet = { workspace = true }
 renet_netcode = { workspace = true }
+
+[dev-dependencies]
+# Tests mirror the game build, which enables Bevy's parallel transform propagation.
+bevy = { workspace = true, default-features = false, features = ["multi_threaded"] }
