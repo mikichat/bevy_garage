@@ -301,7 +301,8 @@ pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(RoadGraph::grid(GRID, BLOCK))
+        app.add_plugins(npc_models::NpcModelsPlugin)
+            .insert_resource(RoadGraph::grid(GRID, BLOCK))
             .init_resource::<ActiveChunks>()
             .init_resource::<SignalClockOffset>()
             .init_resource::<NpcAuthority>()

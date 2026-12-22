@@ -199,7 +199,7 @@ type PedPuppetPoseQuery<'w, 's> = Query<
     's,
     (
         &'static NpcPedPose,
-        &'static PedLegs,
+        Option<&'static PedLegs>,
         &'static mut Transform,
     ),
     (Changed<NpcPedPose>, Without<PedLeg>),
@@ -215,6 +215,10 @@ pub(crate) fn npc_ped_puppet_system(mut puppets: PedPuppetPoseQuery, mut legs: P
         let roll = pose.roll.clamp(-1.0, 1.0);
         transform.rotation =
             Quat::from_rotation_y(pose.yaw) * Quat::from_rotation_z(-roll * FRAC_PI_2);
+        // Real person models take their swing from `PersonGait` instead (npc_models.rs).
+        let Some(ped_legs) = ped_legs else {
+            continue;
+        };
         let swing = pose.swing.clamp(-1.0, 1.0) * LEG_SWING;
         if let Ok(mut leg) = legs.get_mut(ped_legs.left) {
             set_leg_transform(&mut leg, HIP_X, swing);

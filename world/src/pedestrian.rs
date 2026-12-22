@@ -8,6 +8,7 @@ use rand::{RngExt, SeedableRng};
 use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+use crate::npc_models::{attach_person_model, NpcModelAssets};
 use crate::{
     chunk_of, ActiveChunks, NpcCar, NpcPedPose, NpcPopulationCaps, Pedestrian, RoadAxis, RoadGraph,
     SignalClockOffset, VehicleKind, CROSSWALK_WIDTH, PED_CROSS_SPEED, PED_LOOKS, ROAD_HALF_WIDTH,
@@ -38,9 +39,13 @@ const ASPHALT_TOP: f32 = 0.01;
 /// width, within which an NPC car keeps a pedestrian from starting to cross.
 const CROSSWALK_CAR_CLEARANCE: f32 = 0.5;
 /// Distance covered by one full two-step walk cycle (metres).
-const STRIDE_LENGTH: f32 = 1.4;
+pub(crate) const STRIDE_LENGTH: f32 = 1.4;
 /// Maximum leg swing angle (radians).
 pub(crate) const LEG_SWING: f32 = 0.45;
+/// Height of the lowest body point above the ground while lying flat (metres). Half the
+/// width of the person GLB (about 0.31 m). Capsule visuals float about 0.1 m higher while
+/// lying. The same value is used on the server, so every client agrees.
+pub const PED_LYING_LIFT: f32 = 0.32;
 
 /// Minimum horizontal speed (m/s) of a player-driven car that knocks a pedestrian down.
 const KNOCK_SPEED_THRESHOLD: f32 = 1.5;
@@ -322,6 +327,8 @@ pub struct PedestrianAssets {
     shirt_materials: Vec<Handle<StandardMaterial>>,
     pants_material: Handle<StandardMaterial>,
     skin_material: Handle<StandardMaterial>,
+    /// Real person scenes once loaded. `None` keeps the capsule humanoid.
+    pub(crate) real: Option<NpcModelAssets>,
 }
 
 impl PedestrianAssets {
@@ -361,6 +368,7 @@ impl PedestrianAssets {
             shirt_materials,
             pants_material,
             skin_material,
+            real: None,
         }
     }
 }
@@ -677,7 +685,7 @@ fn spawn_pedestrian_visual(
     position: Vec3,
     rotation: Quat,
     swing: f32,
-) -> (Entity, PedLegs) {
+) -> (Entity, Option<PedLegs>) {
     let root = commands
         .spawn((
             Name::new("npc-pedestrian"),
@@ -686,6 +694,10 @@ fn spawn_pedestrian_visual(
             Visibility::Inherited,
         ))
         .id();
+    if let Some(real) = &assets.real {
+        attach_person_model(commands, root, real, look);
+        return (root, None);
+    }
     commands.spawn((
         Mesh3d(assets.torso_mesh.clone()),
         MeshMaterial3d(assets.shirt(look).clone()),
@@ -738,7 +750,7 @@ fn spawn_pedestrian_visual(
             ChildOf(root),
         ))
         .id();
-    (root, PedLegs { left, right })
+    (root, Some(PedLegs { left, right }))
 }
 
 /// Builds one humanoid root (capsule torso, sphere head with a nose marker for
@@ -758,7 +770,11 @@ fn spawn_pedestrian(
         yaw_rotation(pose.forward),
         walker.swing,
     );
-    commands.entity(root).insert((walker, legs, PedLook(look)));
+    let mut root = commands.entity(root);
+    root.insert((walker, PedLook(look)));
+    if let Some(legs) = legs {
+        root.insert(legs);
+    }
 }
 
 /// Spawns the visual body of a remote pedestrian puppet with no walker state.
@@ -778,7 +794,11 @@ pub(crate) fn spawn_ped_puppet_entity(
         rotation,
         swing,
     );
-    commands.entity(root).insert((pose, legs));
+    let mut root_commands = commands.entity(root);
+    root_commands.insert(pose);
+    if let Some(legs) = legs {
+        root_commands.insert(legs);
+    }
     root
 }
 
@@ -873,18 +893,19 @@ fn advance_knockdown(
     let lie_end = fall_end + KNOCK_LIE_TIME;
     let rise_end = lie_end + KNOCK_RISE_TIME;
     let lying_rotation = down.upright_rotation * Quat::from_rotation_z(-down.fall_side * FRAC_PI_2);
-    // Raise the root by the torso radius while horizontal so the body rests on
-    // the pavement instead of sinking half a torso below it.
-    let pushed = down.hit_position + down.push_dir * down.push_distance + Vec3::Y * TORSO_RADIUS;
+    // Ground point where the pedestrian lies. The root rises by PED_LYING_LIFT * sin(tilt)
+    // so the lowest body point touches the ground at every angle of the fall and rise.
+    let pushed = down.hit_position + down.push_dir * down.push_distance;
 
     if down.elapsed < fall_end {
         let t = smoothstep(down.elapsed / KNOCK_FALL_TIME);
-        transform.translation = down.hit_position.lerp(pushed, t);
+        let ground = down.hit_position.lerp(pushed, t);
+        transform.translation = ground + Vec3::Y * PED_LYING_LIFT * (t * FRAC_PI_2).sin();
         transform.rotation = down.upright_rotation.slerp(lying_rotation, t);
         return false;
     }
     if down.elapsed < lie_end {
-        transform.translation = pushed;
+        transform.translation = pushed + Vec3::Y * PED_LYING_LIFT;
         transform.rotation = lying_rotation;
         return false;
     }
@@ -912,7 +933,8 @@ fn advance_knockdown(
         down.rise_rotation_to = yaw_rotation(pose.forward);
     }
     let t = smoothstep(((down.elapsed - lie_end) / KNOCK_RISE_TIME).clamp(0.0, 1.0));
-    transform.translation = down.rise_from.lerp(down.rise_to, t);
+    let ground = down.rise_from.lerp(down.rise_to, t);
+    transform.translation = ground + Vec3::Y * PED_LYING_LIFT * ((1.0 - t) * FRAC_PI_2).sin();
     transform.rotation = lying_rotation.slerp(down.rise_rotation_to, t);
     down.elapsed >= rise_end
 }
@@ -927,7 +949,7 @@ type PedestrianWalkPedsQuery<'w, 's> = Query<
     (
         Entity,
         &'static mut PedWalker,
-        &'static PedLegs,
+        Option<&'static PedLegs>,
         &'static mut Transform,
         Option<&'static mut PedKnockdown>,
     ),
@@ -1079,7 +1101,7 @@ pub fn pedestrian_walk_system(
             }
             true
         };
-        if animate_legs {
+        if let (true, Some(ped_legs)) = (animate_legs, ped_legs) {
             if let Ok(mut leg) = legs.get_mut(ped_legs.left) {
                 set_leg_transform(&mut leg, HIP_X, walker.swing);
             }
@@ -1095,11 +1117,13 @@ pub fn pedestrian_walk_system(
             player_car_overlapping(&footprints, transform.translation)
         {
             walker.swing = 0.0;
-            if let Ok(mut leg) = legs.get_mut(ped_legs.left) {
-                set_leg_transform(&mut leg, HIP_X, 0.0);
-            }
-            if let Ok(mut leg) = legs.get_mut(ped_legs.right) {
-                set_leg_transform(&mut leg, -HIP_X, 0.0);
+            if let Some(ped_legs) = ped_legs {
+                if let Ok(mut leg) = legs.get_mut(ped_legs.left) {
+                    set_leg_transform(&mut leg, HIP_X, 0.0);
+                }
+                if let Ok(mut leg) = legs.get_mut(ped_legs.right) {
+                    set_leg_transform(&mut leg, -HIP_X, 0.0);
+                }
             }
             commands
                 .entity(entity)
@@ -1836,7 +1860,7 @@ mod tests {
             lying.translation
         );
         assert!(
-            (lying.translation.y - (hit.translation.y + TORSO_RADIUS)).abs() < 0.05,
+            (lying.translation.y - (hit.translation.y + PED_LYING_LIFT)).abs() < 0.05,
             "lying body rests on the ground: y={}",
             lying.translation.y
         );

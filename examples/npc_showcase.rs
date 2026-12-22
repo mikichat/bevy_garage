@@ -349,6 +349,8 @@ fn spawn_bench_scenario(
             }
         }
     }
+    // Attached real scenes would turn `spawn_vehicle_visual` into real cars.
+    let capsule_vehicles = vehicles.capsule_only();
     for j in 0..BENCH_CARS {
         let (kind, pos, paint) = bench_car(j);
         let parent = commands
@@ -363,7 +365,15 @@ fn spawn_bench_scenario(
         let center_y = kind.dims().height * 0.5;
         match crowd {
             Crowd::Capsule => {
-                spawn_vehicle_visual(commands, parent, vehicles, kind, paint, center_y, true);
+                spawn_vehicle_visual(
+                    commands,
+                    parent,
+                    &capsule_vehicles,
+                    kind,
+                    paint,
+                    center_y,
+                    true,
+                );
             }
             Crowd::Real(_) => {
                 spawn_car_model(commands, parent, npc, kind, paint, center_y, true);

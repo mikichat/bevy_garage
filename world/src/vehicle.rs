@@ -155,7 +155,7 @@ impl VehicleKind {
 }
 
 /// Selectable body paint colors (`color_index` is taken modulo this).
-const BODY_COLORS: [&str; 8] = [
+pub const BODY_COLORS: [&str; 8] = [
     "c0392b", "2e86de", "ecf0f1", "2d3436", "27ae60", "f39c12", "8e44ad", "16a085",
 ];
 
@@ -198,6 +198,9 @@ pub struct VehicleModels {
     taillight_material: Handle<StandardMaterial>,
     sign_material: Handle<StandardMaterial>,
     cargo_material: Handle<StandardMaterial>,
+    /// Real car scenes once their GLBs are loaded. `None` uses the box meshes above, which
+    /// is also what headless apps get because they never load assets.
+    pub(crate) real: Option<crate::npc_models::NpcModelAssets>,
 }
 
 impl VehicleModels {
@@ -291,12 +294,21 @@ impl VehicleModels {
             taillight_material,
             sign_material,
             cargo_material,
+            real: None,
         }
     }
 
     /// Number of selectable body paint colors (`color_index` is taken modulo this).
     pub fn color_count(&self) -> usize {
         self.body_colors.len()
+    }
+
+    /// The same models with the real car scenes switched off, so cars use the box meshes.
+    pub fn capsule_only(&self) -> Self {
+        Self {
+            real: None,
+            ..self.clone()
+        }
     }
 
     fn meshes_for(&self, kind: VehicleKind) -> &KindMeshes {
@@ -551,6 +563,17 @@ pub fn spawn_vehicle_visual(
     ground_offset: f32,
     with_wheels: bool,
 ) -> Entity {
+    if let Some(real) = &models.real {
+        return crate::npc_models::spawn_car_model(
+            commands,
+            parent,
+            real,
+            kind,
+            color_index,
+            ground_offset,
+            with_wheels,
+        );
+    }
     let root = commands
         .spawn((
             Name::new("vehicle-visual"),

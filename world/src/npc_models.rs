@@ -1,24 +1,23 @@
-// 실사 NPC GLB(사람 8명 근거리·원거리, 차 6종)를 불러 엔티티에 붙이고 관절과 차체 색을 갱신하는 모듈
+// 실사 NPC GLB(사람 8명 근거리·원거리, 차 6종)를 불러 게임 엔티티에 붙이고 관절과 차체 색을 갱신하는 모듈
 use bevy::{prelude::*, world_serialization::WorldInstanceReady};
 use std::collections::HashMap;
-use std::f32::consts::PI;
+use std::f32::consts::FRAC_PI_2;
 
-use crate::{VehicleKind, PED_LOOKS};
+use crate::npc::NpcPedPose;
+use crate::pedestrian::{PedLegs, PedLook, PedWalker, PedestrianAssets, LEG_SWING};
+use crate::{NpcCar, Pedestrian, VehicleColor, VehicleKind, VehicleModels, BODY_COLORS, PED_LOOKS};
 
 /// Number of person looks. Each look has a near skin scene and a far skin scene.
 pub const PERSON_MODEL_COUNT: usize = PED_LOOKS as usize;
-/// Body paint hex values, the same as `VehicleModels` in `vehicle.rs`. That copy is
-/// private, so this list repeats it. A unit test checks that the counts match.
-const CAR_PAINT_HEX: [&str; 8] = [
-    "c0392b", "2e86de", "ecf0f1", "2d3436", "27ae60", "f39c12", "8e44ad", "16a085",
-];
 /// Buses ignore the paint index and use this one, as `spawn_vehicle_visual` does.
 const BUS_PAINT_INDEX: usize = 1;
-/// Joint angles at swing or bend 1 (radians), from the `assets/npc/README.md` table.
-const HIP_MAX: f32 = PI / 6.;
-const SHOULDER_MAX: f32 = 25. * PI / 180.;
-const KNEE_MAX: f32 = PI / 3.;
-const ELBOW_MAX: f32 = PI / 2.;
+/// Hip angle at swing 1 (radians). Chosen so that the stance foot moves STRIDE_LENGTH / 2
+/// relative to the hip in one step, with the GLB pelvis height (0.903 m) as leg length:
+/// asin(STRIDE_LENGTH / 4 / 0.903). The README's 30° would slide the feet.
+const HIP_MAX: f32 = 0.398;
+const SHOULDER_MAX: f32 = 25. * std::f32::consts::PI / 180.;
+const KNEE_MAX: f32 = std::f32::consts::PI / 3.;
+const ELBOW_MAX: f32 = FRAC_PI_2;
 /// Elbow bend held while walking (0..1).
 const ELBOW_REST_BEND: f32 = 0.2;
 /// Wheel node names in the car GLB, removed when the caller passes `with_wheels = false`.
@@ -30,6 +29,8 @@ const WHEEL_NODES: [&str; 6] = [
     "wheel_R2L",
     "wheel_R2R",
 ];
+/// NPC capsules spawned before the real scenes were ready are rebuilt this many per frame.
+const UPGRADES_PER_FRAME: usize = 8;
 
 fn car_file(kind: VehicleKind) -> &'static str {
     match kind {
@@ -43,9 +44,9 @@ fn car_file(kind: VehicleKind) -> &'static str {
 }
 
 /// Scene handles for every person look (near and far) and every vehicle kind.
-/// Load once with `NpcModelAssets::load`. Spawn a real model only after
-/// `people_ready` or `cars_ready` returns true. A missing or failed file never
-/// becomes ready, so the caller keeps its capsule visuals.
+/// Load once with `NpcModelAssets::load`. Use a real model only after `people_ready`
+/// or `cars_ready` returns true. A missing or failed file never becomes ready, so the
+/// capsule visuals stay in use.
 #[derive(Resource, Clone)]
 pub struct NpcModelAssets {
     people_near: [Handle<WorldAsset>; PERSON_MODEL_COUNT],
@@ -87,8 +88,9 @@ impl NpcModelAssets {
     }
 }
 
-/// Gait input for one person model. `swing` is -1..1. Positive swings the left leg
-/// forward (+Z), as the `assets/npc/README.md` table defines.
+/// Gait input for one person model. `swing` is -1..1, and positive swings the left leg
+/// forward (+Z), as `assets/npc/README.md` defines. `pedestrian.rs` uses the opposite
+/// sign, so `sync_person_gait` negates the walker's swing before it is written here.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct PersonGait {
     pub swing: f32,
@@ -97,6 +99,11 @@ pub struct PersonGait {
 /// Rig joints of one person scene (GLB node entities), found after the scene is instanced.
 #[derive(Clone, Copy, Debug)]
 struct PersonJoints {
+    pelvis: Entity,
+    /// Pelvis translation in the rest pose.
+    pelvis_rest: Vec3,
+    /// Hip height above the ground. In the rest pose the soles are at y = 0, so this is also the leg length.
+    hip_height: f32,
     upper_arm_l: Entity,
     lower_arm_l: Entity,
     upper_arm_r: Entity,
@@ -107,7 +114,7 @@ struct PersonJoints {
     lower_leg_r: Entity,
 }
 
-/// On a person model root: both LOD scene roots and their joints once instanced.
+/// On a person root: both LOD scene roots and their joints once instanced.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PersonRig {
     near_root: Entity,
@@ -173,6 +180,12 @@ pub fn person_angles(swing: f32) -> PersonAngles {
     }
 }
 
+/// How far the pelvis drops (metres) when a straight leg swings `hip_angle` from
+/// vertical. Both soles then stay at the same height.
+pub fn pelvis_drop(hip_height: f32, hip_angle: f32) -> f32 {
+    hip_height * (1. - hip_angle.cos())
+}
+
 /// Entities under `root` (itself included) keyed by `Name`.
 fn named_subtree<'a>(
     root: Entity,
@@ -198,8 +211,16 @@ fn subtree(root: Entity, children: &Query<&Children>) -> Vec<Entity> {
     out
 }
 
-fn joints_from(named: &HashMap<&str, Entity>) -> Option<PersonJoints> {
+fn joints_from(
+    named: &HashMap<&str, Entity>,
+    transforms: &Query<&Transform>,
+) -> Option<PersonJoints> {
+    let pelvis = *named.get("pelvis")?;
+    let pelvis_rest = transforms.get(pelvis).ok()?.translation;
     Some(PersonJoints {
+        pelvis,
+        pelvis_rest,
+        hip_height: pelvis_rest.y,
         upper_arm_l: *named.get("upper_arm_L")?,
         lower_arm_l: *named.get("lower_arm_L")?,
         upper_arm_r: *named.get("upper_arm_R")?,
@@ -211,25 +232,35 @@ fn joints_from(named: &HashMap<&str, Entity>) -> Option<PersonJoints> {
     })
 }
 
-/// Spawns a real person model under `parent` (the pedestrian entity) with both LOD
-/// scenes. Returns the model root, which carries `PersonGait`. `look` wraps modulo
-/// `PERSON_MODEL_COUNT`. The caller removes its own capsule children.
+/// Spawns a person model under a new root at `parent` (for the showcase).
 pub fn spawn_person_model(
     commands: &mut Commands,
     parent: Entity,
     models: &NpcModelAssets,
     look: u8,
 ) -> Entity {
-    let index = look as usize % PERSON_MODEL_COUNT;
     let root = commands
         .spawn((
             Name::new("npc-person-model"),
-            PersonGait::default(),
             Transform::default(),
             Visibility::Inherited,
             ChildOf(parent),
         ))
         .id();
+    attach_person_model(commands, root, models, look);
+    root
+}
+
+/// Adds the real person model to an existing root (a pedestrian entity). Both LOD scenes
+/// become its children, and the root gets `PersonGait` and `PersonRig`. `look` wraps
+/// modulo `PERSON_MODEL_COUNT`. The caller removes any capsule children.
+pub fn attach_person_model(
+    commands: &mut Commands,
+    root: Entity,
+    models: &NpcModelAssets,
+    look: u8,
+) {
+    let index = look as usize % PERSON_MODEL_COUNT;
     let near_root = commands
         .spawn((
             Name::new("person-near"),
@@ -248,13 +279,15 @@ pub fn spawn_person_model(
         ))
         .observe(on_person_ready)
         .id();
-    commands.entity(root).insert(PersonRig {
-        near_root,
-        far_root,
-        near: None,
-        far: None,
-    });
-    root
+    commands.entity(root).insert((
+        PersonGait::default(),
+        PersonRig {
+            near_root,
+            far_root,
+            near: None,
+            far: None,
+        },
+    ));
 }
 
 fn on_person_ready(
@@ -263,15 +296,16 @@ fn on_person_ready(
     parents: Query<&ChildOf>,
     children: Query<&Children>,
     names: Query<&Name>,
+    transforms: Query<&Transform>,
     mut rigs: Query<&mut PersonRig>,
 ) {
     let (Ok(part), Ok(parent)) = (parts.get(ready.entity), parents.get(ready.entity)) else {
         return;
     };
     let named = named_subtree(ready.entity, &children, &names);
-    let Some(joints) = joints_from(&named) else {
+    let Some(joints) = joints_from(&named, &transforms) else {
         // `warn!` is unavailable in this crate; report on stderr instead (as hijack.rs does).
-        eprintln!("person model scene has no complete rig (upper_leg_L etc.)");
+        eprintln!("person model scene has no complete rig (pelvis, upper_leg_L etc.)");
         return;
     };
     let Ok(mut rig) = rigs.get_mut(parent.parent()) else {
@@ -297,7 +331,10 @@ fn set_visible(visibility: &mut Query<&mut Visibility>, entity: Entity, on: bool
     }
 }
 
-fn apply_angles(transforms: &mut Query<&mut Transform>, j: &PersonJoints, a: &PersonAngles) {
+fn apply_pose(transforms: &mut Query<&mut Transform>, j: &PersonJoints, a: &PersonAngles) {
+    if let Ok(mut pelvis) = transforms.get_mut(j.pelvis) {
+        pelvis.translation = j.pelvis_rest - Vec3::Y * pelvis_drop(j.hip_height, a.upper_leg_l);
+    }
     let joints = [
         (j.upper_arm_l, a.upper_arm_l),
         (j.lower_arm_l, a.lower_arm_l),
@@ -338,8 +375,23 @@ pub fn drive_people(
         }
         let joints = if near { rig.near } else { rig.far };
         if let Some(joints) = joints {
-            apply_angles(&mut transforms, &joints, &person_angles(gait.swing));
+            apply_pose(&mut transforms, &joints, &person_angles(gait.swing));
         }
+    }
+}
+
+/// Writes the walk of every local walker and every puppet into its model's `PersonGait`.
+/// The capsule legs take `swing` as is (`pedestrian.rs`), so the model gets the negated
+/// value. With that sign, the forward swing of the model's foot matches the body's direction.
+pub(crate) fn sync_person_gait(
+    mut walkers: Query<(&PedWalker, &mut PersonGait), Without<NpcPedPose>>,
+    mut puppets: Query<(&NpcPedPose, &mut PersonGait), Without<PedWalker>>,
+) {
+    for (walker, mut gait) in &mut walkers {
+        gait.swing = -(walker.swing / LEG_SWING).clamp(-1., 1.);
+    }
+    for (pose, mut gait) in &mut puppets {
+        gait.swing = -pose.swing.clamp(-1., 1.);
     }
 }
 
@@ -351,15 +403,15 @@ struct CarSpec {
     with_wheels: bool,
 }
 
-/// Body material per (vehicle kind, paint index). Each kind has its own texture, so
-/// a paint is shared within a kind only. Cars with the same kind and paint batch together.
+/// Body material per (vehicle kind, paint index). Each kind has its own texture, so a
+/// paint is shared within a kind only. Cars with the same kind and paint batch together.
 #[derive(Resource, Default)]
 pub struct CarPaintCache(HashMap<(VehicleKind, usize), Handle<StandardMaterial>>);
 
-/// Spawns a real car body under `parent`, with the same arguments and ground contract
-/// as `spawn_vehicle_visual`. The visual root sits `ground_offset` below `parent`
-/// (the caller's `center_y`). `with_wheels = false` removes the wheel nodes, for a
-/// hijacked car whose physics wheels draw themselves.
+/// Spawns a real car body under `parent`, with the same arguments and ground contract as
+/// `spawn_vehicle_visual`. The visual root sits `ground_offset` below `parent` (the
+/// caller's `center_y`). `with_wheels = false` removes the wheel nodes, for a hijacked car
+/// whose physics wheels draw themselves.
 pub fn spawn_car_model(
     commands: &mut Commands,
     parent: Entity,
@@ -371,11 +423,11 @@ pub fn spawn_car_model(
 ) -> Entity {
     let paint = match kind {
         VehicleKind::Bus => BUS_PAINT_INDEX,
-        _ => color_index % CAR_PAINT_HEX.len(),
+        _ => color_index % BODY_COLORS.len(),
     };
     commands
         .spawn((
-            Name::new("vehicle-model"),
+            Name::new("vehicle-visual"),
             WorldAssetRoot(models.car_scene(kind)),
             CarSpec {
                 kind,
@@ -422,7 +474,7 @@ fn on_car_ready(
             let paint = match cache.0.get(&key) {
                 Some(handle) => Some(handle.clone()),
                 None => materials.get(&base).cloned().map(|mut material| {
-                    material.base_color = Srgba::hex(CAR_PAINT_HEX[spec.paint])
+                    material.base_color = Srgba::hex(BODY_COLORS[spec.paint])
                         .expect("paint hex is valid")
                         .into();
                     let handle = materials.add(material);
@@ -451,9 +503,99 @@ fn on_car_ready(
     }
 }
 
-/// Registers the model assets, the car paint cache, and the person LOD/pose system.
-/// Add it after `DefaultPlugins`. Scenes start loading at startup. Spawn models only
-/// after `NpcModelAssets::people_ready` or `cars_ready` returns true.
+/// Switches new spawns to the real models once their scenes are loaded. Until then, and
+/// forever when the files are missing or in headless apps, the capsule visuals stay.
+fn attach_npc_models(
+    server: Option<Res<AssetServer>>,
+    models: Option<Res<NpcModelAssets>>,
+    vehicles: Option<ResMut<VehicleModels>>,
+    pedestrians: Option<ResMut<PedestrianAssets>>,
+) {
+    let (Some(server), Some(models)) = (server, models) else {
+        return;
+    };
+    if let Some(mut vehicles) = vehicles {
+        if vehicles.real.is_none() && models.cars_ready(&server) {
+            vehicles.real = Some(models.clone());
+        }
+    }
+    if let Some(mut pedestrians) = pedestrians {
+        if pedestrians.real.is_none() && models.people_ready(&server) {
+            pedestrians.real = Some(models.clone());
+        }
+    }
+}
+
+/// Pedestrians still drawn as capsules (no `PersonRig` yet).
+type CapsulePedsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Children,
+        Option<&'static PedLook>,
+        Option<&'static NpcPedPose>,
+    ),
+    (With<Pedestrian>, Without<PersonRig>),
+>;
+
+/// Rebuilds capsule NPCs as real models, at most `UPGRADES_PER_FRAME` per frame, so the
+/// switch does not stall a frame. Only runs once the real scenes are attached.
+fn upgrade_capsule_npcs(
+    mut commands: Commands,
+    vehicles: Option<Res<VehicleModels>>,
+    pedestrians: Option<Res<PedestrianAssets>>,
+    peds: CapsulePedsQuery,
+    cars: Query<(Entity, &Children, &VehicleKind, &VehicleColor), With<NpcCar>>,
+    names: Query<(&Name, Has<WorldAssetRoot>)>,
+) {
+    let mut budget = UPGRADES_PER_FRAME;
+    if let Some(real) = pedestrians.as_ref().and_then(|p| p.real.as_ref()) {
+        for (entity, kids, look, pose) in &peds {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            for child in kids.iter() {
+                commands.entity(child).despawn();
+            }
+            commands.entity(entity).remove::<PedLegs>();
+            let look = look.map(|l| l.0).or(pose.map(|p| p.look)).unwrap_or(0);
+            attach_person_model(&mut commands, entity, real, look);
+        }
+    }
+    let Some(real) = vehicles.as_ref().and_then(|v| v.real.as_ref()) else {
+        return;
+    };
+    for (entity, kids, kind, color) in &cars {
+        if budget == 0 {
+            break;
+        }
+        let capsule = kids.iter().find(|&child| {
+            names
+                .get(child)
+                .is_ok_and(|(name, is_real)| name.as_str() == "vehicle-visual" && !is_real)
+        });
+        let Some(capsule) = capsule else {
+            continue;
+        };
+        budget -= 1;
+        commands.entity(capsule).despawn();
+        spawn_car_model(
+            &mut commands,
+            entity,
+            real,
+            *kind,
+            color.0,
+            kind.dims().height * 0.5,
+            true,
+        );
+    }
+}
+
+/// Registers the model assets, the car paint cache, and the person pose systems. Added by
+/// `WorldPlugin`. Scenes start loading at startup when an `AssetServer` exists. Headless
+/// apps (the server's `NpcSim`) skip all of this.
 pub struct NpcModelsPlugin;
 
 impl Plugin for NpcModelsPlugin {
@@ -461,18 +603,30 @@ impl Plugin for NpcModelsPlugin {
         app.init_resource::<PersonLodSettings>()
             .init_resource::<CarPaintCache>()
             .add_systems(Startup, load_npc_models)
-            .add_systems(Update, drive_people);
+            .add_systems(
+                Update,
+                (
+                    attach_npc_models,
+                    sync_person_gait
+                        .after(crate::pedestrian::pedestrian_walk_system)
+                        .after(crate::npc::npc_ped_puppet_system),
+                    upgrade_capsule_npcs.after(attach_npc_models),
+                    drive_people.after(sync_person_gait),
+                ),
+            );
     }
 }
 
-fn load_npc_models(mut commands: Commands, server: Res<AssetServer>) {
-    commands.insert_resource(NpcModelAssets::load(&server));
+fn load_npc_models(mut commands: Commands, server: Option<Res<AssetServer>>) {
+    if let Some(server) = server {
+        commands.insert_resource(NpcModelAssets::load(&server));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::VehicleModels;
+    use crate::pedestrian::STRIDE_LENGTH;
 
     #[test]
     fn every_npc_glb_file_exists() {
@@ -521,10 +675,19 @@ mod tests {
     }
 
     #[test]
-    fn car_paint_count_matches_vehicle_models() {
-        let mut meshes = Assets::<Mesh>::default();
-        let mut materials = Assets::<StandardMaterial>::default();
-        let models = VehicleModels::build(&mut meshes, &mut materials);
-        assert_eq!(models.color_count(), CAR_PAINT_HEX.len());
+    fn hip_angle_matches_the_step_length() {
+        // Stance foot travels STRIDE_LENGTH / 2 over half a cycle: amplitude STRIDE / 4.
+        let expected = ((STRIDE_LENGTH * 0.25) / 0.903).asin();
+        assert!((HIP_MAX - expected).abs() < 1e-3, "{HIP_MAX} vs {expected}");
+    }
+
+    #[test]
+    fn pelvis_drop_is_zero_upright_and_keeps_the_sole_on_the_ground() {
+        assert_eq!(pelvis_drop(0.903, 0.), 0.);
+        let hip = 0.903;
+        let angle = HIP_MAX;
+        // Sole height = pelvis height - leg length * cos(hip angle).
+        let sole = (hip - pelvis_drop(hip, angle)) - hip * angle.cos();
+        assert!(sole.abs() < 1e-5, "sole {sole}");
     }
 }
