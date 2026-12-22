@@ -760,7 +760,9 @@ def build_car(args, report):
     }
     shapes = {"front": rgb_f_n.shape[:2], "side": rgb_s_n.shape[:2], "rear": rgb_r_n.shape[:2]}
     dimg, dlayout, DW, DH = car_decals.make_decal_atlas(
-        {"front": (rgb_f_n, msk_f), "side": (rgb_s_n, msk_s), "rear": (rgb_r_n, msk_r)})
+        {"front": (car_decals.edge_fill(rgb_f_n, polys["front"]), msk_f),
+         "side": (car_decals.edge_fill(rgb_s_n, polys["side"]), msk_s),
+         "rear": (car_decals.edge_fill(rgb_r_n, polys["rear"]), msk_r)})
     # 덮개 경계에서 차체 삼각형을 자른다 (덮개 밑 차체 조각은 띠에 든 것만 버린다)
     decal_geo, (tri_pos, tri_nrm, tri_uvv, tri_mat, side_t), regions = car_decals.project_decals(
         decals, views, shapes, lambda view, c, r: car_decals.decal_uv(dlayout, DW, DH, view, c, r),
@@ -771,6 +773,7 @@ def build_car(args, report):
     atlas = car_decals.soften_dark(atlas, body_rows)
     dpos = np.concatenate([v[0] for v in decal_geo.values()]) if decal_geo else np.zeros((0, 3, 3))
     report["paint_visible_pct"] = car_decals.paint_ratio(regions, tri_pos, dpos)
+    report["decal_depth"] = car_decals.depth_summary(regions)
     buf = io.BytesIO()
     Image.fromarray((atlas * 255 + 0.5).astype(np.uint8), "RGB").save(buf, format="JPEG", quality=92, subsampling=0)
     atlas_jpeg = buf.getvalue()
