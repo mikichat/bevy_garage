@@ -63,8 +63,10 @@ on the road near the origin and print snapshot statistics on exit (defaults:
 cargo run -p bevy_garage_server --example bot -- --connect 127.0.0.1:5000 --count 16 --seconds 20
 ```
 
-Limitations: NPC cars and pedestrians are not synchronized, players do not
-collide with each other, and there is no authentication or encryption, so the
+The server simulates NPC cars and pedestrians, so every player sees the same ones.
+Server and clients must be built from the same version.
+
+Limitations: players do not collide with each other, and there is no authentication or encryption, so the
 server is intended for trusted LAN use only. The renet 2.0.1 transport can also
 panic on crafted fragmented packets, so do not expose the server to the public
 internet.
