@@ -29,7 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 from car_parts import (arch_liner_prim, box_corners, carve_arches, closest_on_mesh, ellipsoid_prim,  # noqa: E402
-                        handle_prim, mirror_parts, plate_prim, wheel_prims, wiper_prim)
+                        mirror_parts, wheel_prims, wiper_prim)
 import car_decals  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
@@ -663,6 +663,13 @@ def build_car(args, report):
     tr = photo_table(msk_r, "rear", kind, H)
     # 덮개 다각형 밑 사진 색은 주변 도색으로 바꾼다 (차체 텍스처에 유리·등화·트림 색이 번지지 않게). 덮개 쪽은 원래 사진을 쓴다
     decals, plates = car_decals.load_decals(args.regions or REGION_FILE, kind)
+    # 사진 좌우 중심은 짝 덮개 (등화, 방향지시등)의 중심 평균으로 두고, 반폭은 마스크 양 끝에서 재어 대칭으로 둔다
+    cx_f = car_decals.photo_centre(decals, "front")
+    cx_r = car_decals.photo_centre(decals, "rear")
+    if cx_f is not None:
+        tf = {**tf, "cols": car_decals.sym_cols(msk_f, cx_f)}
+    if cx_r is not None:
+        tr = {**tr, "cols": car_decals.sym_cols(msk_r, cx_r)}
     polys = {v: [d["pts"] for d in decals if d["view"] == v] for v in ("front", "side", "rear")}
     # 유리·등화 색 규칙은 텍스처 샘플에만 쓴다 (바퀴 원판은 원래 사진 색을 쓴다)
     photos = {
@@ -773,7 +780,9 @@ def build_car(args, report):
     atlas = car_decals.soften_dark(atlas, body_rows)
     dpos = np.concatenate([v[0] for v in decal_geo.values()]) if decal_geo else np.zeros((0, 3, 3))
     report["paint_visible_pct"] = car_decals.paint_ratio(regions, tri_pos, dpos)
-    report["decal_depth"] = car_decals.depth_summary(regions)
+    report["decal_check"] = car_decals.decal_summary(regions)
+    report["symmetry_mm"] = car_decals.pair_check(regions)
+    report["photo_cols"] = {"front": [float(v) for v in tf["cols"]], "rear": [float(v) for v in tr["cols"]]}
     buf = io.BytesIO()
     Image.fromarray((atlas * 255 + 0.5).astype(np.uint8), "RGB").save(buf, format="JPEG", quality=92, subsampling=0)
     atlas_jpeg = buf.getvalue()
@@ -882,17 +891,6 @@ def build_car(args, report):
             y = row_to_y(r, tr["rows"], tr["ys"])
         return (float((x.min() + x.max()) / 2), float((y.min() + y.max()) / 2),
                 float(x.max() - x.min()), float(y.max() - y.min()))
-    for view, zf in (("front", L / 2 + 0.009), ("rear", -L / 2 - 0.009)):
-        xc, yc, pw, ph = plate_box_of(plates[view], view) if view in plates else (0.0, pp["plate_y"], 0.52, 0.11)
-        extra.append(plate_prim(glb, yc, zf, WHITE_UV, mat_trim, w=pw, h=ph, x_c=xc))
-        add_gap("plate", box_corners([xc, yc, zf], [pw / 2, ph / 2, 0.006]))
-    # 문 손잡이
-    hy, hz_list = pp["handles"]
-    for hz in hz_list:
-        for sx in (1.0, -1.0):
-            hw_ = float(wfun(hy))
-            extra.append(handle_prim(glb, sx, hw_, hy, hz, DARK_UV, mat_trim))
-            add_gap("handle", box_corners([sx * (hw_ + 0.01), hy, hz], [0.01, 0.012, 0.06]))
     # 앞 와이퍼: 차체 표면에 눕힌다
     wz, wy = pp["wiper"]
     for sx in (1.0, -1.0):

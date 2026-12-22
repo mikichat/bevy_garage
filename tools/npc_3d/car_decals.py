@@ -11,15 +11,15 @@ import os
 
 import numpy as np
 import shapely
-from car_parts import closest_on_mesh
+from scipy.spatial import cKDTree
 from scipy import ndimage as ndi
 from scipy.spatial import Delaunay
 from shapely.geometry import Polygon
 
 DECAL_MATS = ("car_glass", "car_trim", "car_light_front", "car_light_rear", "car_signal_l", "car_signal_r")
 VIEW_ORDER = ("front", "side", "rear")
-SPACING_M = {"car_glass": 0.07}   # 덮개 삼각분할 간격 (m). 없는 재질은 SPACING_DEFAULT_M
-SPACING_DEFAULT_M = 0.035
+SPACING_M = {"car_glass": 0.11}   # 덮개 삼각분할 간격 (m). 없는 재질은 SPACING_DEFAULT_M
+SPACING_DEFAULT_M = 0.055
 OFFSET_M = {"front": 0.003, "rear": 0.003, "side": 0.0015}   # 덮개를 부드러운 깊이에서 바깥으로 띄우는 거리
 MARGIN_M = 0.004       # 덮개 영역은 다각형보다 이만큼 넓다 (구멍 방지)
 BAND_OUT_M = 0.05      # 부드러운 깊이보다 이만큼 바깥의 차체는 별도 부품으로 보고 남긴다
@@ -27,11 +27,10 @@ BAND_IN_M = 0.10       # 부드러운 깊이보다 이만큼 안쪽까지의 차
 GRID_PX = 4            # 부드러운 깊이 격자 간격 (사진 px)
 SMOOTH_SIGMA = 1.5     # 부드러운 깊이 평활 (격자 칸)
 GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 + 차체 법선 0.3
-REPLACE_M = 0.015     # 덮개 꼭짓점이 원래 표면에서 이보다 멀면 가장 가까운 표면 점으로 바꾼다
+DEPTH_LIM_M = 0.08    # 이웃·부위 기준보다 이만큼 안쪽으로 꺼진 덮개 깊이 점은 고친다
 STEEP_COS = float(np.cos(np.radians(80.0)))   # 투영 축과 이보다 작게 cos 하면 80도 넘게 기운 면
 SMALL_AREA_M2 = 0.005  # 이보다 작은 떠 있는 차체 조각은 버린다 (50 cm²)
 EDGE_FILL_PX = 8       # 덮개 다각형 밖 이 픽셀은 안쪽 색으로 채운다
-STAR_ROUNDS = 0        # 가운데 점 나눔 횟수 (0: 끔. 차체 밖 점까지 나눠 거리가 오히려 나빠졌다)
 PLANE = {"xy": ((0, 1), 2), "yz": ((1, 2), 0)}   # 평면: (가로·세로 좌표 열), 깊이 열
 
 
@@ -56,8 +55,7 @@ def load_decals(path, kind):
             pts = np.asarray(r["points"], float)
             if name == "plate":
                 plates[view] = pts
-                if view == "rear":
-                    decals.append({"view": view, "mat": "car_trim", "pts": pts, "name": name})
+                decals.append({"view": view, "mat": "car_trim", "pts": pts, "name": name})
                 continue
             if r["material"] not in DECAL_MATS:
                 raise ValueError(f"덮개 재질이 아니다: {r['material']} ({kind} {view} {name})")
@@ -230,7 +228,12 @@ def _smooth_grid(region, view, tri2, w3, nrm, sign, shape):
 def _decal_mesh(region, spacing_px):
     """영역 (px)을 빈틈없이 덮는 삼각형 (k,3,2) px를 만든다. 경계점 + 안쪽 격자로 들로네 삼각분할한 뒤,
     각 삼각형을 영역으로 잘라 조각을 제약 삼각분할한다 (들로네 삼각형의 합집합이 영역을 덮으므로 빈틈이 생기지 않는다)."""
-    bnd = np.asarray(region.exterior.coords)[:-1]     # 경계 꼭짓점만 쓴다 (밀도를 높이면 차체 조각이 잘게 쪼개진다)
+    b = np.asarray(region.exterior.coords)[:-1]
+    bnd = []
+    for p, q in zip(b, np.roll(b, -1, axis=0)):    # 경계는 격자 간격 이하로 나눈다 (긴 변은 덮개 삼각형을 늘인다)
+        n = max(int(np.ceil(np.linalg.norm(q - p) / spacing_px)), 1)
+        bnd.append(p[None, :] + (np.arange(n) / n)[:, None] * (q - p)[None, :])
+    bnd = np.vstack(bnd)
     x0, y0, x1, y1 = region.bounds
     gx, gy = np.meshgrid(np.arange(x0, x1 + 1, spacing_px), np.arange(y0, y1 + 1, spacing_px))
     g = np.stack([gx.ravel(), gy.ravel()], axis=1)
@@ -305,11 +308,37 @@ def _clip(body, pname, sign, TA, TS, region):
             np.concatenate([side[keep], side[src]]))
 
 
+def _fill_bad(s, P, bad):
+    """bad인 점의 깊이를 가장 가까운 정상 점의 깊이로 바꾼다. 반환: 새 깊이, 바꾼 점 수."""
+    if not bad.any() or bad.all():
+        return s, 0
+    good = ~bad
+    _, idx = cKDTree(P[good]).query(P[bad])
+    out = s.copy()
+    out[bad] = s[good][idx]
+    return out, int(bad.sum())
+
+
+def _local_median(P, s, k=8):
+    """각 점의 가까운 이웃 k개 깊이의 중앙값."""
+    _, idx = cKDTree(P).query(P, k=k + 1)
+    return np.median(s[idx[:, 1:]], axis=1)
+
+
+def _edge_max(tris):
+    """삼각형 (k,3,3)의 가장 긴 변 길이 (k,)."""
+    e = np.stack([tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 1], tris[:, 0] - tris[:, 2]], axis=1)
+    return np.linalg.norm(e, axis=2).max(axis=1)
+
+
 def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
     """덮개 삼각형을 만들고 차체를 덮개 경계에서 자른다.
     views: 뷰 -> {"plane": "xy" 또는 "yz", "sides": [(부호, 투영 방향)], "to_model": (열, 행) -> 평면 좌표, "ppm": 픽셀/m}.
     shapes: 뷰 -> 사진 (높이, 너비). uv_of(뷰, 열, 행) -> (u, v). 차체 삼각형: pos, nrm, uv, mat, side (K 개).
-    반환: (재질 -> (위치, 법선, UV) 덮개 삼각형, 잘린 차체 (pos, nrm, uv, mat, side), 영역 목록 (도색 비율 측정용))."""
+    깊이 규칙 (안쪽으로 DEPTH_LIM_M 넘게 꺼진 점은 고친다):
+      옆 유리: 유리 평면 맞춤에서, 옆 다른 덮개: 부위의 깊이 중앙값에서, 정면·후면: 이웃 8점 중앙값에서 판정.
+      고친 점은 가장 가까운 정상 점의 깊이로 바꾼다 (옆 유리는 평면 값).
+    반환: (재질 -> (위치, 법선, UV) 덮개 삼각형, 잘린 차체 (pos, nrm, uv, mat, side), 영역 목록 (검사용))."""
     body_orig = (pos, nrm, uv, mat, side)
     regions = []
     groups = {}
@@ -325,7 +354,9 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
         w3 = pos[:, :, wi]
         inner = Polygon(d["pts"]).buffer(0)
         region = inner.buffer(MARGIN_M * view["ppm"], quad_segs=4)
-        spacing = SPACING_M.get(d["mat"], SPACING_DEFAULT_M) * view["ppm"]
+        spacing_m = SPACING_M.get(d["mat"], SPACING_DEFAULT_M)
+        spacing = spacing_m * view["ppm"]
+        inner_mask = _poly_mask(d["pts"], (h, w))
         for sign, direction in view["sides"]:
             grid = _smooth_grid(region, view, tri2, w3, nrm, sign, (h, w))
             if grid is None:
@@ -343,56 +374,17 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
             n_v = grid["NN"][near]
             n_v = n_v / np.maximum(np.linalg.norm(n_v, axis=1, keepdims=True), 1e-12)
             ca, cb = view["to_model"](P[:, 0], P[:, 1])
-            sdec = s_sm + OFFSET_M[vname]
-            p3 = _to_xyz(pname, ca, cb, sign * sdec)
-            def _axial(idx):
-                """idx 꼭짓점을 같은 투영 축에서 가장 바깥인 표면 깊이 + OFFSET으로 바꾼다 (a, b는 그대로). 바꾼 수를 돌려준다."""
-                if len(idx) == 0:
-                    return 0
-                ti_f, bary_f, ok_f = cast(np.stack([ca[idx], cb[idx]], axis=1), tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
-                fix = idx[ok_f]
-                s_surf = sign * (bary_f * w3[ti_f]).sum(axis=1)[ok_f]
-                p3[fix, wi] = sign * (s_surf + OFFSET_M[vname])
-                return len(fix)
-
-            # 멀리 떨어진 꼭짓점은 원래 표면의 같은 축 깊이로 바꾼다
-            dq, _, _ = closest_on_mesh(p3, pos)
-            n_far = _axial(np.nonzero(dq > REPLACE_M)[0])
-            # 삼각형 중심이 멀면 그 삼각형의 꼭짓점도 같은 방식으로 바꾼다 (중심 거리는 꼭짓점 보간에서 생긴다)
-            dc0, _, _ = closest_on_mesh(p3[tg].mean(axis=1), pos)
-            n_far += _axial(np.unique(tg[dc0 > REPLACE_M].ravel()))
-            # 그래도 중심이 먼 삼각형은 중심에 꼭짓점을 넣어 셋으로 나눈다 (삼각형은 버리지 않는다)
-            for _round in range(STAR_ROUNDS):
-                bt = np.nonzero(closest_on_mesh(p3[tg].mean(axis=1), pos)[0] > REPLACE_M)[0]
-                if len(bt) == 0:
-                    break
-                vt = tg[bt]
-                m = len(p3) + np.arange(len(bt))
-                P = np.vstack([P, P[vt].mean(axis=1)])
-                ca = np.concatenate([ca, ca[vt].mean(axis=1)])
-                cb = np.concatenate([cb, cb[vt].mean(axis=1)])
-                s_sm = np.concatenate([s_sm, s_sm[vt].mean(axis=1)])
-                n_v = np.vstack([n_v, n_v[vt].mean(axis=1)])
-                p3 = np.vstack([p3, p3[vt].mean(axis=1)])
-                n_far += _axial(m)
-                tg = np.vstack([np.delete(tg, bt, axis=0),
-                                np.stack([vt[:, 0], vt[:, 1], m], axis=1),
-                                np.stack([vt[:, 1], vt[:, 2], m], axis=1),
-                                np.stack([vt[:, 2], vt[:, 0], m], axis=1)])
-            cen = p3[tg].mean(axis=1)
-            dc, _, _ = closest_on_mesh(cen, pos)
-            dv, _, _ = closest_on_mesh(p3, pos)
-            gn = _face_normals(p3[tg])
-            steep = int((np.abs(gn @ np.asarray(direction, float)) < STEEP_COS).sum())
-            Puv = P.copy()
-            inner_mask = _poly_mask(d["pts"], (h, w))
-            rr = np.clip(np.round(P[:, 1]).astype(int), 0, h - 1)
-            cc = np.clip(np.round(P[:, 0]).astype(int), 0, w - 1)
-            outside = ~inner_mask[rr, cc]
-            if outside.any():
-                ind = _nearest_ind(~inner_mask)
-                Puv[outside, 0] = ind[1][rr, cc][outside]
-                Puv[outside, 1] = ind[0][rr, cc][outside]
+            s0 = s_sm + OFFSET_M[vname]          # 부호 공간 깊이 (바깥이 크다)
+            if vname == "side" and d["mat"] == "car_glass":
+                A = np.column_stack([np.ones(len(P)), ca, cb])
+                fit = A @ np.linalg.lstsq(A, s0, rcond=None)[0]
+                bad = s0 - fit < -DEPTH_LIM_M
+                s1, nfix = np.where(bad, fit, s0), int(bad.sum())
+            elif vname == "side":
+                s1, nfix = _fill_bad(s0, P, s0 < np.median(s0) - DEPTH_LIM_M)
+            else:
+                s1, nfix = _fill_bad(s0, P, s0 < _local_median(P, s0) - DEPTH_LIM_M)
+            p3 = _to_xyz(pname, ca, cb, sign * s1)
             if d["mat"] == "car_glass":
                 X = p3[tg].reshape(-1, 3)
                 Xc = X - X.mean(axis=0)
@@ -401,6 +393,16 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
                     plane_n = -plane_n
                 n_v = GLASS_PLANE_MIX * plane_n[None, :] + (1 - GLASS_PLANE_MIX) * n_v
                 n_v = n_v / np.maximum(np.linalg.norm(n_v, axis=1, keepdims=True), 1e-12)
+            edge = _edge_max(p3[tg])
+            steep = int((np.abs(_face_normals(p3[tg]) @ np.asarray(direction, float)) < STEEP_COS).sum())
+            Puv = P.copy()
+            rr = np.clip(np.round(P[:, 1]).astype(int), 0, h - 1)
+            cc = np.clip(np.round(P[:, 0]).astype(int), 0, w - 1)
+            outside = ~inner_mask[rr, cc]
+            if outside.any():
+                ind = _nearest_ind(~inner_mask)
+                Puv[outside, 0] = ind[1][rr, cc][outside]
+                Puv[outside, 1] = ind[0][rr, cc][outside]
             uvv = np.stack(uv_of(vname, Puv[tg][:, :, 0], Puv[tg][:, :, 1]), axis=-1)
             P3, N3, U3 = _orient(p3[tg], n_v[tg], uvv)
             deco.setdefault(d["mat"], []).append((P3, N3, U3))
@@ -409,8 +411,9 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
             regions.append({"key": f"{vname}/{d['name'] or d['mat']}", "plane": pname, "sign": sign,
                             "inner": inner, "to_model": view["to_model"], "S": S,
                             "x0": grid["x0"], "y0": grid["y0"],
-                            "dist": np.concatenate([dv, dc]), "steep": steep, "faces": len(tg),
-                            "replaced": n_far})
+                            "xc": None if vname == "side" else float(ca[tg].mean()),
+                            "fixed": nfix, "edge_max": float(edge.max()),
+                            "long": int((edge > 3 * spacing_m).sum()), "faces": len(tg), "steep": steep})
     # 2) 차체를 덮개 경계에서 자른다 (앞·뒤 먼저, 옆은 나중)
     body = body_orig
     for key in sorted(groups, key=lambda k: (k[0] == "side", k[0], k[1])):
@@ -462,15 +465,56 @@ def _drop_small(body):
     return pos[keep], nrm[keep], uv[keep], mat[keep], side[keep]
 
 
-def depth_summary(regions):
-    """덮개 꼭짓점·삼각형 중심에서 원래 차체 표면까지의 거리 (mm). 95% 지점, 최대, 바꾼 꼭짓점 수, 부위별 80도 넘게 기운 면 수/전체 면 수."""
-    d = np.concatenate([r["dist"] for r in regions]) if regions else np.zeros(1)
-    steep = {}
+def decal_summary(regions):
+    """덮개 검사: 고친 깊이 점 수, 가장 긴 변 (m), 격자 3배 넘는 면 수, 부위별 80도 넘게 기운 면 수 / 전체 면 수."""
+    steep, long_k, faces, long_f, fixed, emax = {}, {}, 0, 0, 0, 0.0
     for r in regions:
         a, b = steep.get(r["key"], [0, 0])
         steep[r["key"]] = [a + r["steep"], b + r["faces"]]
-    return {"p95_mm": round(1000 * float(np.percentile(d, 95)), 2), "max_mm": round(1000 * float(d.max()), 2),
-            "replaced": int(sum(r["replaced"] for r in regions)), "steep_faces": steep}
+        long_k[r["key"]] = long_k.get(r["key"], 0) + r["long"]
+        faces += r["faces"]
+        long_f += r["long"]
+        fixed += r["fixed"]
+        emax = max(emax, r["edge_max"])
+    return {"fixed_points": fixed, "edge_max_m": round(emax, 3), "long_faces": long_f, "faces": faces,
+            "steep_faces": steep, "long_by_key": {k: v for k, v in long_k.items() if v}}
+
+
+CENTRE_NAMES = {"windshield", "rear_window", "grille", "plate", "intake_center"}
+
+
+def pair_check(regions):
+    """짝 덮개 (_l, _r)의 |x| 차이와 가운데 부위의 |x| (mm). 앞·뒤 덮개만 본다."""
+    xs = {}
+    for r in regions:
+        if r["xc"] is not None:
+            xs.setdefault(r["key"], []).append(r["xc"])
+    xm = {k: float(np.mean(v)) for k, v in xs.items()}
+    out = {}
+    for k, x in xm.items():
+        view, name = k.split("/", 1)
+        if name.endswith("_l") and f"{view}/{name[:-2]}_r" in xm:
+            other = xm[f"{view}/{name[:-2]}_r"]
+            out[f"{view}/{name[:-2]}"] = round(1000 * abs(abs(x) - abs(other)), 1)
+        elif name in CENTRE_NAMES:
+            out[k] = round(1000 * abs(x), 1)
+    return out
+
+
+def photo_centre(decals, view):
+    """사진 한 장의 좌우 중심 열 (px): 같은 뷰 짝 덮개 (_l, _r) 중심 열의 평균. 짝이 없으면 None."""
+    cen = {d["name"]: float(d["pts"][:, 0].mean()) for d in decals if d["view"] == view}
+    vals = [(cen[n[:-2] + "_l"] + cen[n[:-2] + "_r"]) / 2 for n in cen
+            if n.endswith("_l") and n[:-2] + "_r" in cen]
+    return float(np.mean(vals)) if vals else None
+
+
+def sym_cols(msk, cx):
+    """사진 마스크 열 분포로 반폭을 재고, 중심 cx에 대칭인 (왼쪽, 오른쪽) 열을 돌려준다. 바깥 끝은 열 개수가 최대의 2%를 넘는 곳이다."""
+    cs = msk.sum(axis=0)
+    cols = np.nonzero(cs > 0.02 * cs.max())[0]
+    half = min(cx - cols.min(), cols.max() - cx)
+    return (float(cx - half), float(cx + half))
 
 
 def paint_fill(rgb, polys, px=8):
