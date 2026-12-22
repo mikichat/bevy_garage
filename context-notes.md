@@ -147,3 +147,5 @@
 - 탈취는 지연 없이 즉시 타게 하고 서버에 알린다. 두 명이 같은 순간에 같은 차를 탈취하면 둘 다 타게 되는 경우는 허용한다.
 - 보행자 넘어짐은 서버가 판정한다. 그래야 모두에게 같은 보행자가 넘어진다.
 - `PROTOCOL_ID`를 올렸으므로 서버와 게임을 같은 버전으로 맞춰야 접속된다.
+- 이미지→3D 조사(워커 npc-research): Hunyuan3D 2.0·2.1은 라이선스가 한국을 제외해 쓰지 않는다. SAM 3D Body와 Stable Fast 3D는 계정 승인이 필요하고, SAM 3D Body는 산출물 재배포 조건이 불명확하다. TRELLIS·Step1X-3D는 8GB VRAM에 맞지 않는다. TripoSR은 MIT, 1.68GB이며 VRAM은 공식 수치를 확인하지 못했다.
+- 이 PC의 Blender 4.3은 폴더만 남아 있고 `blender.exe`가 없다. Blender 없이 Python으로 리깅·GLB 출력하는 쪽을 먼저 검토한다.

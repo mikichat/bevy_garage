@@ -132,6 +132,6 @@
 - [ ] 서버에서 NPC 계산·방송·탈취 처리: `server/` (워커 mp-server, MCode)
 - [ ] 클라이언트에서 NPC 보간 표시·탈취 전송: `net_client/` (워커 mp-client, MCode)
 - [ ] ComfyUI 실사 인물·차량 이미지 생성: `tools/npc_art/` (워커 npc-art, MCode)
-- [ ] 이미지를 3D로 만드는 방법과 라이선스 조사 (워커 npc-research, Haiku)
+- [x] 이미지를 3D로 만드는 방법과 라이선스 조사 (워커 npc-research, Haiku)
 - [ ] 실사 3D NPC 제작·게임 적용
 - [ ] 병합·테스트·게임 창 2개로 NPC 일치 확인·푸시
