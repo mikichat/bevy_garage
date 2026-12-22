@@ -82,9 +82,9 @@ def mirror_prims(glb, x_sign, wall_x, y_m, z_m, uv, material):
     return box_prim(glb, center, axes, [0.06, 0.035, 0.07], uv, material)
 
 
-def plate_prim(glb, y_c, z_face, uv, material, w=0.52, h=0.11):
-    """글자 없는 번호판: 앞면 (z_face) 바로 앞에 놓은 얇은 판 (흰 패치 UV)."""
-    center = [0.0, y_c, z_face]
+def plate_prim(glb, y_c, z_face, uv, material, w=0.52, h=0.11, x_c=0.0):
+    """글자 없는 번호판: 앞면 (z_face) 바로 앞에 놓은 얇은 판 (흰 패치 UV). 중심 x는 x_c다."""
+    center = [x_c, y_c, z_face]
     axes = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])]
     return box_prim(glb, center, axes, [w / 2, h / 2, 0.006], uv, material)
 

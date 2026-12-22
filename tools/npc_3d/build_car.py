@@ -459,6 +459,8 @@ MAT_PAINT, MAT_GLASS, MAT_LIGHT_F, MAT_LIGHT_R, MAT_SIG_L, MAT_SIG_R, MAT_TRIM =
 # 아틀라스 자유 영역 (u, v 중심): 흰 패치(번호판·사이드미러)와 어두운 패치(손잡이·와이퍼)
 WHITE_UV = (0.57, 0.85)
 DARK_UV = (0.71, 0.85)
+AMBER_UV = (0.85, 0.85)                     # 방향지시등 타원체 (다각형이 없을 때)의 호박색 패치
+AMBER_RGB = np.array([1.0, 0.55, 0.12])
 
 
 def row_to_y(row, rows, ys):
@@ -475,15 +477,17 @@ VIEW_NAMES = ("side", "front", "rear")                 # 텍셀 소속 사진 �
 
 
 def load_regions(path, kind):
-    """car_regions.json에서 차종의 사진별 재질 다각형을 읽는다. 차종 항목이 없으면 None이다 (그 차종은 전부 car_paint).
-    점은 사진 원본 픽셀 좌표다 (왼쪽 위가 원점, 픽셀 인덱스 좌표). 옆 사진 다각형은 좌우 차체가 같이 쓴다."""
+    """car_regions.json에서 차종의 사진별 재질 다각형을 읽는다. 차종 항목이 없으면 (None, {})다 (그 차종은 전부 car_paint).
+    점은 사진 원본 픽셀 좌표다 (왼쪽 위가 원점, 픽셀 인덱스 좌표). 옆 사진 다각형은 좌우 차체가 같이 쓴다.
+    번호판 (plate) 다각형은 재질이 아니라 번호판 판의 중심과 크기만 준다 (plates: 사진 이름 -> 점)."""
     if not os.path.exists(path):
-        return None
+        return None, {}
     with open(path, encoding="utf-8") as fh:
         data = json.load(fh)
     if kind not in data:
-        return None
+        return None, {}
     out = {}
+    plates = {}
     for view in VIEW_NAMES:
         spec = data[kind].get(view)
         if spec is None:
@@ -491,17 +495,20 @@ def load_regions(path, kind):
         regs = []
         for r in spec["regions"]:
             if r.get("name") == "mirror":
-                continue                         # 미러는 차체 폭 밖이라 차체 재질에 쓰지 않는다 (미러 부품 텍스처는 따로 한다)
+                continue                         # 미러는 차체 폭 밖이라 차체 재질에 쓰지 않는다 (미러 부품은 도색)
             name = r["material"]
             if name not in MAT_NAMES:
                 raise ValueError(f"알 수 없는 재질 이름: {name}")
+            if r.get("name") == "plate":
+                plates[view] = np.asarray(r["points"], float)
+                continue
             m = MAT_NAMES.index(name)
             if m == MAT_PAINT:
                 print(f"경고: {kind} {view} {r.get('name', '')} (car_paint)는 다각형 재질이 아니라서 무시한다", file=sys.stderr)
                 continue
             regs.append((m, np.asarray(r["points"], float)))
         out[view] = (tuple(spec["size"]), regs)
-    return out
+    return out, plates
 
 
 def region_sdfs(spec, shape):
@@ -540,7 +547,7 @@ def photo_px(view, P, photos, W, H):
 
 def dominant_view(Nn):
     """텍셀이 따를 사진 번호: 옆(|nx|가 큼) 0, 앞 1, 뒤 2. 지붕(수평)은 -1 (사진 다각형 없음)."""
-    flat = Nn[:, 1] > 0.93
+    flat = Nn[:, 1] > 0.7                   # 위를 보는 면 (지붕·지붕 가장자리)은 도색
     side = (np.abs(Nn[:, 0]) > np.abs(Nn[:, 2])) & ~flat
     lab = np.full(len(Nn), -1)
     lab[side] = 0
@@ -563,10 +570,32 @@ def polygon_fields(P, lab, sdfs, photos, W, H):
     return out
 
 
-def swap_raw_glass(col, fb, raw_col):
-    """유리·트림 다각형 안 텍셀은 사진 원색을 쓴다 (stylize가 어두운 무늬를 평평하게 만들기 때문이다)."""
-    gt = (fb[MAT_GLASS] >= 0) | (fb[MAT_TRIM] >= 0)
-    return np.where(gt[:, None], raw_col, col)
+def view_colour(P, lab, src, W, H):
+    """텍셀마다 담당 사진 한 장의 색 (lab 번호의 사진에서 샘플). src는 photos 또는 photos_raw 형식이다."""
+    out = np.full((len(P), 3), 0.5)
+    for vi, view in enumerate(VIEW_NAMES):
+        sel = lab == vi
+        if not sel.any():
+            continue
+        rows, cols = photo_px(view, P[sel], src, W, H)
+        out[sel] = sample_channels(src[view][0], rows, cols)
+    return out
+
+
+def single_view_colour(col, P, lab, fb, photos, photos_raw, W, H, keep):
+    """다각형 텍셀은 담당 사진 한 장의 색을 쓴다 (앞·옆·뒤 사진을 섞지 않는다). 유리·트림·뒤 등은 원색, 나머지는 도색 사진 처리 색.
+    keep (바퀴 자리 등)은 그대로 둔다. 다각형이 없는 텍셀은 기존 혼합 색이다."""
+    poly = np.zeros(len(P), dtype=bool)
+    for m in POLY_MATS:
+        poly |= fb[m] >= 0
+    poly &= ~keep
+    if not poly.any():
+        return col
+    sty = view_colour(P, lab, photos, W, H)
+    raw = view_colour(P, lab, photos_raw, W, H)
+    use_raw = (fb[MAT_GLASS] >= 0) | (fb[MAT_TRIM] >= 0) | (fb[MAT_LIGHT_R] >= 0)
+    colour = np.where(use_raw[:, None], raw, sty)
+    return np.where(poly[:, None], colour, col)
 
 
 def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw):
@@ -613,9 +642,9 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw)
     valid[body] = ok_b | dark | light | ((~ok_b) & (P[:, 1] < 0.2))
     out[body] = col_b
     if regions is not None:
-        fb = polygon_fields(P, dominant_view(Nb), sdfs, photos, W, H)
-        raw_b, _ = shade(P, Nb, photos_raw, L, W, H)
-        out[body] = swap_raw_glass(col_b, fb, raw_b)
+        lab_b = dominant_view(Nb)
+        fb = polygon_fields(P, lab_b, sdfs, photos, W, H)
+        out[body] = single_view_colour(col_b, P, lab_b, fb, photos, photos_raw, W, H, dark | light)
         for m in POLY_MATS:
             field_atlas[m][body] = fb[m]
 
@@ -632,12 +661,12 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw)
     cf_ = np.where(okf[:, None], cf_, np.where((yf_ < 0.3)[:, None], 0.12, 0.88))
     cr_ = np.where(okr[:, None], cr_, np.where((yr_ < 0.3)[:, None], 0.12, 0.88))
     if regions is not None:
-        ff = polygon_fields(Pf, np.full(len(Pf), 1), sdfs, photos, W, H)
-        fr_r = polygon_fields(Pr, np.full(len(Pr), 2), sdfs, photos, W, H)
-        raw_f, _ = shade(Pf, np.tile([0.0, 0.0, 1.0], (len(Pf), 1)), photos_raw, L, W, H, cap=True)
-        raw_r, _ = shade(Pr, np.tile([0.0, 0.0, -1.0], (len(Pr), 1)), photos_raw, L, W, H, cap=True)
-        cf_ = swap_raw_glass(cf_, ff, np.where(okf[:, None], raw_f, cf_))
-        cr_ = swap_raw_glass(cr_, fr_r, np.where(okr[:, None], raw_r, cr_))
+        lab_f = np.full(len(Pf), 1)
+        lab_r = np.full(len(Pr), 2)
+        ff = polygon_fields(Pf, lab_f, sdfs, photos, W, H)
+        fr_r = polygon_fields(Pr, lab_r, sdfs, photos, W, H)
+        cf_ = single_view_colour(cf_, Pf, lab_f, ff, photos, photos_raw, W, H, np.zeros(len(Pf), dtype=bool))
+        cr_ = single_view_colour(cr_, Pr, lab_r, fr_r, photos, photos_raw, W, H, np.zeros(len(Pr), dtype=bool))
         for m in POLY_MATS:
             field_atlas[m][fr] = ff[m]
             field_atlas[m][rr] = fr_r[m]
@@ -651,6 +680,8 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw)
     for (cu, cv), val in ((WHITE_UV, 0.92), (DARK_UV, 0.10)):
         m = (np.abs(u - cu) < 0.03) & (np.abs(v - cv) < 0.04)
         out[m] = val
+    m = (np.abs(u - AMBER_UV[0]) < 0.03) & (np.abs(v - AMBER_UV[1]) < 0.04)
+    out[m] = AMBER_RGB
     matmap = np.zeros((S, S), dtype=np.int64)
     if regions is not None:
         for m in reversed(POLY_MATS):           # 앞에 칠한 재질이 우선이다 (split_materials 순서와 같다)
@@ -802,7 +833,7 @@ def build_car(args, report):
         ya = row_to_y(hy0, tf["rows"], tf["ys"])
         yb = row_to_y(hy1, tf["rows"], tf["ys"])
         head3d.append((min(xa, xb), max(xa, xb), min(ya, yb), max(ya, yb)))
-    regions = load_regions(args.regions or REGION_FILE, kind)
+    regions, plates = load_regions(args.regions or REGION_FILE, kind)
     photos_raw = None if regions is None else {
         "side": (rgb_s_n, msk_s_in, y0, ground, amap),
         "front": (rgb_f_n, msk_f_in, np.asarray(tf["ys"], float), np.asarray(tf["rows"], float), tuple(tf["cols"])),
@@ -842,14 +873,13 @@ def build_car(args, report):
             },
         })
     one = [1.0, 1.0, 1.0, 1.0]
-    AMBER = [1.0, 0.55, 0.12, 1.0]                  # 방향지시등 렌즈 색 (렌즈 UV는 흰 패치)
     glb_mats = {
         "car_paint": body_material("car_paint", [float(x) for x in args.paint] + [1.0], 0.4, 0.2),
         "car_glass": body_material("car_glass", one, 0.3, 0.0),       # 거칠기 0.3 이상으로 둔다. 반사 값은 게임 점등 쪽에서 정한다 (세단 뒤 창 흰 번짐 원인 후보)
         "car_light_front": body_material("car_light_front", one, 0.2, 0.0),
         "car_light_rear": body_material("car_light_rear", one, 0.25, 0.0),
-        "car_signal_l": body_material("car_signal_l", AMBER, 0.3, 0.0),
-        "car_signal_r": body_material("car_signal_r", AMBER, 0.3, 0.0),
+        "car_signal_l": body_material("car_signal_l", one, 0.3, 0.0),
+        "car_signal_r": body_material("car_signal_r", one, 0.3, 0.0),
         "car_trim": body_material("car_trim", one, 0.7, 0.0),
     }
     mat_paint = glb_mats["car_paint"]
@@ -920,8 +950,6 @@ def build_car(args, report):
     # 재질 경계: 다각형 거리장의 0 등고선으로 삼각형을 자른다 (다각형이 없으면 모두 도색으로 남는다)
     if fields is not None:
         tri_pos, tri_nrm, tri_uvv, tri_mat = split_materials(tri_pos, tri_nrm, tri_uvv, tri_mat, fields)
-        sig = (tri_mat == MAT_SIG_L) | (tri_mat == MAT_SIG_R)
-        tri_uvv[sig] = np.asarray(WHITE_UV)[None, None, :]     # 방향지시등 면: 흰 패치 UV (car_signal 재질의 호박색 렌즈)
     body_prims = []
     body_prims = []
     tri_by_mat = {}
@@ -967,10 +995,22 @@ def build_car(args, report):
         prims, pts = mirror_parts(glb, sx, P, WHITE_UV, mat_paint)
         extra += prims
         add_gap("mirror", pts)
-    # 번호판 (글자 없는 흰 판)
-    for zf, sgn in ((L / 2 + 0.009, 1.0), (-L / 2 - 0.009, -1.0)):
-        extra.append(plate_prim(glb, pp["plate_y"], zf, WHITE_UV, mat_trim))
-        add_gap("plate", box_corners([0.0, pp["plate_y"], zf], [0.26, 0.055, 0.006]))
+    # 번호판 (글자 없는 흰 판): 다각형이 있으면 그 중심과 크기를 쓴다, 없으면 표 값이다
+    def plate_box_of(pts, view):
+        c, r = pts[:, 0], pts[:, 1]
+        if view == "front":
+            x = (c - fxl_) / (fxr_ - fxl_) * W - W / 2
+            y = row_to_y(r, tf["rows"], tf["ys"])
+        else:
+            rxl_, rxr_ = tr["cols"]
+            x = W / 2 - (c - rxl_) / (rxr_ - rxl_) * W
+            y = row_to_y(r, tr["rows"], tr["ys"])
+        return (float((x.min() + x.max()) / 2), float((y.min() + y.max()) / 2),
+                float(x.max() - x.min()), float(y.max() - y.min()))
+    for view, zf in (("front", L / 2 + 0.009), ("rear", -L / 2 - 0.009)):
+        xc, yc, pw, ph = plate_box_of(plates[view], view) if view in plates else (0.0, pp["plate_y"], 0.52, 0.11)
+        extra.append(plate_prim(glb, yc, zf, WHITE_UV, mat_trim, w=pw, h=ph, x_c=xc))
+        add_gap("plate", box_corners([xc, yc, zf], [pw / 2, ph / 2, 0.006]))
     # 문 손잡이
     hy, hz_list = pp["handles"]
     for hz in hz_list:
@@ -1010,7 +1050,7 @@ def build_car(args, report):
         mat_sig = glb_mats["car_signal_l"] if sx > 0 else glb_mats["car_signal_r"]
         radii = (0.035, 0.02, 0.02)
         ctr = P + N_s * 0.008
-        extra.append(ellipsoid_prim(glb, ctr, radii, WHITE_UV, mat_sig, seg=8, rings=4))
+        extra.append(ellipsoid_prim(glb, ctr, radii, AMBER_UV, mat_sig, seg=8, rings=4))
         add_gap("signal", box_corners(ctr, radii))
     report["part_gap_m"] = {k: [round(min(a for a, _ in v), 4), round(max(b for _, b in v), 4)] for k, v in gaps.items()}
     body_mesh = glb.add_mesh(body_prims + extra, "car_body_mesh")
