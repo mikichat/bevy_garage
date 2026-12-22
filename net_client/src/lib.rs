@@ -1,5 +1,6 @@
 // 오픈월드 멀티플레이 클라이언트: 서버 접속, 내 상태 전송, 다른 플레이어 표시
 mod npcs;
+mod parked;
 mod remote;
 mod remote_anim;
 
@@ -50,13 +51,18 @@ impl Plugin for NetClientPlugin {
         .init_resource::<NpcAuthority>()
         .init_resource::<npcs::ServerNpcs>()
         .init_resource::<npcs::NpcPuppetSpawner>()
+        .init_resource::<parked::ParkedCars>()
         .add_systems(Startup, net_start_system)
         .add_systems(
             Update,
             (
                 npcs::hijack_npc_system,
+                parked::reset_parked_system,
                 net_transport_system,
+                parked::parked_message_system,
                 net_message_system,
+                parked::spawn_remote_parked_system,
+                parked::sync_local_parked_system,
                 net_send_state_system,
                 interpolate_remote_players_system,
                 remote_anim::link_remote_glb_wheels_system,
@@ -343,6 +349,12 @@ fn net_message_system(
                     npc_state.server_npcs.remove_and_tombstone(&mut commands, id);
                 }
             }
+            ServerMessage::ParkedCars { .. }
+            | ServerMessage::ParkedCarRegistered { .. }
+            | ServerMessage::ParkCarRejected { .. }
+            | ServerMessage::ParkedCarAdded { .. }
+            | ServerMessage::ParkedCarRemoved { .. }
+            | ServerMessage::ParkedCarEnterResult { .. } => {}
             ServerMessage::Left { id } => {
                 if let Some(entry) = remotes.map.remove(&id) {
                     despawn_remote(&mut commands, entry.entity);

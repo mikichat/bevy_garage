@@ -1,0 +1,928 @@
+// 클라이언트 주차 차량: 서버 목록 동기화, 물리 장애물 스폰, 내리기 등록과 타기 요청·거절 복귀
+use std::collections::{HashMap, HashSet};
+
+use bevy::prelude::*;
+use bevy_garage_car::{Car, CarRes, CarWheels, Player, CAR_TRAINING_GROUP, STATIC_GROUP};
+use bevy_garage_net::{
+    encode, ClientMessage, ParkedCarId, ParkedCarState, ServerMessage, RACE_CAR_KIND, RELIABLE,
+};
+use bevy_garage_world::{
+    build_foot_assets, foot_exit_transform, parked_locked_axes, parked_vehicle_transform,
+    spawn_foot_player, spawn_parked_vehicle, ChunkMember, FootAssets, ParkedCar, VehicleColor,
+    VehicleKind, VehicleModels,
+};
+use bevy_rapier3d::prelude::{CollisionGroups, Group, Velocity};
+
+use crate::{NetConnection, NetInbox, NetSession};
+
+/// Marks a parked physical car spawned by the network client for server car `id`.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NetParked {
+    pub id: ParkedCarId,
+}
+
+struct RemoteParked {
+    state: ParkedCarState,
+    entity: Option<Entity>,
+    awaiting_repark: bool,
+}
+
+struct LocalParked {
+    request_id: Option<u32>,
+    server_id: Option<ParkedCarId>,
+    entered_before_ack: bool,
+    pending_enter: bool,
+    awaiting_repark: bool,
+}
+
+struct PendingEnter {
+    entity: Entity,
+    remote: bool,
+}
+
+/// Server parked cars tracked on this client, pending registration/enter
+/// requests, and removal memory for in-flight enters.
+#[derive(Resource, Default)]
+pub(crate) struct ParkedCars {
+    remote: HashMap<ParkedCarId, RemoteParked>,
+    local: HashMap<Entity, LocalParked>,
+    local_by_id: HashMap<ParkedCarId, Entity>,
+    by_request: HashMap<u32, Entity>,
+    pending_enter: HashMap<ParkedCarId, PendingEnter>,
+    removed_while_pending: HashSet<ParkedCarId>,
+    next_request_id: u32,
+}
+
+/// Kind index for a local car: race car when it has no `VehicleKind`.
+pub(crate) fn parked_kind_index(kind: Option<VehicleKind>) -> u8 {
+    match kind {
+        None => RACE_CAR_KIND,
+        Some(kind) => VehicleKind::ALL
+            .iter()
+            .position(|candidate| *candidate == kind)
+            .unwrap_or(0) as u8,
+    }
+}
+
+/// Vehicle kind for a protocol parked kind index; `None` is the race car.
+pub(crate) fn parked_kind_from_index(kind: u8) -> Option<VehicleKind> {
+    if kind == RACE_CAR_KIND {
+        None
+    } else {
+        Some(
+            VehicleKind::ALL
+                .get(kind as usize)
+                .copied()
+                .unwrap_or(VehicleKind::Sedan),
+        )
+    }
+}
+
+fn yaw_from_units(units: u16) -> f32 {
+    (units as f32 / 65536.0) * std::f32::consts::TAU
+}
+
+/// Builds the reliable message sent when the local player steps out of a car.
+pub(crate) fn park_car_message(
+    request_id: u32,
+    kind: u8,
+    color: u8,
+    position: [f32; 3],
+    rotation: [f32; 4],
+) -> ClientMessage {
+    ClientMessage::ParkCar {
+        request_id,
+        kind,
+        color,
+        position,
+        rotation,
+    }
+}
+
+/// Builds the reliable message requesting entry into server parked car `id`.
+pub(crate) fn enter_parked_car_message(id: ParkedCarId) -> ClientMessage {
+    ClientMessage::EnterParkedCar { id }
+}
+
+fn send_client_message(
+    connection: &mut Option<ResMut<NetConnection>>,
+    message: &ClientMessage,
+) {
+    let Some(connection) = connection.as_deref_mut() else {
+        return;
+    };
+    if !connection.client.is_connected() {
+        return;
+    }
+    connection.client.send_message(RELIABLE, encode(message));
+}
+
+fn despawn_entity(commands: &mut Commands, entity: Entity) {
+    if entity == Entity::PLACEHOLDER {
+        return;
+    }
+    if let Ok(mut entity_commands) = commands.get_entity(entity) {
+        entity_commands.try_despawn();
+    }
+}
+
+fn despawn_car(commands: &mut Commands, entity: Entity, wheels: Option<[Entity; 4]>) {
+    despawn_entity(commands, entity);
+    if let Some(wheels) = wheels {
+        for wheel in wheels {
+            despawn_entity(commands, wheel);
+        }
+    }
+}
+
+type ParkedCarQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        Option<&'static ParkedCar>,
+        Option<&'static CarWheels>,
+        Option<&'static mut Car>,
+    ),
+>;
+
+/// Local cars that carry the parked tag and are not network-owned.
+type LocalParkedQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static ParkedCar,
+        Option<&'static VehicleKind>,
+        Option<&'static VehicleColor>,
+        Option<&'static CarWheels>,
+    ),
+    Without<NetParked>,
+>;
+
+fn car_snapshot(
+    cars: &mut ParkedCarQuery<'_, '_>,
+    entity: Entity,
+) -> Option<(Transform, Option<[Entity; 4]>)> {
+    cars.get_mut(entity)
+        .ok()
+        .map(|(_, transform, _, wheels, _)| (*transform, wheels.map(|wheels| wheels.entities)))
+}
+
+/// Re-tags a car as parked after a rejected enter: removes `Player`, inserts
+/// `ParkedCar` and the parked locks, zeros pedals and planar velocity, and
+/// restores the static obstacle collision group for network-spawned cars.
+fn repark_car(
+    commands: &mut Commands,
+    entity: Entity,
+    wheels: Option<[Entity; 4]>,
+    remote: bool,
+    cars: &mut ParkedCarQuery<'_, '_>,
+    velocities: &mut Query<&mut Velocity>,
+) {
+    commands.entity(entity).remove::<Player>();
+    commands
+        .entity(entity)
+        .insert((ParkedCar::new(wheels), parked_locked_axes()));
+    if remote {
+        commands
+            .entity(entity)
+            .insert(CollisionGroups::new(STATIC_GROUP, Group::ALL));
+    }
+    if let Ok((_, _, _, _, Some(mut car))) = cars.get_mut(entity) {
+        car.gas = 0.;
+        car.brake = 0.;
+        car.steering = 0.;
+    }
+    if let Ok(mut velocity) = velocities.get_mut(entity) {
+        velocity.linear.x = 0.;
+        velocity.linear.z = 0.;
+        velocity.angular = Vec3::ZERO;
+    }
+}
+
+fn spawn_foot_sideways(
+    commands: &mut Commands,
+    foot_assets: &mut Local<Option<FootAssets>>,
+    meshes: &mut Option<ResMut<Assets<Mesh>>>,
+    materials: &mut Option<ResMut<Assets<StandardMaterial>>>,
+    car_transform: &Transform,
+) {
+    if foot_assets.is_none() {
+        if let (Some(meshes), Some(materials)) =
+            (meshes.as_deref_mut(), materials.as_deref_mut())
+        {
+            **foot_assets = Some(build_foot_assets(meshes, materials));
+        }
+    }
+    if let Some(assets) = foot_assets.as_ref() {
+        spawn_foot_player(commands, assets, foot_exit_transform(car_transform));
+    }
+}
+
+/// Disconnect: drops every server-owned parked car spawned on this client and
+/// clears pending requests. Local player cars left parked stay in the world.
+pub(crate) fn reset_parked_system(
+    mut commands: Commands,
+    session: Res<NetSession>,
+    mut parked: ResMut<ParkedCars>,
+    wheels: Query<&CarWheels>,
+) {
+    if session.connected {
+        return;
+    }
+    if parked.remote.is_empty()
+        && parked.local.is_empty()
+        && parked.local_by_id.is_empty()
+        && parked.by_request.is_empty()
+        && parked.pending_enter.is_empty()
+        && parked.removed_while_pending.is_empty()
+    {
+        return;
+    }
+    let pending_entities: HashSet<Entity> =
+        parked.pending_enter.values().map(|enter| enter.entity).collect();
+    for (_, entry) in parked.remote.drain() {
+        let Some(entity) = entry.entity else {
+            continue;
+        };
+        if pending_entities.contains(&entity) {
+            // The player optimistically got into this car; keep driving locally.
+            if let Ok(mut entity_commands) = commands.get_entity(entity) {
+                entity_commands.remove::<NetParked>();
+                entity_commands.insert(CollisionGroups::new(
+                    CAR_TRAINING_GROUP,
+                    STATIC_GROUP,
+                ));
+            }
+            continue;
+        }
+        let car_wheels = wheels.get(entity).ok().map(|wheels| wheels.entities);
+        despawn_car(&mut commands, entity, car_wheels);
+    }
+    parked.local.clear();
+    parked.local_by_id.clear();
+    parked.by_request.clear();
+    parked.pending_enter.clear();
+    parked.removed_while_pending.clear();
+}
+
+fn is_parked_message(message: &ServerMessage) -> bool {
+    matches!(
+        message,
+        ServerMessage::ParkedCars { .. }
+            | ServerMessage::ParkedCarRegistered { .. }
+            | ServerMessage::ParkCarRejected { .. }
+            | ServerMessage::ParkedCarAdded { .. }
+            | ServerMessage::ParkedCarRemoved { .. }
+            | ServerMessage::ParkedCarEnterResult { .. }
+    )
+}
+
+/// Takes parked-car messages out of `NetInbox` before `net_message_system` runs;
+/// every other message stays in the inbox for it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parked_message_system(
+    mut commands: Commands,
+    mut inbox: ResMut<NetInbox>,
+    session: Res<NetSession>,
+    mut connection_res: Option<ResMut<NetConnection>>,
+    mut parked: ResMut<ParkedCars>,
+    mut cars: ParkedCarQuery,
+    mut velocities: Query<&mut Velocity>,
+    mut meshes: Option<ResMut<Assets<Mesh>>>,
+    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
+    mut foot_assets: Local<Option<FootAssets>>,
+) {
+    if !session.connected {
+        return;
+    }
+    let (messages, rest): (Vec<ServerMessage>, Vec<ServerMessage>) =
+        std::mem::take(&mut inbox.0)
+            .into_iter()
+            .partition(is_parked_message);
+    inbox.0 = rest;
+    for message in messages {
+        match message {
+            ServerMessage::ParkedCars { cars: list } => {
+                for state in list {
+                    add_remote_parked(&mut parked, state);
+                }
+            }
+            ServerMessage::ParkedCarAdded { car } => {
+                add_remote_parked(&mut parked, car);
+            }
+            ServerMessage::ParkedCarRegistered { request_id, car } => {
+                handle_registered(&mut parked, &mut connection_res, request_id, car);
+            }
+            ServerMessage::ParkCarRejected { request_id } => {
+                if let Some(entity) = parked.by_request.remove(&request_id) {
+                    if let Some(track) = parked.local.get_mut(&entity) {
+                        track.request_id = None;
+                    }
+                }
+            }
+            ServerMessage::ParkedCarRemoved { id } => {
+                handle_removed(&mut commands, &mut parked, &mut cars, id);
+            }
+            ServerMessage::ParkedCarEnterResult { id, accepted } => {
+                handle_enter_result(
+                    &mut commands,
+                    &mut parked,
+                    &mut cars,
+                    &mut velocities,
+                    &mut meshes,
+                    &mut materials,
+                    &mut foot_assets,
+                    id,
+                    accepted,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_remote_parked(parked: &mut ParkedCars, state: ParkedCarState) {
+    if parked.local_by_id.contains_key(&state.id) {
+        return;
+    }
+    parked
+        .remote
+        .entry(state.id)
+        .and_modify(|entry| {
+            if entry.entity.is_none() {
+                entry.state = state;
+            }
+        })
+        .or_insert(RemoteParked {
+            state,
+            entity: None,
+            awaiting_repark: false,
+        });
+}
+
+fn handle_registered(
+    parked: &mut ParkedCars,
+    connection_res: &mut Option<ResMut<NetConnection>>,
+    request_id: u32,
+    car: ParkedCarState,
+) {
+    let Some(entity) = parked.by_request.remove(&request_id) else {
+        return;
+    };
+    let mut enter_now = None;
+    let Some(track) = parked.local.get_mut(&entity) else {
+        return;
+    };
+    track.request_id = None;
+    track.server_id = Some(car.id);
+    parked.local_by_id.insert(car.id, entity);
+    if track.entered_before_ack {
+        track.entered_before_ack = false;
+        track.pending_enter = true;
+        enter_now = Some(car.id);
+    }
+    if let Some(id) = enter_now {
+        parked
+            .pending_enter
+            .insert(id, PendingEnter { entity, remote: false });
+        send_client_message(connection_res, &enter_parked_car_message(id));
+    }
+}
+
+fn handle_removed(
+    commands: &mut Commands,
+    parked: &mut ParkedCars,
+    cars: &mut ParkedCarQuery<'_, '_>,
+    id: ParkedCarId,
+) {
+    if parked.pending_enter.contains_key(&id) {
+        parked.removed_while_pending.insert(id);
+        return;
+    }
+    if let Some(entry) = parked.remote.remove(&id) {
+        if let Some(entity) = entry.entity {
+            let snapshot = car_snapshot(cars, entity);
+            let wheels = snapshot.and_then(|(_, wheels)| wheels);
+            despawn_car(commands, entity, wheels);
+        }
+    }
+    if let Some(entity) = parked.local_by_id.remove(&id) {
+        let snapshot = car_snapshot(cars, entity);
+        let wheels = snapshot.and_then(|(_, wheels)| wheels);
+        despawn_car(commands, entity, wheels);
+        parked.local.remove(&entity);
+        parked.by_request.retain(|_, target| *target != entity);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_enter_result(
+    commands: &mut Commands,
+    parked: &mut ParkedCars,
+    cars: &mut ParkedCarQuery<'_, '_>,
+    velocities: &mut Query<&mut Velocity>,
+    meshes: &mut Option<ResMut<Assets<Mesh>>>,
+    materials: &mut Option<ResMut<Assets<StandardMaterial>>>,
+    foot_assets: &mut Local<Option<FootAssets>>,
+    id: ParkedCarId,
+    accepted: bool,
+) {
+    let Some(pending) = parked.pending_enter.remove(&id) else {
+        return;
+    };
+    let was_removed = parked.removed_while_pending.remove(&id);
+    if accepted {
+        if pending.remote {
+            parked.remote.remove(&id);
+            if let Ok(mut entity_commands) = commands.get_entity(pending.entity) {
+                entity_commands.remove::<NetParked>();
+                entity_commands.insert(CollisionGroups::new(
+                    CAR_TRAINING_GROUP,
+                    STATIC_GROUP,
+                ));
+            }
+        } else {
+            parked.local.remove(&pending.entity);
+            parked.local_by_id.remove(&id);
+            parked
+                .by_request
+                .retain(|_, target| *target != pending.entity);
+        }
+        return;
+    }
+
+    // Rejected: the player must return to walking. If the car disappeared from
+    // the server while we waited (another player won or it was evicted), remove
+    // our copy; otherwise re-park it and keep the entry.
+    let mut foot_transform = None;
+    if pending.remote {
+        if let Some(entry) = parked.remote.remove(&id) {
+            if let Some(entity) = entry.entity {
+                let snapshot = car_snapshot(cars, entity);
+                if was_removed {
+                    let wheels = snapshot.and_then(|(_, wheels)| wheels);
+                    despawn_car(commands, entity, wheels);
+                    foot_transform = snapshot.map(|(transform, _)| transform);
+                } else {
+                    let wheels = snapshot.and_then(|(_, wheels)| wheels);
+                    repark_car(commands, entity, wheels, true, cars, velocities);
+                    foot_transform = snapshot.map(|(transform, _)| transform);
+                    parked.remote.insert(
+                        id,
+                        RemoteParked {
+                            state: entry.state,
+                            entity: Some(entity),
+                            awaiting_repark: true,
+                        },
+                    );
+                }
+            } else if !was_removed {
+                parked.remote.insert(id, entry);
+            }
+        } else if was_removed {
+            let snapshot = car_snapshot(cars, pending.entity);
+            if let Some((transform, wheels)) = snapshot {
+                despawn_car(commands, pending.entity, wheels);
+                foot_transform = Some(transform);
+            }
+        } else {
+            let snapshot = car_snapshot(cars, pending.entity);
+            if let Some((transform, wheels)) = snapshot {
+                repark_car(commands, pending.entity, wheels, true, cars, velocities);
+                foot_transform = Some(transform);
+            }
+        }
+    } else if was_removed {
+        let snapshot = car_snapshot(cars, pending.entity);
+        if let Some((transform, wheels)) = snapshot {
+            despawn_car(commands, pending.entity, wheels);
+            foot_transform = Some(transform);
+        }
+        parked.local.remove(&pending.entity);
+        parked.local_by_id.remove(&id);
+        parked
+            .by_request
+            .retain(|_, target| *target != pending.entity);
+    } else {
+        let snapshot = car_snapshot(cars, pending.entity);
+        if let Some((transform, wheels)) = snapshot {
+            repark_car(commands, pending.entity, wheels, false, cars, velocities);
+            foot_transform = Some(transform);
+        }
+        if let Some(track) = parked.local.get_mut(&pending.entity) {
+            track.pending_enter = false;
+            track.awaiting_repark = true;
+        }
+    }
+
+    if let Some(transform) = foot_transform {
+        spawn_foot_sideways(commands, foot_assets, meshes, materials, &transform);
+    }
+}
+
+/// Spawns physical parked-car obstacles for remote entries that do not have an
+/// entity yet. They carry the same drivable physics body and visual as a local
+/// hijacked car, locked and with static-obstacle collision groups while parked.
+pub(crate) fn spawn_remote_parked_system(
+    mut commands: Commands,
+    models: Option<Res<VehicleModels>>,
+    car_res: Option<Res<CarRes>>,
+    mut parked: ResMut<ParkedCars>,
+) {
+    for (&id, entry) in parked.remote.iter_mut() {
+        if entry.entity.is_some() {
+            continue;
+        }
+        let kind = parked_kind_from_index(entry.state.kind);
+        let color = entry.state.color as usize;
+        let x = entry.state.xz_cm[0] as f32 / 100.0;
+        let z = entry.state.xz_cm[1] as f32 / 100.0;
+        let transform = parked_vehicle_transform(x, z, yaw_from_units(entry.state.yaw), kind);
+        let entity = spawn_parked_vehicle(
+            &mut commands,
+            models.as_deref(),
+            car_res.as_deref(),
+            kind,
+            color,
+            transform,
+        );
+        commands.entity(entity).insert((
+            NetParked { id },
+            ParkedCar::new(None),
+            parked_locked_axes(),
+            CollisionGroups::new(STATIC_GROUP, Group::ALL),
+        ));
+        entry.entity = Some(entity);
+    }
+}
+
+/// Detects local cars leaving/entering parked state and sends ParkCar or
+/// EnterParkedCar requests to the server.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_local_parked_system(
+    mut commands: Commands,
+    session: Res<NetSession>,
+    mut connection_res: Option<ResMut<NetConnection>>,
+    parked: ResMut<ParkedCars>,
+    local_parked: LocalParkedQuery,
+    all_cars: Query<(Entity, Option<&ParkedCar>), With<Car>>,
+    remote_entities: Query<(Entity, &NetParked, Option<&ParkedCar>)>,
+) {
+    if !session.connected || !session.hello_sent {
+        return;
+    }
+    let Some(connection) = connection_res.as_deref_mut() else {
+        return;
+    };
+    // Plain `&mut` field access below lets loops borrow `local` and `remote`
+    // while also touching `pending_enter`.
+    let parked = parked.into_inner();
+
+    let mut new_tracks = Vec::new();
+    for (entity, transform, _parked, kind, color, wheels) in &local_parked {
+        if parked.local.contains_key(&entity) {
+            continue;
+        }
+        let mut request_id = parked.next_request_id.max(1);
+        while request_id == 0 || parked.by_request.contains_key(&request_id) {
+            request_id = request_id.wrapping_add(1).max(1);
+        }
+        parked.next_request_id = request_id.wrapping_add(1).max(1);
+        let message = park_car_message(
+            request_id,
+            parked_kind_index(kind.copied()),
+            color.map_or(0, |color| color.0.min(u8::MAX as usize) as u8),
+            transform.translation.to_array(),
+            transform.rotation.to_array(),
+        );
+        if connection.client.is_connected() {
+            connection.client.send_message(RELIABLE, encode(&message));
+        }
+        let wheel_entities = wheels.map(|wheels| wheels.entities);
+        new_tracks.push((entity, request_id, wheel_entities));
+    }
+    for (entity, request_id, wheels) in new_tracks {
+        parked.local.insert(
+            entity,
+            LocalParked {
+                request_id: Some(request_id),
+                server_id: None,
+                entered_before_ack: false,
+                pending_enter: false,
+                awaiting_repark: false,
+            },
+        );
+        parked.by_request.insert(request_id, entity);
+        // A network-parked car should not unload with its chunk: the server list
+        // keeps it until entered or evicted, and no resend event exists.
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.remove::<ChunkMember>();
+        }
+        if let Some(wheels) = wheels {
+            for wheel in wheels {
+                if let Ok(mut wheel_commands) = commands.get_entity(wheel) {
+                    wheel_commands.remove::<ChunkMember>();
+                }
+            }
+        }
+    }
+
+    let mut stale_local = Vec::new();
+    let mut enter_requests: Vec<(ParkedCarId, Entity, bool)> = Vec::new();
+    for (&entity, track) in parked.local.iter_mut() {
+        let Ok((_, has_parked)) = all_cars.get(entity) else {
+            stale_local.push(entity);
+            continue;
+        };
+        if has_parked.is_some() {
+            track.awaiting_repark = false;
+            continue;
+        }
+        if track.awaiting_repark || track.pending_enter {
+            continue;
+        }
+        if let Some(id) = track.server_id {
+            track.pending_enter = true;
+            parked
+                .pending_enter
+                .insert(id, PendingEnter { entity, remote: false });
+            enter_requests.push((id, entity, false));
+        } else if track.request_id.is_some() {
+            track.entered_before_ack = true;
+        } else {
+            stale_local.push(entity);
+        }
+    }
+    for entity in stale_local {
+        if let Some(track) = parked.local.remove(&entity) {
+            if let Some(id) = track.server_id {
+                parked.local_by_id.remove(&id);
+            }
+            parked.by_request.retain(|_, target| *target != entity);
+        }
+    }
+
+    let mut remote_enter = Vec::new();
+    for (&id, entry) in parked.remote.iter_mut() {
+        let Some(entity) = entry.entity else {
+            continue;
+        };
+        let Ok((_, _, has_parked)) = remote_entities.get(entity) else {
+            continue;
+        };
+        if has_parked.is_some() {
+            entry.awaiting_repark = false;
+            continue;
+        }
+        if entry.awaiting_repark || parked.pending_enter.contains_key(&id) {
+            continue;
+        }
+        parked
+            .pending_enter
+            .insert(id, PendingEnter { entity, remote: true });
+        remote_enter.push((id, entity));
+    }
+    for (id, entity) in remote_enter {
+        enter_requests.push((id, entity, true));
+    }
+
+    for (id, entity, remote) in enter_requests {
+        if connection.client.is_connected() {
+            connection
+                .client
+                .send_message(RELIABLE, encode(&enter_parked_car_message(id)));
+        }
+        if remote {
+            commands
+                .entity(entity)
+                .insert(CollisionGroups::new(CAR_TRAINING_GROUP, STATIC_GROUP));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn car_state(id: ParkedCarId, x_cm: i32) -> ParkedCarState {
+        ParkedCarState {
+            id,
+            kind: 0,
+            color: 1,
+            xz_cm: [x_cm, 0],
+            yaw: 0,
+        }
+    }
+
+    fn test_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(NetSession {
+                connected: true,
+                hello_sent: true,
+                ..Default::default()
+            })
+            .init_resource::<NetInbox>()
+            .init_resource::<ParkedCars>();
+        app
+    }
+
+    #[test]
+    fn parked_messages_are_taken_and_other_messages_stay() {
+        let mut app = test_app();
+        app.add_systems(Update, parked_message_system);
+        app.world_mut().resource_mut::<NetInbox>().0 = vec![
+            ServerMessage::ParkedCars {
+                cars: vec![car_state(3, 500)],
+            },
+            ServerMessage::Left { id: 9 },
+        ];
+        app.update();
+        let inbox = &app.world().resource::<NetInbox>().0;
+        assert_eq!(inbox.len(), 1);
+        assert!(matches!(inbox[0], ServerMessage::Left { id: 9 }));
+        assert!(app.world().resource::<ParkedCars>().remote.contains_key(&3));
+    }
+
+    #[test]
+    fn late_join_list_spawns_parked_obstacles() {
+        let mut app = test_app();
+        app.add_systems(
+            Update,
+            (parked_message_system, spawn_remote_parked_system).chain(),
+        );
+        app.world_mut().resource_mut::<NetInbox>().0 = vec![ServerMessage::ParkedCars {
+            cars: vec![car_state(3, 500)],
+        }];
+        app.update();
+        let parked = app.world().resource::<ParkedCars>();
+        let entity = parked.remote[&3].entity.expect("spawned obstacle");
+        let entity_ref = app.world().entity(entity);
+        assert_eq!(entity_ref.get::<NetParked>().copied(), Some(NetParked { id: 3 }));
+        assert!(entity_ref.get::<ParkedCar>().is_some());
+    }
+
+    #[test]
+    fn local_car_parks_registers_and_enter_is_accepted() {
+        let mut app = test_app();
+        app.insert_resource(
+            NetConnection::connect("127.0.0.1:5066".parse().unwrap()).expect("udp socket"),
+        );
+        app.add_systems(
+            Update,
+            (parked_message_system, sync_local_parked_system).chain(),
+        );
+        let car = app
+            .world_mut()
+            .spawn((
+                Car::default(),
+                Transform::from_xyz(1.0, 0.5, 2.0),
+                ParkedCar::new(None),
+            ))
+            .id();
+
+        // Park: a ParkCar request is tracked under a request id.
+        app.update();
+        let request_id = app.world().resource::<ParkedCars>().local[&car]
+            .request_id
+            .expect("park request");
+
+        // The server registers it; the local car now knows its server id.
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::ParkedCarRegistered {
+                request_id,
+                car: car_state(7, 125),
+            });
+        app.update();
+        assert_eq!(app.world().resource::<ParkedCars>().local_by_id.get(&7), Some(&car));
+
+        // The player gets in: the parked tag goes away, and an enter request is pending.
+        app.world_mut()
+            .entity_mut(car)
+            .remove::<ParkedCar>()
+            .insert(Player);
+        app.update();
+        assert!(app.world().resource::<ParkedCars>().pending_enter.contains_key(&7));
+
+        // Accepted: the car is no longer tracked as parked.
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::ParkedCarEnterResult {
+                id: 7,
+                accepted: true,
+            });
+        app.update();
+        let parked = app.world().resource::<ParkedCars>();
+        assert!(parked.local.is_empty());
+        assert!(parked.local_by_id.is_empty());
+        assert!(parked.pending_enter.is_empty());
+    }
+
+    /// Spawns a remote parked car the player is driving, with an enter request pending.
+    fn pending_remote_enter(app: &mut App) -> Entity {
+        let entity = app
+            .world_mut()
+            .spawn((Car::default(), Transform::default(), Player, NetParked { id: 3 }))
+            .id();
+        let mut parked = app.world_mut().resource_mut::<ParkedCars>();
+        parked.remote.insert(
+            3,
+            RemoteParked {
+                state: car_state(3, 0),
+                entity: Some(entity),
+                awaiting_repark: false,
+            },
+        );
+        parked.pending_enter.insert(
+            3,
+            PendingEnter {
+                entity,
+                remote: true,
+            },
+        );
+        entity
+    }
+
+    #[test]
+    fn rejected_enter_parks_the_car_again() {
+        let mut app = test_app();
+        app.add_systems(Update, parked_message_system);
+        let entity = pending_remote_enter(&mut app);
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::ParkedCarEnterResult {
+                id: 3,
+                accepted: false,
+            });
+        app.update();
+
+        let world = app.world();
+        assert!(world.entity(entity).get::<Player>().is_none());
+        assert!(world.entity(entity).get::<ParkedCar>().is_some());
+        let parked = world.resource::<ParkedCars>();
+        assert!(parked.remote[&3].awaiting_repark);
+        assert_eq!(parked.remote[&3].entity, Some(entity));
+    }
+
+    #[test]
+    fn enter_rejected_after_another_player_took_the_car_removes_it() {
+        let mut app = test_app();
+        app.add_systems(Update, parked_message_system);
+        let entity = pending_remote_enter(&mut app);
+        app.world_mut().resource_mut::<NetInbox>().0.extend([
+            ServerMessage::ParkedCarRemoved { id: 3 },
+            ServerMessage::ParkedCarEnterResult {
+                id: 3,
+                accepted: false,
+            },
+        ]);
+        app.update();
+
+        assert!(app.world().get_entity(entity).is_err());
+        assert!(!app.world().resource::<ParkedCars>().remote.contains_key(&3));
+    }
+
+    #[test]
+    fn disconnect_drops_server_parked_entities() {
+        let mut app = test_app();
+        app.world_mut().resource_mut::<NetSession>().connected = false;
+        let entity = app
+            .world_mut()
+            .spawn((Car::default(), Transform::default(), NetParked { id: 3 }))
+            .id();
+        app.world_mut()
+            .resource_mut::<ParkedCars>()
+            .remote
+            .insert(
+                3,
+                RemoteParked {
+                    state: car_state(3, 0),
+                    entity: Some(entity),
+                    awaiting_repark: false,
+                },
+            );
+        app.add_systems(Update, reset_parked_system);
+        app.update();
+
+        assert!(app.world().resource::<ParkedCars>().remote.is_empty());
+        assert!(app.world().get_entity(entity).is_err());
+    }
+
+    #[test]
+    fn parked_kind_index_round_trips_and_race_car_is_separate() {
+        assert_eq!(parked_kind_index(None), RACE_CAR_KIND);
+        assert!(parked_kind_from_index(RACE_CAR_KIND).is_none());
+        for (index, kind) in VehicleKind::ALL.iter().enumerate() {
+            assert_eq!(parked_kind_index(Some(*kind)), index as u8);
+            assert!(parked_kind_from_index(index as u8) == Some(*kind));
+        }
+    }
+}
