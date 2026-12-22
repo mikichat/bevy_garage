@@ -116,7 +116,9 @@
 
 목표: 우클릭을 누른 채 마우스를 움직이면 시야가 회전하고, 휠로 확대·축소한다.
 
-- [ ] 우클릭 드래그 회전·휠 확대/축소: `camera/src/lib.rs` (워커 cam-orbit, MCode)
-- [ ] 실제 게임에 마우스 입력을 넣어 판정하는 예제: `examples/camera_mouse_check.rs` (워커 cam-check, MCode)
-- [ ] README 조작 안내, 입력 충돌 조사 (워커 cam-docs, Haiku)
-- [ ] 병합·전체 테스트·clippy·게임 화면 확인·푸시
+- [x] 우클릭 드래그 회전·휠 확대/축소: `camera/src/lib.rs` (워커 cam-orbit, MCode, e3a0a42)
+- [x] 리뷰 수정: 추적 시점에서 자유 시점으로 바꿔 돌리면 지평선이 기울던 문제 (워커 cam-orbit, 1bd85a4)
+- [x] 실제 게임에 마우스 입력을 넣어 판정하는 예제: `examples/camera_mouse_check.rs` (워커 cam-check, MCode, 1a26464)
+- [x] README 조작 안내, 입력 충돌 조사 (워커 cam-docs, Haiku, ac4cd4a)
+- [x] 병합·테스트 183개·clippy 경고 0·`camera_mouse_check` 8항목 PASS·스크린샷 확인·푸시
+- [ ] 실제 마우스로 우클릭 드래그와 휠 확인 (커서를 쓰므로 사용자 확인 필요)
