@@ -246,7 +246,9 @@ pub fn dash_speed_update_system(
     )>,
     mut cars: Query<(&Velocity, Option<&CarTrack>), With<Player>>,
 ) {
+    let mut driving = false;
     for (velocity, car_track) in cars.iter_mut() {
+        driving = true;
         let mps = velocity.linear.length();
         let kmph = mps * 3.6;
 
@@ -298,5 +300,70 @@ pub fn dash_speed_update_system(
 
         // // KMPH (kilometers per hour)
         // texts.p4().single_mut().unwrap().0 = format!("{:.1}km/h", kmph);
+    }
+
+    // 차에서 내려 걷는 동안에는 운전 중인 차가 없으므로 마지막 속도가 남지 않도록 비운다.
+    if !driving {
+        clear_texts(&mut texts.p0());
+        clear_texts(&mut texts.p1());
+        clear_texts(&mut texts.p2());
+        clear_texts(&mut texts.p3());
+        clear_texts(&mut texts.p4());
+    }
+}
+
+fn clear_texts(query: &mut Query<&mut Text, impl bevy::ecs::query::QueryFilter>) {
+    for mut text in query.iter_mut() {
+        if !text.0.is_empty() {
+            text.0.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn speed_app() -> App {
+        let mut app = App::new();
+        app.add_systems(Update, dash_speed_update_system);
+        app
+    }
+
+    fn spawn_readouts(app: &mut App) -> (Entity, Entity) {
+        let mps = app.world_mut().spawn((Text::new("0.0m/s"), MpsText)).id();
+        let kmph = app.world_mut().spawn((Text::new("0.0km/h"), KmphText)).id();
+        (mps, kmph)
+    }
+
+    #[test]
+    fn driving_car_shows_its_speed() {
+        let mut app = speed_app();
+        let (mps, kmph) = spawn_readouts(&mut app);
+        app.world_mut().spawn((
+            Player,
+            Velocity { linear: Vec3::new(2.2, 0.0, 0.0), angular: Vec3::ZERO },
+        ));
+        app.update();
+        assert_eq!(app.world().get::<Text>(mps).unwrap().0, "2.2m/s");
+        assert_eq!(app.world().get::<Text>(kmph).unwrap().0, "7.9km/h");
+    }
+
+    #[test]
+    fn walking_after_exit_clears_the_last_car_speed() {
+        let mut app = speed_app();
+        let (mps, kmph) = spawn_readouts(&mut app);
+        let car = app
+            .world_mut()
+            .spawn((Player, Velocity { linear: Vec3::new(2.2, 0.0, 0.0), angular: Vec3::ZERO }))
+            .id();
+        app.update();
+        assert_eq!(app.world().get::<Text>(mps).unwrap().0, "2.2m/s");
+
+        // 차에서 내리면 Player가 차에서 떨어진다 (world/src/player.rs의 exit 경로)
+        app.world_mut().entity_mut(car).remove::<Player>();
+        app.update();
+        assert_eq!(app.world().get::<Text>(mps).unwrap().0, "");
+        assert_eq!(app.world().get::<Text>(kmph).unwrap().0, "");
     }
 }
