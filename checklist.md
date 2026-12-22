@@ -133,5 +133,6 @@
 - [ ] 클라이언트에서 NPC 보간 표시·탈취 전송: `net_client/` (워커 mp-client, MCode)
 - [ ] ComfyUI 실사 인물·차량 이미지 생성: `tools/npc_art/` (워커 npc-art, MCode)
 - [x] 이미지를 3D로 만드는 방법과 라이선스 조사 (워커 npc-research, Haiku)
-- [ ] 실사 3D NPC 제작·게임 적용
+- [ ] TripoSR 시제품(사람 1명, 차 1대): `tools/npc_3d/`, `assets/npc/` (워커 npc-3d, MCode)
+- [ ] 시제품 게임 적용·사용자 확인 후 나머지 7명·5대 제작
 - [ ] 병합·테스트·게임 창 2개로 NPC 일치 확인·푸시
