@@ -2,7 +2,7 @@
 
 파이프라인
  1. TripoSR 원시 메시(Y-up, +Z 정면) 정리: 최대 연결 요소만 유지(부유 조각 제거),
-    법선 정리, 양손 높이로 좌우 자세(요) 보정, 발목 중심 원점, 키 1.75 m로 정규화.
+    법선 정리, 양손 높이로 좌우 자세(요) 보정, 발목 중심 원점, 키 1.7 m로 정규화.
  2. fast_simplification(쿼드릭 축약)으로 ~4000 삼각형(먼 LOD는 ~800).
  3. 앞/뒤 잘라낸 사진을 정사영 투영해 2차트 평면 UV 아틀라스(1024x1024)에 텍스처 베이킹.
     앞면 차트(|n_z|>0 삼각형)는 왼쪽 절반, 뒷면 차트는 오른쪽 절반.
@@ -338,7 +338,7 @@ def bilinear_sample(img, alpha, col, row):
     return rgb, al
 
 
-def bake_texture(vA, nrmA, uv, faces, front, back, size):
+def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
     """uv(정점별, 차트 분리됨)로 텍셀별 3D 위치/노멀을 래스터라이즈해 사진을 투영한다."""
     pos_buf = np.zeros((size, size, 3), dtype=np.float32)
     nrm_buf = np.zeros((size, size, 3), dtype=np.float32)
@@ -389,37 +389,50 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size):
         row = y0b + fy * (y1b - y0b)
         return bilinear_sample(photo["rgb"] if rgb_src is None else rgb_src, photo["alpha"], col, row)
 
-    # 투명 영역(실루엣 밖, 다리 사이 틈)은 가장 가까운 불투명 픽셀 색으로 채워 둔다.
-    def fill_opaque(photo):
-        opaque = photo["alpha"] > 0.5
-        if opaque.all():
-            return photo["rgb"]
-        ind = ndi.distance_transform_edt(~opaque, return_distances=False, return_indices=True)
-        return photo["rgb"][ind[0], ind[1]]
-
     frgb, fa = sample_photo(front, mirror=False)
     brgb, ba = sample_photo(back, mirror=True)
-    ffill, _ = sample_photo(front, mirror=False, rgb_src=fill_opaque(front))
-    bfill, _ = sample_photo(back, mirror=True, rgb_src=fill_opaque(back))
     nz = Nn[..., 2]
     # 옆면(nz~0)일수록 앞/뒤를 50:50으로 섞는다. (앞면=1, 뒷면=0)
     wf = smoothstep(-0.42, 0.42, nz)
+    if neck_y is not None:
+        # 머리는 앞 사진을 우선한다. 뒤 사진의 머리카락이 볼·턱 옆면에 섞여 어두운 얼룩이 되는 것을 막는다.
+        head = smoothstep(neck_y - 0.05, neck_y, P[..., 1])
+        wf_head = smoothstep(-0.75, -0.15, nz)
+        wf = wf * (1 - head) + wf_head * head
     vf = (fa > 0.25).astype(np.float64)
     vb = (ba > 0.25).astype(np.float64)
     wf_eff = wf * vf
     wb_eff = (1 - wf) * vb
     ssum = wf_eff + wb_eff
-    valid = ssum > 1e-3
+    valid = (ssum > 1e-3) & cov
     col_valid = (wf_eff[..., None] * frgb + wb_eff[..., None] * brgb) / np.maximum(ssum[..., None], 1e-9)
-    col_fallback = wf[..., None] * ffill + (1 - wf[..., None]) * bfill
-    col = np.where(valid[..., None], col_valid, col_fallback)
-    bad_sample = (~valid)
-    if (~cov).any() and cov.any():
-        ind = ndi.distance_transform_edt(~cov, return_distances=False, return_indices=True)
-        col = col[ind[0], ind[1]]
+    # 사진이 닿지 않는 텍셀(실루엣 밖, 차트 여백)은 가장 가까운 유효 텍셀의 옷 색으로 채운다.
+    col = col_valid
+    if (~valid).any() and valid.any():
+        ind = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
+        near = col_valid[ind[0], ind[1]]
+        # 가장자리 줄무늬를 줄이려고 채운 텍셀만 유효 텍셀의 가우시안 평균으로 부드럽게 바꾼다.
+        w = valid.astype(np.float64)
+        s = size / 256.0
+        den = ndi.gaussian_filter(w, s)
+        num = ndi.gaussian_filter(col_valid * w[..., None], sigma=(s, s, 0))
+        smooth = num / np.maximum(den, 1e-6)[..., None]
+        col = np.where(valid[..., None], col_valid, np.where((den > 1e-3)[..., None], smooth, near))
+    col = tone_down_shading(col, valid, strength=0.3, sigma=size / 20.0)
     col = np.clip(col, 0, 1).astype(np.float32)
-    return col, {"front_weight_mean": float(wf.mean()), "covered_ratio": float(cov.mean()),
-                 "bad_sample_ratio": float(bad_sample.mean())}
+    bad_sample = cov & (~valid)
+    return col, {"front_weight_mean": float(wf[cov].mean()), "covered_ratio": float(cov.mean()),
+                 "bad_sample_ratio": float(bad_sample.sum() / max(cov.sum(), 1))}
+
+
+def tone_down_shading(col, valid, strength, sigma):
+    """구워진 음영(사진 조명) 완화: 휘도의 저주파 평균 쪽으로 대비만 줄이고 색비율은 유지한다."""
+    w = valid.astype(np.float64)
+    L = col @ np.array([0.299, 0.587, 0.114])
+    Lp = ndi.gaussian_filter(L * w, sigma) / np.maximum(ndi.gaussian_filter(w, sigma), 1e-6)
+    Lnew = Lp + (L - Lp) * (1.0 - strength)
+    ratio = np.clip(Lnew / np.maximum(L, 1e-4), 0.0, 3.0)
+    return np.where(valid[..., None], col * ratio[..., None], col)
 
 
 def encode_jpeg(rgb_float, quality, path=None):
@@ -502,7 +515,7 @@ def main():
     ap.add_argument("--out", required=True, help="person_0.glb 경로")
     ap.add_argument("--far-out", required=True, help="person_0_far.glb 경로")
     ap.add_argument("--work-dir", required=True)
-    ap.add_argument("--height", type=float, default=1.75)
+    ap.add_argument("--height", type=float, default=1.7)
     ap.add_argument("--tris", type=int, default=4000)
     ap.add_argument("--far-tris", type=int, default=800)
     ap.add_argument("--tex-size", type=int, default=1024)
@@ -545,7 +558,8 @@ def main():
         # 2차트 평면 UV
         orig, uv, f_split = assign_planar_charts(v_s, nrm_s, faces, args.height, tex_size)
         vA_split = v_s[orig]; nrmA_split = nrm_s[orig]
-        col, tinfo = bake_texture(vA_split, nrmA_split, uv, f_split, front, back, tex_size)
+        col, tinfo = bake_texture(vA_split, nrmA_split, uv, f_split, front, back, tex_size,
+                                  neck_y=meta["neck_y"])
         jpeg, tw, th = encode_jpeg(col, jpeg_quality, tex_path)
         # 가중치 & 팔 내리기
         jidx, jw = compute_weights(v_s, J_A, arms_A, meta, side_hint=side_hint)
