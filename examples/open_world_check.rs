@@ -23,7 +23,10 @@ use bevy::{
     render::view::screenshot::{save_to_disk, Screenshot},
     window::{Window, WindowPlugin, WindowResolution},
 };
-use bevy_garage::open_world_app;
+use bevy_garage::{
+    fps_limit::{FpsLimitPlugin, TEST_FPS},
+    open_world_app,
+};
 use bevy_garage_camera::CarCameraPlugin;
 use bevy_garage_car::Player;
 use bevy_garage_world::{
@@ -80,6 +83,7 @@ fn main() {
         }),
         CarCameraPlugin,
     ));
+    app.add_plugins(FpsLimitPlugin(TEST_FPS));
     open_world_app(&mut app)
         .add_systems(PreUpdate, drive_player.after(InputSystems))
         .add_systems(Last, observe_world);

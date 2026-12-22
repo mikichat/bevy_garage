@@ -12,7 +12,10 @@ use bevy::{
     render::view::screenshot::{save_to_disk, Screenshot},
     window::{Window, WindowPlugin, WindowResolution},
 };
-use bevy_garage::open_world_app;
+use bevy_garage::{
+    fps_limit::{FpsLimitPlugin, TEST_FPS},
+    open_world_app,
+};
 use bevy_garage_camera::CarCameraPlugin;
 
 const SHOT_PATH: &str = "chase_cam_shot.png";
@@ -34,6 +37,7 @@ fn main() {
         }),
         CarCameraPlugin,
     ));
+    app.add_plugins(FpsLimitPlugin(TEST_FPS));
     open_world_app(&mut app)
         .add_systems(PreUpdate, drive_forward.after(InputSystems))
         .add_systems(Update, shoot_and_exit);

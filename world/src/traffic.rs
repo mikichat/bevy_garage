@@ -1,6 +1,6 @@
 // 도로 그래프 차선을 따라 달리며 신호를 지키는 NPC 차량(키네마틱)을 스폰·구동하는 시스템
 use bevy::prelude::*;
-use bevy_garage_car::{Car, Player, STATIC_GROUP};
+use bevy_garage_car::{Car, CarSpec, Player, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -71,17 +71,26 @@ const COMFORT_BRAKE: f32 = 4.0;
 const PLAYER_BLOCK_DISTANCE: f32 = 10.0;
 /// Extra clearance kept between the bumper and a blocking player when clamped.
 const PLAYER_STOP_CLEARANCE: f32 = 0.4;
-/// Half length of a physical `Car` with no `VehicleKind` (the original sports car).
+/// Half length of a physical `Car` with no `VehicleKind` or `CarSpec` (the
+/// original sports car).
 const DEFAULT_CAR_HALF_LENGTH: f32 = 2.2;
+/// Half width of a physical `Car` with no `VehicleKind` or `CarSpec` (the
+/// original sports car is 2.0 m wide).
+const DEFAULT_CAR_HALF_WIDTH: f32 = 1.0;
 /// Half length used for pedestrians and the on-foot player character.
 const PERSON_HALF_LENGTH: f32 = 0.3;
+/// Half width used for pedestrians and the on-foot player character.
+const PERSON_HALF_WIDTH: f32 = 0.3;
 /// Minimum obstacle look-ahead ahead of a car, metres.
 const OBSTACLE_LOOKAHEAD_MIN: f32 = 20.0;
 /// Margin added to the comfortable stopping distance when deriving the look-ahead.
 const OBSTACLE_LOOKAHEAD_MARGIN: f32 = 2.0;
 /// Obstacles farther than this horizontally from a car never block it; covers the
-/// longest obstacle look-ahead at cruise speed and keeps the pre-filter cheap
-/// (up to 300 pedestrians are live at once).
+/// longest obstacle look-ahead at cruise speed plus both bodies' extents and
+/// keeps the pre-filter cheap (up to 300 pedestrians are live at once). Worst
+/// case: a Sedan at cruise 14 m/s (look-ahead 26.5 m) and a Bus whose projected
+/// half extent is at most sqrt(5.75^2 + 1.25^2) = 5.89 m. That gives 34.7 m along
+/// and 1.3 + 5.89 = 7.2 m lateral, so the centre distance stays under 35.4 m.
 const OBSTACLE_FILTER_DISTANCE: f32 = 40.0;
 /// Arc-length step along a turn curve when scanning for obstacles on the curve.
 const TURN_CORRIDOR_STEP: f32 = 0.5;
@@ -318,22 +327,50 @@ pub fn spawn_position_clear(
     })
 }
 
-/// An obstacle (physical car or person) as its centre position and body half
-/// length, so blocking room can subtract both bodies from the centre distance.
+/// An obstacle (physical car or person) with its body extents, so corridor and
+/// blocking-room tests add both bodies' widths and lengths instead of judging
+/// centre points only.
 #[derive(Clone, Copy, Debug)]
 struct Obstacle {
     pos: Vec3,
     half_length: f32,
+    half_width: f32,
+    /// Horizontal unit forward of the obstacle body; None for people and
+    /// axis-aligned fallbacks (extents are then the body half extents).
+    forward: Option<Vec3>,
     /// True for pedestrians and the on-foot player, false for physical cars.
     is_person: bool,
     /// Midpoint of the crossing link a pedestrian is currently walking on.
     crossing_link_center: Option<Vec3>,
 }
 
-/// True when an obstacle at `obstacle_pos` lies in the corridor ahead of a car
-/// at `car_pos` facing `forward`, judged from its front bumper: anything from
-/// the car centre forward up to `lookahead` metres beyond the front bumper, and
-/// within +/- `half_width` laterally (horizontal plane).
+impl Obstacle {
+    /// Body half extents (along, lateral) projected onto the axes of a corridor
+    /// frame whose unit forward is `dir`: the bounding extent of the rotated
+    /// body box, so a diagonally placed car is never underestimated.
+    fn extents_along(&self, dir: Vec3) -> (f32, f32) {
+        match self.forward {
+            Some(forward) => {
+                let right = Vec3::new(dir.z, 0.0, -dir.x);
+                let obstacle_right = Vec3::new(forward.z, 0.0, -forward.x);
+                let along = self.half_length * forward.dot(dir).abs()
+                    + self.half_width * obstacle_right.dot(dir).abs();
+                let lateral = self.half_length * forward.dot(right).abs()
+                    + self.half_width * obstacle_right.dot(right).abs();
+                (along, lateral)
+            }
+            None => (self.half_length, self.half_width),
+        }
+    }
+}
+
+/// True when an obstacle whose body reaches `obstacle_along` ahead and
+/// `obstacle_lateral` sideways from its centre lies in the corridor ahead of a
+/// car at `car_pos` facing `forward`, judged from its front bumper: anything
+/// from the car centre forward up to `lookahead` metres beyond the front bumper,
+/// and within +/- `half_width` (the car's corridor) plus the obstacle half width
+/// laterally (horizontal plane).
+#[allow(clippy::too_many_arguments)]
 fn obstacle_in_path(
     car_pos: Vec3,
     forward: Vec3,
@@ -341,6 +378,8 @@ fn obstacle_in_path(
     lookahead: f32,
     half_length: f32,
     half_width: f32,
+    obstacle_along: f32,
+    obstacle_lateral: f32,
 ) -> bool {
     let fwd = flat(forward).normalize_or_zero();
     if fwd == Vec3::ZERO {
@@ -348,17 +387,18 @@ fn obstacle_in_path(
     }
     let rel = flat(obstacle_pos - car_pos);
     let along = rel.dot(fwd);
-    if along < 0.0 || along - half_length > lookahead {
+    if along < 0.0 || along - half_length - obstacle_along > lookahead {
         return false;
     }
     let lateral = rel.x * fwd.z - rel.z * fwd.x;
-    lateral.abs() <= half_width
+    lateral.abs() <= half_width + obstacle_lateral
 }
 
-/// True when an obstacle (the player in a car or on foot, any physical car, or a
-/// pedestrian) at `obstacle_pos` lies in the short corridor ahead of a sedan at
-/// `car_pos` facing `forward`: up to `PLAYER_BLOCK_DISTANCE` metres beyond the
-/// front bumper and within the sedan's lateral corridor.
+/// True when an obstacle point at `obstacle_pos` lies in the short corridor
+/// ahead of a sedan at `car_pos` facing `forward`: up to
+/// `PLAYER_BLOCK_DISTANCE` metres beyond the front bumper and within the sedan's
+/// lateral corridor. Kept for point queries; the traffic system uses
+/// `Obstacle` extents through `blocking_obstacle_room` and `turn_obstacle_room`.
 pub fn player_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3) -> bool {
     let kind = VehicleKind::Sedan;
     obstacle_in_path(
@@ -368,12 +408,16 @@ pub fn player_in_path(car_pos: Vec3, forward: Vec3, obstacle_pos: Vec3) -> bool 
         PLAYER_BLOCK_DISTANCE,
         kind.dims().half_length(),
         obstacle_half_width(kind),
+        0.0,
+        0.0,
     )
 }
 
 /// Nearest room (metres the car centre may still advance) among obstacles inside
 /// the forward corridor of `lookahead` metres beyond the front bumper. Smaller
-/// values come from the obstacle closest ahead.
+/// values come from the obstacle closest ahead. The lateral corridor is the
+/// car's own corridor (`half_width`) plus the obstacle's projected half width,
+/// and the room subtracts the obstacle's projected half length.
 fn blocking_obstacle_room(
     car_pos: Vec3,
     forward: Vec3,
@@ -386,19 +430,21 @@ fn blocking_obstacle_room(
     if fwd == Vec3::ZERO {
         return None;
     }
+    let right = Vec3::new(fwd.z, 0.0, -fwd.x);
     let mut nearest: Option<f32> = None;
     for &obstacle in obstacles {
         let rel = flat(obstacle.pos - car_pos);
         let along = rel.dot(fwd);
+        let (obstacle_along, obstacle_lateral) = obstacle.extents_along(fwd);
         // Look-ahead is measured from the front bumper to the obstacle's near end.
-        if along < 0.0 || along - half_length - obstacle.half_length > lookahead {
+        if along < 0.0 || along - half_length - obstacle_along > lookahead {
             continue;
         }
-        let lateral = rel.x * fwd.z - rel.z * fwd.x;
-        if lateral.abs() > half_width {
+        let lateral = rel.dot(right);
+        if lateral.abs() > half_width + obstacle_lateral {
             continue;
         }
-        let room = (along - half_length - obstacle.half_length - PLAYER_STOP_CLEARANCE).max(0.0);
+        let room = (along - half_length - obstacle_along - PLAYER_STOP_CLEARANCE).max(0.0);
         nearest = Some(match nearest {
             Some(current) => current.min(room),
             None => room,
@@ -409,9 +455,9 @@ fn blocking_obstacle_room(
 
 /// Arc distance the car may still advance along a turn curve before its front
 /// bumper reaches an obstacle inside the swept corridor (`half_width` to either
-/// side of the path), or None when the remaining curve is clear. Samples the
-/// curve forward along its tangent so a turning car stops for obstacles on the
-/// crosswalk it is about to pass.
+/// side of the path plus the obstacle's projected half width), or None when the
+/// remaining curve is clear. Samples the curve forward along its tangent so a
+/// turning car stops for obstacles on the crosswalk it is about to pass.
 fn turn_obstacle_room(
     curve: &TurnCurve,
     distance: f32,
@@ -434,10 +480,12 @@ fn turn_obstacle_room(
         let t = (step / length).clamp(0.0, 1.0);
         let p = curve.point(t);
         let dir = curve.tangent(t);
+        let right = Vec3::new(dir.z, 0.0, -dir.x);
         for &obstacle in obstacles {
             let rel = flat(obstacle.pos - p);
-            let lateral = rel.x * dir.z - rel.z * dir.x;
-            if lateral.abs() > half_width {
+            let (obstacle_along, obstacle_lateral) = obstacle.extents_along(dir);
+            let lateral = rel.dot(right);
+            if lateral.abs() > half_width + obstacle_lateral {
                 continue;
             }
             let along = rel.dot(dir);
@@ -449,8 +497,7 @@ fn turn_obstacle_room(
                 continue;
             }
             let room =
-                (station - obstacle.half_length - start - half_length - PLAYER_STOP_CLEARANCE)
-                    .max(0.0);
+                (station - obstacle_along - start - half_length - PLAYER_STOP_CLEARANCE).max(0.0);
             nearest = Some(nearest.map_or(room, |current: f32| current.min(room)));
         }
     }
@@ -1107,8 +1154,20 @@ pub fn traffic_spawn_system(
     }
 }
 
-/// Builds the kinematic car body of `kind` (visual children via the shared
+/// Builds the car body of `kind` (visual children via the shared
 /// `VehicleModels` resource) and its collider matching the body dimensions.
+///
+/// The body is `RigidBody::KinematicVelocityBased` driven by
+/// `traffic_drive_system` with its real per-frame velocity. The game steps
+/// physics with `TimestepMode::Interpolated { substeps: 20 }`: a kinematic
+/// position body given one next-position target per frame finishes that move in
+/// the first substep, so the solver sees 20x its real speed and launches cars it
+/// touches. A fixed body has no contact velocity and, with the game's soft
+/// contact parameters, lets a moving NPC squeeze through a dynamic car instead
+/// of pushing it clear. A kinematic velocity body feeds the solver the actual
+/// speed on every substep, blocks the player and wheel raycasts, and stays
+/// hijackable. `TransformInterpolation` makes bevy_rapier interpolate the
+/// rendered transform between 60 Hz steps so the car does not jitter at 144 fps.
 pub(crate) fn spawn_npc_car(
     commands: &mut Commands,
     models: &VehicleModels,
@@ -1127,7 +1186,9 @@ pub(crate) fn spawn_npc_car(
             VehicleColor(color_index),
             Transform::from_translation(position).with_rotation(rotation),
             Visibility::Inherited,
-            RigidBody::KinematicPositionBased,
+            RigidBody::KinematicVelocityBased,
+            Velocity::zero(),
+            TransformInterpolation::default(),
             Collider::cuboid(dims.width * 0.5, dims.height * 0.5, dims.length * 0.5),
             ColliderScale::Absolute(Vec3::ONE),
             CollisionGroups::new(STATIC_GROUP, Group::ALL),
@@ -1145,6 +1206,149 @@ pub(crate) fn spawn_npc_car(
     parent
 }
 
+/// Time constant of the body loop, s. The velocity command is set so the body reaches
+/// the target after this frame's physics steps, plus a correction of the error divided
+/// by (physics time of this frame + this constant). Only the part of the error that a
+/// frame cannot remove is left over: about `FOLLOW_TIME_CONSTANT / (T + constant)` of it,
+/// with T one 1/60 s step. The gain itself is 1/constant (50/s) on frames without a
+/// step. Measured: a plain proportional loop at 10/s left 0.38 m (5 to 30 ms frames).
+const FOLLOW_TIME_CONSTANT: f32 = 0.02;
+/// Cap on the correction speed, m/s. A body that is far behind catches up at no more
+/// than this speed over the target's own, so a tracked car cannot hit harder than that.
+const FOLLOW_MAX_CORRECTION: f32 = 4.0;
+/// Cap on the heading correction, rad/s.
+const FOLLOW_MAX_YAW_CORRECTION: f32 = 3.0;
+/// Horizontal error beyond which the body is moved directly instead of steered:
+/// spawns, long stalls and server jumps.
+const FOLLOW_SNAP_DISTANCE: f32 = 2.0;
+/// Still-target deadband: a stopped car within this distance of its stop point holds
+/// zero velocity. Below about 0.07 m/s a body loses its motion to f32 rounding at
+/// 1400 m from the origin, so a smaller correction would only leave a stored velocity.
+const FOLLOW_STOP_DEADBAND: f32 = 0.02;
+/// Target speed below which the target counts as still, m/s.
+const FOLLOW_STOP_SPEED: f32 = 0.05;
+
+/// Motion a kinematic body should follow this frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FollowTarget {
+    /// Body centre, y included.
+    pub position: Vec3,
+    /// Heading as yaw around +Y; 0 faces +Z.
+    pub yaw: f32,
+    /// Horizontal velocity of the target over the last frame.
+    pub velocity: Vec3,
+    /// Yaw rate of the target over the last frame, rad/s.
+    pub yaw_rate: f32,
+}
+
+impl FollowTarget {
+    /// Target at `position`/`yaw` that moved there from `prev_position`/`prev_yaw`
+    /// over `dt` seconds.
+    pub(crate) fn moving(
+        position: Vec3,
+        yaw: f32,
+        prev_position: Vec3,
+        prev_yaw: f32,
+        dt: f32,
+    ) -> Self {
+        Self {
+            position,
+            yaw,
+            velocity: flat(position - prev_position) / dt,
+            yaw_rate: wrap_angle(yaw - prev_yaw) / dt,
+        }
+    }
+}
+
+/// Yaw of a horizontal heading; `Quat::from_rotation_y(yaw_of(f))` maps +Z to `f`.
+pub(crate) fn yaw_of(forward: Vec3) -> f32 {
+    forward.x.atan2(forward.z)
+}
+
+/// Wraps an angle to (-PI, PI].
+pub(crate) fn wrap_angle(angle: f32) -> f32 {
+    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+/// Physics time that the next physics run simulates for a frame of `frame_dt` seconds.
+/// Replays rapier's accumulator (`diff += delta`, then one step per `diff > 0`,
+/// `diff -= step`), so the prediction matches the steps the frame will run exactly.
+/// `diff` is `SimulationToRenderTime::diff` and `delta` the raw frame time.
+pub(crate) fn physics_time_this_frame(
+    timestep: Option<TimestepMode>,
+    diff: f32,
+    delta: f32,
+) -> f32 {
+    match timestep {
+        Some(TimestepMode::Interpolated { dt, .. }) if dt > 0.0 => {
+            let mut remaining = diff + delta;
+            let mut steps = 0usize;
+            while remaining > 0.0 {
+                remaining -= dt;
+                steps += 1;
+            }
+            steps as f32 * dt
+        }
+        _ => delta,
+    }
+}
+
+/// Velocity command that carries `body` to `target` at the end of this frame's physics,
+/// `step_time` seconds from now: the target's own velocity, plus the correction that
+/// removes the error left after that motion. Heading works the same way. The vertical
+/// velocity is always zero, so height never drifts.
+pub(crate) fn follow_velocity(
+    body: Transform,
+    target: &FollowTarget,
+    step_time: f32,
+) -> (Vec3, Vec3) {
+    if step_time <= 0.0 {
+        // No physics step runs this frame, so the body does not move: a correction
+        // now would only leave a stored velocity behind. The target's velocity is enough.
+        return (target.velocity, Vec3::Y * target.yaw_rate);
+    }
+    let feed = target.velocity * step_time;
+    let error = flat(target.position - body.translation) - feed;
+    // A settled stop keeps zero velocity: below this error a still target gets no correction.
+    let settled = target.velocity.length() < FOLLOW_STOP_SPEED
+        && flat(target.position - body.translation).length() < FOLLOW_STOP_DEADBAND;
+    let correction = if settled {
+        Vec3::ZERO
+    } else {
+        (error / (step_time + FOLLOW_TIME_CONSTANT)).clamp_length_max(FOLLOW_MAX_CORRECTION)
+    };
+    let yaw_error =
+        wrap_angle(target.yaw - yaw_of(body.rotation * Vec3::Z)) - target.yaw_rate * step_time;
+    let yaw_correction = (yaw_error / (step_time + FOLLOW_TIME_CONSTANT))
+        .clamp(-FOLLOW_MAX_YAW_CORRECTION, FOLLOW_MAX_YAW_CORRECTION);
+    (
+        target.velocity + correction,
+        Vec3::Y * (target.yaw_rate + yaw_correction),
+    )
+}
+
+/// Steers a physics body onto `target` for this frame. Returns the (position, rotation)
+/// to move the body to when it is too far off, or `None` while steering. Takes only the
+/// velocity: a `Transform` must not be borrowed mutably on the steering path, because a
+/// changed rendered transform is written back into rapier and teleports the body.
+pub(crate) fn follow_target(
+    target: &FollowTarget,
+    body: Transform,
+    step_time: f32,
+    velocity: &mut Velocity,
+) -> Option<(Vec3, Quat)> {
+    if flat(target.position - body.translation).length() > FOLLOW_SNAP_DISTANCE {
+        velocity.linear = target.velocity;
+        velocity.angular = Vec3::Y * target.yaw_rate;
+        Some((target.position, Quat::from_rotation_y(target.yaw)))
+    } else {
+        let (linear, angular) = follow_velocity(body, target, step_time);
+        velocity.linear = linear;
+        velocity.angular = angular;
+        None
+    }
+}
+
 /// Moves NPC cars along lanes, turns at intersections, obeys signals, keeps distance
 /// from the car ahead, and stops for the player or any physical car in front of it.
 /// Player cars, physical cars and pedestrians that NPC traffic must avoid.
@@ -1156,6 +1360,7 @@ type TrafficObstaclesQuery<'w, 's> = Query<
         Option<&'static VehicleKind>,
         Option<&'static Car>,
         Option<&'static PedWalker>,
+        Option<&'static CarSpec>,
     ),
     (
         Or<(With<Player>, With<Car>, With<Pedestrian>)>,
@@ -1163,13 +1368,47 @@ type TrafficObstaclesQuery<'w, 's> = Query<
     ),
 >;
 
+/// NPC cars driven by `traffic_drive_system`, with the velocity used by physics.
+type NpcDriveQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut NpcCar,
+        &'static mut Transform,
+        Option<&'static VehicleKind>,
+        Option<&'static mut Velocity>,
+        Option<&'static RapierRigidBodyHandle>,
+    ),
+    With<NpcCar>,
+>;
+
+/// Rapier body pose of a car, or `fallback` before its body exists.
+pub(crate) fn physics_body_pose(
+    physics: Option<&RapierContext>,
+    handle: Option<&RapierRigidBodyHandle>,
+    fallback: &Transform,
+) -> Transform {
+    let body = physics
+        .zip(handle)
+        .and_then(|(physics, handle)| physics.rigidbody_set.bodies.get(handle.0));
+    match body {
+        Some(body) => bevy_rapier3d::utils::iso_to_transform(body.position()),
+        None => *fallback,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn traffic_drive_system(
     time: Res<Time>,
     clock: Res<SignalClockOffset>,
     graph: Res<RoadGraph>,
     corner_graph: Option<Res<CornerGraph>>,
-    mut npcs: Query<(Entity, &mut NpcCar, &mut Transform, Option<&VehicleKind>), With<NpcCar>>,
+    physics_contexts: Query<(), With<RapierConfiguration>>,
+    rapier: ReadRapierContext,
+    timestep: Option<Res<TimestepMode>>,
+    sim_time: Query<&SimulationToRenderTime>,
+    mut npcs: NpcDriveQuery,
     obstacles: TrafficObstaclesQuery,
     mut rng: Local<Option<StdRng>>,
     mut scratch: Local<TrafficDriveScratch>,
@@ -1181,20 +1420,33 @@ pub fn traffic_drive_system(
     let now = clock.signal_time(time.elapsed_secs_f64());
     let rng = rng.get_or_insert_with(|| StdRng::seed_from_u64(DRIVE_SEED));
     let crosswalk_graph: Option<&CornerGraph> = corner_graph.as_deref();
+    // When the physics plugin is present the NPC body is kinematic velocity-based:
+    // we set its velocity each frame and let Rapier write the interpolated transform
+    // back. Without physics (headless NpcSim and unit apps) the transform is moved here.
+    let physics_driven = !physics_contexts.is_empty();
     // Player in a car or on foot, plus every physical car including parked ones.
-    // Each obstacle carries its own half length so blocking room subtracts both bodies.
+    // Each obstacle carries its own half extents and heading so corridor tests add
+    // both bodies and a diagonally placed car is not underestimated.
     // The buffer is a Local so steady-state frames do not allocate.
     let scratch = &mut *scratch;
     let obstacle_list = &mut scratch.obstacles;
     obstacle_list.clear();
-    obstacle_list.extend(obstacles.iter().map(|(tf, kind, car, walker)| {
+    obstacle_list.extend(obstacles.iter().map(|(tf, kind, car, walker, spec)| {
         let is_person = kind.is_none() && car.is_none();
-        let half_length = if let Some(kind) = kind {
-            kind.dims().half_length()
+        let (half_length, half_width) = if let Some(kind) = kind {
+            let dims = kind.dims();
+            (dims.half_length(), dims.width * 0.5)
+        } else if let Some(spec) = spec {
+            (spec.size.hl, spec.size.hw)
         } else if is_person {
-            PERSON_HALF_LENGTH
+            (PERSON_HALF_LENGTH, PERSON_HALF_WIDTH)
         } else {
-            DEFAULT_CAR_HALF_LENGTH
+            (DEFAULT_CAR_HALF_LENGTH, DEFAULT_CAR_HALF_WIDTH)
+        };
+        let forward = if is_person {
+            None
+        } else {
+            flat(tf.rotation * Vec3::Z).try_normalize()
         };
         let crossing_link_center = walker.and_then(|walker| {
             let cg = crosswalk_graph?;
@@ -1209,6 +1461,8 @@ pub fn traffic_drive_system(
         Obstacle {
             pos: tf.translation,
             half_length,
+            half_width,
+            forward,
             is_person,
             crossing_link_center,
         }
@@ -1220,7 +1474,7 @@ pub fn traffic_drive_system(
     snapshots.clear();
     let snapshot_index = &mut scratch.snapshot_index;
     snapshot_index.clear();
-    for (entity, car, _, kind) in npcs.iter() {
+    for (entity, car, _, kind, _, _) in npcs.iter() {
         let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
         snapshot_index.insert(entity, snapshots.len());
         snapshots.push(NpcSnapshot::new(&graph, car, kind.dims().half_length()));
@@ -1228,7 +1482,17 @@ pub fn traffic_drive_system(
     scratch.lane_buckets.rebuild(snapshots);
     scratch.obstacle_buckets.rebuild(obstacle_list);
 
-    for (entity, mut car, mut transform, kind) in npcs.iter_mut() {
+    let physics = if physics_driven {
+        rapier.single().ok()
+    } else {
+        None
+    };
+    let step_time = physics_time_this_frame(
+        timestep.map(|timestep| *timestep),
+        sim_time.single().map_or(0.0, |sim| sim.diff),
+        time.delta_secs(),
+    );
+    for (entity, mut car, mut transform, kind, velocity, handle) in npcs.iter_mut() {
         let Some(&index) = scratch.snapshot_index.get(&entity) else {
             continue;
         };
@@ -1439,8 +1703,30 @@ pub fn traffic_drive_system(
         }
 
         let (ground_pos, forward) = car_pose(&graph, &car);
-        transform.translation = ground_pos + Vec3::Y * center_y;
-        transform.rotation = yaw_rotation(forward);
+        if physics_driven {
+            // Closed loop on the physics body: feed-forward is this frame's logical
+            // motion, the correction pulls the body back onto the logical pose. Rapier
+            // writes the (interpolated) transform, so it is only set on a snap.
+            let target = FollowTarget::moving(
+                ground_pos + Vec3::Y * center_y,
+                yaw_of(forward),
+                my_pos + Vec3::Y * center_y,
+                yaw_of(my_forward),
+                dt,
+            );
+            let body = physics_body_pose(physics.as_ref(), handle, &transform);
+            if let Some(mut velocity) = velocity {
+                if let Some((position, rotation)) =
+                    follow_target(&target, body, step_time, &mut velocity)
+                {
+                    transform.translation = position;
+                    transform.rotation = rotation;
+                }
+            }
+        } else {
+            transform.translation = ground_pos + Vec3::Y * center_y;
+            transform.rotation = yaw_rotation(forward);
+        }
     }
 }
 
@@ -1806,12 +2092,16 @@ mod tests {
             Obstacle {
                 pos: car + Vec3::new(0.0, 0.0, 9.0),
                 half_length: DEFAULT_CAR_HALF_LENGTH,
+                half_width: DEFAULT_CAR_HALF_WIDTH,
+                forward: Some(Vec3::Z),
                 is_person: false,
                 crossing_link_center: None,
             },
             Obstacle {
                 pos: car + Vec3::new(1.0, 0.0, 6.0),
                 half_length: PERSON_HALF_LENGTH,
+                half_width: PERSON_HALF_WIDTH,
+                forward: None,
                 is_person: true,
                 crossing_link_center: None,
             },
@@ -1826,6 +2116,8 @@ mod tests {
         let bus = [Obstacle {
             pos: car + Vec3::new(0.0, 0.0, 9.0),
             half_length: bus_half,
+            half_width: VehicleKind::Bus.dims().width * 0.5,
+            forward: Some(Vec3::Z),
             is_person: false,
             crossing_link_center: None,
         }];
@@ -1840,18 +2132,24 @@ mod tests {
             Obstacle {
                 pos: car + Vec3::new(0.0, 0.0, -4.0),
                 half_length: DEFAULT_CAR_HALF_LENGTH,
+                half_width: DEFAULT_CAR_HALF_WIDTH,
+                forward: Some(Vec3::Z),
                 is_person: false,
                 crossing_link_center: None,
             },
             Obstacle {
                 pos: car + Vec3::new(corridor + 1.0, 0.0, 5.0),
                 half_length: PERSON_HALF_LENGTH,
+                half_width: PERSON_HALF_WIDTH,
+                forward: None,
                 is_person: true,
                 crossing_link_center: None,
             },
             Obstacle {
                 pos: car + Vec3::new(0.0, 0.0, far_ahead),
                 half_length: PERSON_HALF_LENGTH,
+                half_width: PERSON_HALF_WIDTH,
+                forward: None,
                 is_person: true,
                 crossing_link_center: None,
             },
@@ -2006,6 +2304,8 @@ mod tests {
         let ped_obstacle = [Obstacle {
             pos: ped,
             half_length: PERSON_HALF_LENGTH,
+            half_width: PERSON_HALF_WIDTH,
+            forward: None,
             is_person: true,
             crossing_link_center: None,
         }];
@@ -2063,6 +2363,8 @@ mod tests {
         let off_obstacle = [Obstacle {
             pos: off_path,
             half_length: PERSON_HALF_LENGTH,
+            half_width: PERSON_HALF_WIDTH,
+            forward: None,
             is_person: true,
             crossing_link_center: None,
         }];
@@ -2093,6 +2395,8 @@ mod tests {
         let ped_obstacle = [Obstacle {
             pos: ped,
             half_length: PERSON_HALF_LENGTH,
+            half_width: PERSON_HALF_WIDTH,
+            forward: None,
             is_person: true,
             crossing_link_center: None,
         }];
@@ -2198,6 +2502,8 @@ mod tests {
             let ped_obstacle = [Obstacle {
                 pos: ped_pos,
                 half_length: PERSON_HALF_LENGTH,
+                half_width: PERSON_HALF_WIDTH,
+                forward: None,
                 is_person: true,
                 crossing_link_center: on_link.then_some(crosswalk_center),
             }];
@@ -2277,6 +2583,8 @@ mod tests {
         let ped_obstacle = [Obstacle {
             pos: ped_pos,
             half_length: PERSON_HALF_LENGTH,
+            half_width: PERSON_HALF_WIDTH,
+            forward: None,
             is_person: true,
             crossing_link_center: None,
         }];
@@ -2534,6 +2842,348 @@ mod tests {
             seen.len(),
             VehicleKind::ALL.len(),
             "every kind should appear among spawned NPCs: {seen:?}"
+        );
+    }
+
+    use bevy_rapier3d::plugin::WriteRapierContext;
+
+    const PHYSICS_DT: f32 = 1.0 / 60.0;
+
+    /// Sedan obstacle built the way `traffic_drive_system` builds physical cars.
+    fn sedan_obstacle(pos: Vec3, forward: Vec3) -> Obstacle {
+        let dims = VehicleKind::Sedan.dims();
+        Obstacle {
+            pos,
+            half_length: dims.half_length(),
+            half_width: dims.width * 0.5,
+            forward: Some(forward),
+            is_person: false,
+            crossing_link_center: None,
+        }
+    }
+
+    #[test]
+    fn obstacle_body_width_widens_the_blocking_corridor() {
+        let kind = VehicleKind::Sedan;
+        let lookahead = obstacle_lookahead(14.0);
+        let room = |obstacle: Obstacle| {
+            blocking_obstacle_room(
+                Vec3::ZERO,
+                Vec3::Z,
+                &[obstacle],
+                lookahead,
+                kind.dims().half_length(),
+                obstacle_half_width(kind),
+            )
+        };
+        let ahead = |lateral: f32| sedan_obstacle(Vec3::new(lateral, 0.0, 12.0), Vec3::Z);
+        // A car 1.5 m or 2 m to the side still overlaps this car's lane.
+        assert!(room(ahead(1.5)).is_some());
+        assert!(room(ahead(-2.0)).is_some());
+        // Its body clears the lane once the offset exceeds both half widths (2.2 m).
+        assert!(room(ahead(2.6)).is_none());
+        // A car in the opposite lane, 5 m away, never blocks.
+        assert!(room(ahead(5.0)).is_none());
+        // A 45 degree car reaches 2.26 m sideways, so it blocks at 3.0 m offset
+        // while an axis-aligned car at the same offset does not.
+        let diagonal = Vec3::new(1.0, 0.0, 1.0).normalize();
+        assert!(room(sedan_obstacle(Vec3::new(3.0, 0.0, 12.0), diagonal)).is_some());
+        assert!(room(ahead(3.0)).is_none());
+    }
+
+    #[test]
+    fn turning_car_uses_obstacle_body_width_too() {
+        let kind = VehicleKind::Sedan;
+        let curve = TurnCurve::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 20.0), Vec3::Z, Vec3::Z);
+        let room = |lateral: f32| {
+            turn_obstacle_room(
+                &curve,
+                0.0,
+                &[sedan_obstacle(Vec3::new(lateral, 0.0, 12.0), Vec3::Z)],
+                obstacle_lookahead(14.0),
+                kind.dims().half_length(),
+                obstacle_half_width(kind),
+            )
+        };
+        assert!(room(1.5).is_some());
+        assert!(room(2.0).is_some());
+        assert!(room(5.0).is_none());
+    }
+
+    /// Rapier settings of the game crate's `rapier_config_start_system`.
+    fn configure_game_rapier(mut context: WriteRapierContext) {
+        let Ok(mut context) = context.single_mut() else {
+            return;
+        };
+        let params = &mut context.simulation.integration_parameters;
+        params.num_solver_iterations = 6;
+        params.warmstart_coefficient = 0.0;
+        params.contact_softness.natural_frequency = 50.0;
+        params.contact_softness.damping_ratio = 50.0;
+    }
+
+    /// App with the game's physics timestep and a flat ground under the origin.
+    fn physics_test_app(models: &VehicleModels) -> App {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use bevy_rapier3d::prelude::{Friction, NoUserData, RapierPhysicsPlugin};
+
+        let mut app = App::new();
+        app.insert_resource(models.clone())
+            .add_plugins((
+                TransformPlugin,
+                TimePlugin,
+                RapierPhysicsPlugin::<NoUserData>::default(),
+            ))
+            .insert_resource(TimestepMode::Interpolated {
+                dt: PHYSICS_DT,
+                time_scale: 1.0,
+                substeps: 20,
+            })
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(PHYSICS_DT),
+            ))
+            .add_systems(Startup, configure_game_rapier);
+        app.world_mut().spawn((
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            RigidBody::Fixed,
+            Collider::cuboid(400.0, 0.5, 400.0),
+            Friction::coefficient(1.0),
+        ));
+        app
+    }
+
+    /// Whether two boxes on the ground plane overlap, by separating axes. Each box
+    /// is (centre, forward, half length, half width).
+    fn boxes_overlap(a: (Vec3, Vec3, f32, f32), b: (Vec3, Vec3, f32, f32)) -> bool {
+        let (a_center, a_fwd, a_hl, a_hw) = a;
+        let (b_center, b_fwd, b_hl, b_hw) = b;
+        let a_right = Vec3::new(a_fwd.z, 0.0, -a_fwd.x);
+        let b_right = Vec3::new(b_fwd.z, 0.0, -b_fwd.x);
+        let delta = flat(b_center - a_center);
+        [a_fwd, a_right, b_fwd, b_right].into_iter().all(|axis| {
+            let a_reach = a_hl * a_fwd.dot(axis).abs() + a_hw * a_right.dot(axis).abs();
+            let b_reach = b_hl * b_fwd.dot(axis).abs() + b_hw * b_right.dot(axis).abs();
+            delta.dot(axis).abs() <= a_reach + b_reach
+        })
+    }
+
+    /// Regression: the game steps physics with `TimestepMode::Interpolated { substeps: 20 }`
+    /// and gives Rapier one body update per frame. A kinematic position body reaches
+    /// that update within the first substep, so the solver sees 20x its real speed
+    /// and launches a stationary dynamic car it touches. NPC cars must push it at
+    /// their own speed instead, and must not pass through it.
+    #[test]
+    fn npc_contact_does_not_launch_stationary_dynamic_car() {
+        use bevy::world_serialization::WorldAsset;
+        use bevy_garage_car::{spawn_car_with_spec, CarSpec};
+
+        let models = {
+            let mut meshes = Assets::<Mesh>::default();
+            let mut materials = Assets::<StandardMaterial>::default();
+            VehicleModels::build(&mut meshes, &mut materials)
+        };
+        let mut results = Vec::new();
+        for npc_speed in [5.0_f32, 10.0_f32] {
+            let mut app = physics_test_app(&models);
+            let spec = CarSpec::default();
+            let target_half_length = spec.size.hl;
+            let wheel_scene = Handle::<WorldAsset>::default();
+            let target = {
+                let mut commands = app.world_mut().commands();
+                spawn_car_with_spec(
+                    &mut commands,
+                    None,
+                    &wheel_scene,
+                    false,
+                    Transform::from_xyz(0.0, spec.ground_offset() + 0.06, 30.0),
+                    spec,
+                    1000.0,
+                )
+            };
+            app.world_mut().flush();
+            app.finish();
+            // Let the suspended car settle onto its wheels before the hit.
+            for _ in 0..120 {
+                app.update();
+            }
+            let rest = app
+                .world()
+                .entity(target)
+                .get::<Transform>()
+                .expect("target Transform")
+                .translation;
+            let kind = VehicleKind::Sedan;
+            let npc_half = kind.dims().half_length();
+            let npc_start = Vec3::new(
+                0.0,
+                kind.dims().height * 0.5,
+                rest.z - npc_half - target_half_length - 2.0,
+            );
+            let npc = {
+                let mut commands = app.world_mut().commands();
+                spawn_npc_car(
+                    &mut commands,
+                    &models,
+                    kind,
+                    0,
+                    NpcCar {
+                        edge: 0,
+                        from: 0,
+                        progress: 0.0,
+                        speed: npc_speed,
+                        cruise: npc_speed,
+                        next_edge: None,
+                        turn: None,
+                    },
+                    npc_start,
+                    Quat::IDENTITY,
+                )
+            };
+            app.world_mut().flush();
+
+            let mut max_target_speed = 0.0_f32;
+            for _ in 0..150 {
+                {
+                    // Drive the NPC the way `traffic_drive_system` does: velocity for
+                    // a velocity body, one frame of travel for a position body.
+                    let mut npc_ref = app.world_mut().entity_mut(npc);
+                    if *npc_ref.get::<RigidBody>().unwrap() == RigidBody::KinematicVelocityBased {
+                        npc_ref.get_mut::<Velocity>().unwrap().linear = Vec3::Z * npc_speed;
+                    } else {
+                        npc_ref.get_mut::<Transform>().unwrap().translation.z += npc_speed * PHYSICS_DT;
+                    }
+                }
+                app.update();
+                let speed = app
+                    .world()
+                    .entity(target)
+                    .get::<Velocity>()
+                    .expect("target Velocity")
+                    .linear
+                    .length();
+                max_target_speed = max_target_speed.max(speed);
+            }
+            // Gap between the car's rear and the NPC's front: negative means the NPC
+            // has passed through the car.
+            let target_z = app.world().entity(target).get::<Transform>().unwrap().translation.z;
+            let npc_z = app.world().entity(npc).get::<Transform>().unwrap().translation.z;
+            let gap = target_z - npc_z - npc_half - target_half_length;
+            results.push((npc_speed, max_target_speed, gap));
+        }
+        for (npc_speed, max_target_speed, gap) in results {
+            assert!(
+                max_target_speed <= npc_speed * 1.5,
+                "npc at {npc_speed} m/s launched the stationary car to {max_target_speed} m/s"
+            );
+            assert!(
+                gap > -0.3,
+                "npc at {npc_speed} m/s passed through the stationary car (gap {gap} m)"
+            );
+        }
+    }
+
+    /// A player car rolling out of its lane at 2 m/s must never overlap NPC traffic
+    /// during 60 s of simulation: the NPC brakes or waits instead of driving into it.
+    #[test]
+    fn drifting_player_is_never_hit_by_npc_traffic_in_60_seconds() {
+        use bevy::world_serialization::WorldAsset;
+        use bevy_garage_car::{spawn_car_with_spec, CarSpec};
+
+        let models = {
+            let mut meshes = Assets::<Mesh>::default();
+            let mut materials = Assets::<StandardMaterial>::default();
+            VehicleModels::build(&mut meshes, &mut materials)
+        };
+        let mut app = physics_test_app(&models);
+        let graph = RoadGraph::grid(crate::GRID, BLOCK);
+        app.insert_resource(RoadGraph::grid(crate::GRID, BLOCK))
+            .insert_resource(SignalClockOffset::default())
+            .add_systems(Update, traffic_drive_system);
+
+        let spec = CarSpec::default();
+        let kind = VehicleKind::Sedan;
+        let wheel_scene = Handle::<WorldAsset>::default();
+        let (player_half_length, player_half_width) = (spec.size.hl, spec.size.hw);
+        let lane_car = NpcCar {
+            edge: 0,
+            from: 0,
+            progress: 10.0,
+            speed: 10.0,
+            cruise: 10.0,
+            next_edge: None,
+            turn: None,
+        };
+        let (lane_ground, lane_fwd) = car_pose(&graph, &lane_car);
+        let lane_right = Vec3::new(lane_fwd.z, 0.0, -lane_fwd.x);
+        // The player starts 30 m ahead in the same lane and settles before traffic runs.
+        let player = {
+            let mut commands = app.world_mut().commands();
+            spawn_car_with_spec(
+                &mut commands,
+                None,
+                &wheel_scene,
+                true,
+                Transform::from_translation(
+                    lane_ground + lane_fwd * 30.0 + Vec3::Y * (spec.ground_offset() + 0.06),
+                )
+                .with_rotation(yaw_rotation(lane_fwd)),
+                spec,
+                1000.0,
+            )
+        };
+        app.world_mut().flush();
+        app.finish();
+        for _ in 0..120 {
+            app.update();
+        }
+        let npc = {
+            let mut commands = app.world_mut().commands();
+            spawn_npc_car(
+                &mut commands,
+                &models,
+                kind,
+                0,
+                lane_car,
+                lane_ground + Vec3::Y * kind.dims().height * 0.5,
+                yaw_rotation(lane_fwd),
+            )
+        };
+        app.world_mut().flush();
+
+        let drift = (lane_fwd + lane_right).normalize() * 2.0;
+        let npc_start = lane_ground;
+        for frame in 0..60 * 60 {
+            {
+                let mut player_ref = app.world_mut().entity_mut(player);
+                let mut velocity = player_ref.get_mut::<Velocity>().unwrap();
+                velocity.linear = Vec3::new(drift.x, velocity.linear.y, drift.z);
+            }
+            app.update();
+            let player_tf = *app.world().entity(player).get::<Transform>().unwrap();
+            let npc_tf = *app.world().entity(npc).get::<Transform>().unwrap();
+            let npc_box = (
+                npc_tf.translation,
+                npc_tf.rotation * Vec3::Z,
+                kind.dims().half_length(),
+                kind.dims().width * 0.5,
+            );
+            let player_box = (
+                player_tf.translation,
+                player_tf.rotation * Vec3::Z,
+                player_half_length,
+                player_half_width,
+            );
+            let overlap = boxes_overlap(npc_box, player_box);
+            assert!(!overlap, "player and NPC car overlap at frame {frame}");
+        }
+
+        let player_pos = app.world().entity(player).get::<Transform>().unwrap().translation;
+        let npc_pos = app.world().entity(npc).get::<Transform>().unwrap().translation;
+        let player_lateral = flat(player_pos - lane_ground).dot(lane_right).abs();
+        assert!(player_lateral > 3.0, "player never left the lane: {player_lateral} m");
+        assert!(
+            flat(npc_pos - npc_start).length() > 50.0,
+            "NPC stopped driving instead of yielding"
         );
     }
 }
