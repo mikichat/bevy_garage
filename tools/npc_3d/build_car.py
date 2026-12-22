@@ -78,6 +78,15 @@ PHOTO_TABLE = {
 }
 
 
+# 뒤 사진 마스크 임계값 (기본 0.14). SUV 뒤 사진은 흰 차체와 배경 대비가 0.07이라 0.14이면 차체가 빠진다.
+REAR_THR = {"suv": 0.05}
+
+# 뒤 사진에서 읽은 뒤쪽 반폭 표 (y m, 반폭 m). 앞 사진 폭과 다르면 뒤쪽 단면을 이 표로 맞춘다 (SUV 뒤 덮개 모양).
+# 거울은 뺀다: 뒤 사진 행 380~430의 거울 폭을 쓰지 않고 몸통 가장자리만 읽었다.
+REAR_HALF_W = {
+    "suv": ([0.0, 0.2, 0.7, 1.15, 1.38, 1.75, 1.8], [0.97, 0.98, 0.97, 0.95, 0.68, 0.63, 0.59]),
+}
+
 # 앞 사진의 앞 등 상자 (x0, y0, x1, y1), 1024 px 기준. 헤드라이트 자리를 회색으로 낮춘다.
 HEAD_BOX = {
     "sedan": [(228, 622, 350, 692), (670, 622, 797, 692)],
@@ -291,12 +300,16 @@ def halfwidth(hh, z, wfun, L):
     return max(0.02, w - CORNER_I * (1.0 - math.sqrt(max(0.0, 1.0 - t * t))))
 
 
-def build_rings(zs, tops, bots, wfun, L):
+def build_rings(zs, tops, bots, wfun, L, wfun_r=None):
     rings = np.zeros((len(zs), LOOP, 3))
     for i, (z, top, bot) in enumerate(zip(zs, tops, bots)):
+        wz = wfun
+        if wfun_r is not None and z < 0:
+            s = min(-z / (L / 2), 1.0)                 # 앞에서 뒤 끝까지 선형으로 뒤쪽 폭으로 옮긴다
+            wz = (lambda hh, s=s: (1 - s) * wfun(hh) + s * wfun_r(hh))
         hs = bot + (top - bot) * np.asarray(S_LEVELS)
-        ws = [halfwidth(h, z, wfun, L) for h in hs]
-        wt = halfwidth(top, z, wfun, L)
+        ws = [halfwidth(h, z, wz, L) for h in hs]
+        wt = halfwidth(top, z, wz, L)
         pts = [(ws[k], hs[k], z) for k in range(5)]
         for t in (0.5, 0.0, -0.5):
             pts.append((t * wt, top + 0.02 * (1 - 4 * t * t), z))
@@ -426,8 +439,12 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
     Pr = np.stack([W - ((u[rr] - 0.25) / 0.25) * 2 * W, yr_, np.full(rr.sum(), zs[-1])], axis=1)
     cf_, okf = shade(Pf, np.tile([0.0, 0.0, 1.0], (len(Pf), 1)), photos, L, W, H, cap=True)
     cr_, okr = shade(Pr, np.tile([0.0, 0.0, -1.0], (len(Pr), 1)), photos, L, W, H, cap=True)
-    out[fr] = cf_; valid[fr] = okf
-    out[rr] = cr_; valid[rr] = okr
+    # 사진 밖 앞·뒤 덮개 텍셀: 가까운 색을 번지게 하지 않고 고정색으로 채운다 (아래는 어두운 하부, 위는 차체 흰색)
+    # 번진 밝은 색이 해치백 앞 판과 SUV 뒤 쐐기가 된 원인이었다
+    cf_ = np.where(okf[:, None], cf_, np.where((yf_ < 0.3)[:, None], 0.12, 0.88))
+    cr_ = np.where(okr[:, None], cr_, np.where((yr_ < 0.3)[:, None], 0.12, 0.88))
+    out[fr] = cf_; valid[fr] = True
+    out[rr] = cr_; valid[rr] = True
 
     if (~valid).any() and valid.any():
         ind = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
@@ -482,7 +499,7 @@ def build_car(args, report):
 
     rgb_s, msk_s = load_photo(args.side, cfg["thr"])
     rgb_f, msk_f = load_photo(args.front, 0.14)
-    rgb_r, msk_r = load_photo(args.rear, 0.14)
+    rgb_r, msk_r = load_photo(args.rear, REAR_THR.get(kind, 0.14))   # 흰 차체와 밝은 배경의 대비가 낮으면 임계값을 낮춘다
     if cfg["side_front"] == "right":
         rgb_s = rgb_s[:, ::-1].copy(); msk_s = msk_s[:, ::-1].copy()
     msk_f = cut_below(msk_f, photo_table(msk_f, "front", kind, H))   # 앞 사진 바닥 그림자 제거
@@ -508,13 +525,19 @@ def build_car(args, report):
     zc, top_m, bot_m = side_profile(msk_s, amap, H, ground, y0, hpx, [xf, xr], r_px)
     yf, hf = front_width(msk_f, W, H, kind)
     wfun = lambda hh: np.interp(hh, yf, hf)
+    wfun_r = None
+    if kind in REAR_HALF_W:
+        yr_t, hr_t = REAR_HALF_W[kind]
+        wfun_r = lambda hh: np.interp(hh, yr_t, hr_t)
 
     zs = np.linspace(L / 2, -L / 2, N_ST)
     # 지붕 윤곽: 중앙값 필터로 튀는 정점을 없앤 뒤 완만하게 한다 (뒤 모서리의 뾰족한 조각 원인)
     tops = np.clip(ndi.gaussian_filter1d(ndi.median_filter(np.interp(zs, zc, top_m), size=7, mode="nearest"), 2.0, mode="nearest"), SILL + 0.3, H)
     bots = np.clip(np.interp(zs, zc, bot_m), SILL * 0.6, SILL + 0.1)
+    e_rear = np.clip((-zs - (L / 2 - 0.35)) / 0.35, 0, 1)      # 뒤 끝 아래 모서리를 올려 상자 바닥을 둥글린다 (뒤쪽만)
+    bots = bots + 0.10 * e_rear ** 2
 
-    rings = build_rings(zs, tops, bots, wfun, L)
+    rings = build_rings(zs, tops, bots, wfun, L, wfun_r)
     rings = ndi.median_filter(rings, size=(5, 1, 1), mode="nearest")   # 단면 사이 한 칸짜리 튐 제거 (정점 방향)
     grid = grid_with_seam(rings)
     center = np.array([0.0, 0.6, 0.0])
