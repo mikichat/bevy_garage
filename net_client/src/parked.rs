@@ -8,8 +8,8 @@ use bevy_garage_net::{
 };
 use bevy_garage_world::{
     build_foot_assets, foot_exit_transform, parked_locked_axes, parked_vehicle_transform,
-    spawn_foot_player, spawn_parked_vehicle, ChunkMember, FootAssets, ParkedCar, VehicleColor,
-    VehicleKind, VehicleModels,
+    queue_wheel_body_contacts, spawn_foot_player, spawn_parked_vehicle, ChunkMember, FootAssets,
+    ParkedCar, VehicleColor, VehicleKind, VehicleModels,
 };
 use bevy_rapier3d::prelude::{CollisionGroups, Group, Velocity};
 
@@ -178,7 +178,6 @@ fn repark_car(
     commands: &mut Commands,
     entity: Entity,
     wheels: Option<[Entity; 4]>,
-    remote: bool,
     cars: &mut ParkedCarQuery<'_, '_>,
     velocities: &mut Query<&mut Velocity>,
 ) {
@@ -186,11 +185,12 @@ fn repark_car(
     commands
         .entity(entity)
         .insert((ParkedCar::new(wheels), parked_locked_axes()));
-    if remote {
-        commands
-            .entity(entity)
-            .insert(CollisionGroups::new(STATIC_GROUP, Group::ALL));
-    }
+    // A parked car is an obstacle for other cars, local or remote, and its wheels
+    // must not push against its own body.
+    commands
+        .entity(entity)
+        .insert(CollisionGroups::new(STATIC_GROUP, Group::ALL));
+    queue_wheel_body_contacts(commands, entity, false);
     if let Ok((_, _, _, _, Some(mut car))) = cars.get_mut(entity) {
         car.gas = 0.;
         car.brake = 0.;
@@ -469,7 +469,7 @@ fn handle_enter_result(
                     foot_transform = snapshot.map(|(transform, _)| transform);
                 } else {
                     let wheels = snapshot.and_then(|(_, wheels)| wheels);
-                    repark_car(commands, entity, wheels, true, cars, velocities);
+                    repark_car(commands, entity, wheels, cars, velocities);
                     foot_transform = snapshot.map(|(transform, _)| transform);
                     parked.remote.insert(
                         id,
@@ -492,7 +492,7 @@ fn handle_enter_result(
         } else {
             let snapshot = car_snapshot(cars, pending.entity);
             if let Some((transform, wheels)) = snapshot {
-                repark_car(commands, pending.entity, wheels, true, cars, velocities);
+                repark_car(commands, pending.entity, wheels, cars, velocities);
                 foot_transform = Some(transform);
             }
         }
@@ -510,7 +510,7 @@ fn handle_enter_result(
     } else {
         let snapshot = car_snapshot(cars, pending.entity);
         if let Some((transform, wheels)) = snapshot {
-            repark_car(commands, pending.entity, wheels, false, cars, velocities);
+            repark_car(commands, pending.entity, wheels, cars, velocities);
             foot_transform = Some(transform);
         }
         if let Some(track) = parked.local.get_mut(&pending.entity) {
@@ -942,8 +942,9 @@ mod physics_tests {
     use std::time::Duration;
 
     const DT: f32 = 1.0 / 60.0;
-    /// Frames to leave the parked car alone before boarding (3.5 s).
-    const PARK_FRAMES: usize = 210;
+    /// Frames to leave the parked car alone before boarding (4 s): the car settles
+    /// onto its suspension in that time.
+    const PARK_FRAMES: usize = 240;
     /// Measured window after boarding or rejection (2 s).
     const WINDOW_FRAMES: usize = 120;
     /// Acceptance with no input: peak speed (m/s) and height change (m).
