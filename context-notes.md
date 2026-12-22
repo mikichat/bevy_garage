@@ -167,3 +167,4 @@
 - 같은 확인에서 시작 직후 NPC 세단이 정지한 플레이어 차를 약 1.4~2.7 m/s로 계속 미는 것을 두 번 봤다.
 - 10차(2026-12-23): 차 디테일은 GLB 재질 이름을 계약으로 나눈다. `car_paint`(도색), `car_glass`(유리), `car_light_front`, `car_light_rear`, `car_signal_l`, `car_signal_r`, `car_trim`(검은 플라스틱·그릴·몰딩), `wheel`. 모델은 npc-3d가, 재질 효과와 점등은 car-lights가 맡는다.
 - 정정(2026-12-23): NPC 차가 플레이어 차를 민다고 본 것은 차가 입력 없이 스스로 전진한 것이었다. 헤드리스 측정에서 60초에 80.5 m, 최고 1.83 m/s다. 차 물리(car/src)에서 원인을 찾는다.
+- 디스크 부족(2026-12-23)으로 링크가 실패했다. 끝난 워크트리 6개(cam-orbit, cam-check, mp-clock, mp-server, cam-docs, npc-art)의 cargo dev 캐시만 지웠다. 워커 6개가 동시에 빌드하면 여유가 빠르게 줄어드니 병합 전에 여유 공간을 확인한다.
