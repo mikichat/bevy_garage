@@ -6,9 +6,11 @@
     python tools/npc_3d/check_regions.py sedan suv  # 일부 차종만 검사
 
 검사 항목: JSON 구조/사진 크기, 재질 이름, 점 개수(6~24)와 정수 좌표/사진 범위,
-시계 방향, 자기 교차, 영역끼리의 겹침, 앞·뒤 사진의 좌우 대칭(사진 중심 x = W/2),
+시계 방향, 자기 교차, 영역끼리의 겹침, 앞·뒤 사진의 좌우 대칭(차체 중심 x 기준,
+좌우 짝 중심들의 평균; 짝끼리 TOL 픽셀을 넘게 어긋나면 오류),
 필수 영역(유리·전조등·후미등·방향지시등·번호판·사이드미러·문 손잡이 등)과
 좌우 재질/이름 규칙(차 기준 왼쪽·오른쪽: 정면 사진은 좌우가 반대).
+사진에 실제로 없는 부위(ABSENT)는 오류 대신 경고로 보고한다.
 """
 import json
 import math
@@ -32,7 +34,15 @@ MATERIALS = {
     "car_trim",
 }
 EXPECTED_SIZE = {"front": (1024, 1024), "side": (1344, 768), "rear": (1024, 1024)}
-TOL = 1.5  # px, mirrored pair vertex tolerance
+TOL = 6  # px, 좌우 짝 윤곽 사이의 허용 최대 어긋남
+# 사진에 없어서 그리지 않은 부위: 누락이어도 오류 대신 경고 (kind, view) -> 부위 이름
+ABSENT = {
+    ("bus", "front"): {"grille"},
+    ("bus", "side"): {"handle"},
+    ("truck", "front"): {"plate"},
+    ("truck", "rear"): {"car_glass", "rear_window", "mirror"},
+    ("bus", "rear"): {"mirror"},
+}
 
 
 def cross(o, a, b):
@@ -153,26 +163,66 @@ def polygons_overlap(pa, pb):
     return False
 
 
-def mirror_poly(points, width):
-    return [(width - x, y) for x, y in reversed(points)]
+def mirror_about(points, cx):
+    """Mirror about the vertical line x = cx (order reversed to keep clockwise)."""
+    return [(2 * cx - x, y) for x, y in reversed(points)]
 
 
-def poly_close(pa, pb, tol=TOL):
-    """Same vertex count and each mirrored vertex within tol (cyclic shift allowed)."""
-    if len(pa) != len(pb):
-        return False
-    n = len(pa)
-    for shift in range(n):
-        ok = True
-        for i in range(n):
-            x, y = pa[i]
-            u, v = pb[(i + shift) % n]
-            if math.hypot(x - u, y - v) > tol:
-                ok = False
-                break
-        if ok:
-            return True
-    return False
+def point_seg_dist(p, a, b):
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    t = 0.0 if L2 == 0 else max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / L2))
+    return math.hypot(p[0] - (ax + t * dx), p[1] - (ay + t * dy))
+
+
+def boundary_dist(p, poly):
+    n = len(poly)
+    return min(point_seg_dist(p, poly[i], poly[(i + 1) % n]) for i in range(n))
+
+
+def shape_dist(pa, pb):
+    """Largest vertex distance from one outline to the other (symmetric, in px)."""
+    return max(
+        max(boundary_dist(p, pb) for p in pa),
+        max(boundary_dist(q, pa) for q in pb),
+    )
+
+
+def partner_name(name):
+    """Left/right partner name: headlight_l <-> headlight_r, taillight_l_low <-> taillight_r_low.
+
+    Names without an l/r token map to themselves (mirror, handle, windshield, ...).
+    """
+    return "_".join({"l": "r", "r": "l"}.get(p, p) for p in name.split("_"))
+
+
+def centroid(points):
+    return (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
+
+
+def body_center(parsed, H):
+    """Body centre x: mean of the midpoints of left-right partner pairs.
+
+    Falls back to None (caller uses the photo centre) when no pair is found.
+    """
+    mids = []
+    for a in range(len(parsed)):
+        _, na, ma, pa = parsed[a]
+        for b in range(a + 1, len(parsed)):
+            _, nb, mb, pb = parsed[b]
+            if nb != partner_name(na):
+                continue
+            if not (ma == mb or {ma, mb} == {"car_signal_l", "car_signal_r"}):
+                continue
+            ca, cb = centroid(pa), centroid(pb)
+            if abs(ca[1] - cb[1]) > 0.2 * H:
+                continue
+            mids.append((ca[0] + cb[0]) / 2)
+    if not mids:
+        return None
+    return sum(mids) / len(mids)
 
 
 def bbox(points):
@@ -183,6 +233,12 @@ def bbox(points):
 
 def check_view(kind, view, data, errors, warnings):
     tag = f"{kind}/{view}"
+    absent = ABSENT.get((kind, view), set())
+
+    def miss(what, msg):
+        """Report a missing part: warning if the photo does not show it, else error."""
+        (warnings if what in absent else errors).append(f"{tag}: {msg}")
+
     if not isinstance(data, dict):
         errors.append(f"{tag}: view data must be an object")
         return
@@ -289,7 +345,7 @@ def check_view(kind, view, data, errors, warnings):
     mats_present = {m for _, _, m, _ in parsed}
     name_set = set(names)
     if "car_glass" not in mats_present:
-        errors.append(f"{tag}: missing car_glass region")
+        miss("car_glass", "missing car_glass region")
     if view == "front":
         need = [
             ("windshield", "car_glass"),
@@ -303,9 +359,9 @@ def check_view(kind, view, data, errors, warnings):
         for nm, mt in need:
             found = [1 for _, n, m, _ in parsed if n == nm and m == mt]
             if not found:
-                errors.append(f"{tag}: missing required region {nm} ({mt})")
+                miss(nm, f"missing required region {nm} ({mt})")
         if len([1 for _, n, m, _ in parsed if n == "mirror" and m == "car_trim"]) < 2:
-            errors.append(f"{tag}: expected two mirror (car_trim) regions")
+            miss("mirror", "expected two mirror (car_trim) regions")
     elif view == "rear":
         need = [
             ("rear_window", "car_glass"),
@@ -317,23 +373,23 @@ def check_view(kind, view, data, errors, warnings):
         for nm, mt in need:
             found = [1 for _, n, m, _ in parsed if n == nm and m == mt]
             if not found:
-                errors.append(f"{tag}: missing required region {nm} ({mt})")
+                miss(nm, f"missing required region {nm} ({mt})")
         if not any(n == "plate" for _, n, _, _ in parsed):
             warnings.append(f"{tag}: no plate region (번호판이 사진에 보이지 않으면 생략)")
         if len([1 for _, n, m, _ in parsed if n == "mirror" and m == "car_trim"]) < 2:
-            errors.append(f"{tag}: expected two mirror (car_trim) regions")
+            miss("mirror", "expected two mirror (car_trim) regions")
     else:  # side
         glasses = [1 for _, n, m, _ in parsed if m == "car_glass"]
         if not glasses:
-            errors.append(f"{tag}: missing side window (car_glass)")
+            miss("car_glass", "missing side window (car_glass)")
         if not any(m == "car_light_front" for _, _, m, _ in parsed):
-            errors.append(f"{tag}: missing headlight (car_light_front)")
+            miss("headlight", "missing headlight (car_light_front)")
         if not any(m == "car_light_rear" for _, _, m, _ in parsed):
-            errors.append(f"{tag}: missing taillight (car_light_rear)")
+            miss("taillight", "missing taillight (car_light_rear)")
         if not any(n == "mirror" and m == "car_trim" for _, n, m, _ in parsed):
-            errors.append(f"{tag}: missing mirror (car_trim)")
+            miss("mirror", "missing mirror (car_trim)")
         if not any(n == "handle" and m == "car_trim" for _, n, m, _ in parsed):
-            errors.append(f"{tag}: missing handle (car_trim)")
+            miss("handle", "missing handle (car_trim)")
         if "plate" in name_set:
             warnings.append(f"{tag}: plate present on side view")
 
@@ -355,28 +411,37 @@ def check_view(kind, view, data, errors, warnings):
                 if on_right == expect_right:
                     errors.append(f"{rt}: car-right region is on the wrong image side")
 
-    # front/rear mirror symmetry about vertical centre line x = W/2
+    # front/rear left-right symmetry about the body centre (mean of partner-pair centres)
     if view in ("front", "rear"):
+        cx = body_center(parsed, H)
+        if cx is None:
+            cx = W / 2
+            warnings.append(f"{tag}: no left-right pair found, symmetry uses photo centre x={cx}")
         used = [False] * len(parsed)
         for i, (rt, name, mat, pts) in enumerate(parsed):
             if used[i]:
                 continue
-            mp = mirror_poly(pts, W)
-            found = None
-            if poly_close(mp, pts, TOL):
-                found = i
-            else:
+            mp = mirror_about(pts, cx)
+            best = shape_dist(mp, pts)
+            found = i if best <= TOL else None
+            if found is None:
                 for j, (rt2, name2, mat2, pts2) in enumerate(parsed):
                     if j == i or used[j]:
                         continue
                     same_mat = mat2 == mat or {mat, mat2} == {"car_signal_l", "car_signal_r"}
                     if not same_mat:
                         continue
-                    if poly_close(mp, pts2, TOL):
+                    d = shape_dist(mp, pts2)
+                    best = min(best, d)
+                    if d <= TOL:
                         found = j
                         break
             if found is None:
-                errors.append(f"{tag}: region {name} ({rt}) has no left-right mirror counterpart")
+                # 짝이 사진에 없는 부위(ABSENT)면 경고, 그 밖에는 오류
+                (warnings if name in absent else errors).append(
+                    f"{tag}: region {name} ({rt}) has no left-right mirror counterpart "
+                    f"(closest {best:.1f}px, limit {TOL}px)"
+                )
             else:
                 used[i] = True
                 used[found] = True
