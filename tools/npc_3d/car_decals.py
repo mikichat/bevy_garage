@@ -1,26 +1,32 @@
-# 사진 다각형을 차체 위 얇은 덮개 면으로 바꾼다 (덮개 아틀라스, 광선 투사, 덮개 깊이 격자, 도색 비율 측정)
-"""차체 삼각형은 자르지 않는다. 재질 영역마다 덮개 면을 따로 만들어 차체 위에 얹는다.
+# 차체 삼각형을 덮개 경계에서 잘라 덮개 밑 차체를 없애고, 재질 영역마다 얇은 덮개 면을 차체 위에 얹는다
+"""차체 삼각형은 덮개 경계에서 정확히 자른다 (shapely). 덮개 밑 조각은 부드러운 깊이 기준 띠에 든 것만 버린다.
 
-  1. 다각형 안을 사진 픽셀 격자 (GRID_PX)로 덮고, 각 격자점을 투영 방향으로 차체에 쏜다 (첫 면).
-  2. 빗나간 점과 이웃보다 크게 튀는 점은 이웃 값으로 채운 뒤 부드럽게 만든다 (부드러운 깊이).
-  3. 덮개 깊이는 부드러운 깊이와 실제 차체 표면 중 바깥쪽에 OFFSET을 더한 값이다. 다각형 안 삼각형은 버리지 않는다.
-  4. UV는 그 사진 픽셀 좌표 그대로다. 정면·후면 등화 덮개와 겹치는 옆 등화 덮개 삼각형만 버린다.
+  1. 영역 (다각형을 MARGIN_M 넓힌 것)마다 차체 바깥 면의 부드러운 깊이를 구한다. 별도 부품 (바깥 BAND_OUT_M 이상)과 구멍 점은 평활에서 뺀다.
+  2. 영역 안 차체 조각: 부드러운 깊이 기준 [안쪽 BAND_IN_M, 바깥 BAND_OUT_M] 띠에 든 조각만 버린다. 나머지 조각은 도색으로 남긴다.
+  3. 덮개 꼭짓점 깊이 = 부드러운 깊이 + OFFSET_M (정면·후면 3 mm, 측면 1.5 mm). 법선 규칙은 쓰지 않는다.
+  4. 도색 비율은 다각형 안을 축 방향으로 쏘아 잰다. 별도 부품이 가린 픽셀은 분모에서 뺀다.
 """
 import json
 import os
 
 import numpy as np
+import shapely
 from scipy import ndimage as ndi
 from scipy.spatial import Delaunay
+from shapely.geometry import Polygon
 
 DECAL_MATS = ("car_glass", "car_trim", "car_light_front", "car_light_rear", "car_signal_l", "car_signal_r")
 VIEW_ORDER = ("front", "side", "rear")
-OFFSET = 0.003          # 덮개를 차체 바깥쪽으로 띄우는 거리 (m)
-SPACING_M = 0.05        # 덮개 삼각분할의 안쪽 격자 간격 (m)
-GRID_PX = 4            # 덮개 깊이 격자 간격 (사진 px)
-OUTLIER_M = 0.004      # 이웃 중앙값보다 이만큼 튀는 빗나간 점은 이웃 값으로 채운다 (m)
-SMOOTH_SIGMA = 1.5     # 부드러운 깊이의 평활 (격자 칸)
+SPACING_M = {"car_glass": 0.07}   # 덮개 삼각분할 간격 (m). 없는 재질은 SPACING_DEFAULT_M
+SPACING_DEFAULT_M = 0.035
+OFFSET_M = {"front": 0.003, "rear": 0.003, "side": 0.0015}   # 덮개를 부드러운 깊이에서 바깥으로 띄우는 거리
+MARGIN_M = 0.004       # 덮개 영역은 다각형보다 이만큼 넓다 (구멍 방지)
+BAND_OUT_M = 0.05      # 부드러운 깊이보다 이만큼 바깥의 차체는 별도 부품으로 보고 남긴다
+BAND_IN_M = 0.10       # 부드러운 깊이보다 이만큼 안쪽까지의 차체는 덮개 밑 차체로 보고 버린다
+GRID_PX = 4            # 부드러운 깊이 격자 간격 (사진 px)
+SMOOTH_SIGMA = 1.5     # 부드러운 깊이 평활 (격자 칸)
 GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 + 차체 법선 0.3
+PLANE = {"xy": ((0, 1), 2), "yz": ((1, 2), 0)}   # 평면: (가로·세로 좌표 열), 깊이 열
 
 
 def load_decals(path, kind):
@@ -106,29 +112,34 @@ def _at(a, ind):
     return a[ind[0], ind[1]]
 
 
-def triangulate(pts, shape, spacing):
-    """사진 픽셀 다각형을 삼각분할한다: 경계점 (spacing/2 간격) + 안쪽 격자. 반환: 점 (n,2) = (열, 행), 삼각형 (m,3)."""
-    h, w = shape
-    inside = _poly_mask(pts, shape)
-    dist_in = ndi.distance_transform_edt(inside)
-    step = 0.5 * spacing
-    bnd = []
-    for p, q in zip(pts, np.roll(pts, -1, axis=0)):
-        n = max(int(np.ceil(np.linalg.norm(q - p) / step)), 1)
-        t = np.arange(n) / n
-        bnd.append(p[None, :] + t[:, None] * (q - p)[None, :])
-    bnd = np.vstack(bnd)
-    x0, y0 = np.floor(pts.min(axis=0))
-    x1, y1 = pts.max(axis=0)
-    gx, gy = np.meshgrid(np.arange(x0, x1 + 1, spacing), np.arange(y0, y1 + 1, spacing))
-    g = np.stack([gx.ravel(), gy.ravel()], axis=1)
-    gi = np.clip(np.round(g[:, ::-1]).astype(int), 0, [h - 1, w - 1])
-    keep = inside[gi[:, 0], gi[:, 1]] & (dist_in[gi[:, 0], gi[:, 1]] > 0.5 * spacing)
-    P = np.unique(np.vstack([bnd, g[keep]]), axis=0)
-    tri = Delaunay(P).simplices
-    cen = P[tri].mean(axis=1)
-    ci = np.clip(np.round(cen[:, ::-1]).astype(int), 0, [h - 1, w - 1])
-    return P, tri[inside[ci[:, 0], ci[:, 1]]]
+def _bary(tri2, p2):
+    """2D 삼각형 tri2 (3,2) 안의 점 p2 (n,2)의 무게 (n,3)."""
+    a, b, c = tri2
+    v0 = b - a
+    v1 = c - a
+    v2 = p2 - a
+    den = v0[0] * v1[1] - v1[0] * v0[1]
+    u = (v2[:, 0] * v1[1] - v1[0] * v2[:, 1]) / den
+    v = (v0[0] * v2[:, 1] - v2[:, 0] * v0[1]) / den
+    return np.stack([1 - u - v, u, v], axis=1)
+
+
+def _polys(geom):
+    """shapely 기하에서 넓이가 있는 다각형만 꺼낸다."""
+    if geom.is_empty:
+        return []
+    parts = [geom] if geom.geom_type == "Polygon" else [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon"]
+    return [g for g in parts if g.area > 1e-12]
+
+
+def _cdt(poly):
+    """다각형을 제약 들로네 삼각분할한다. 반환: 삼각형 꼭짓점 (k,3,2)."""
+    tris = [np.asarray(g.exterior.coords)[:3] for g in shapely.constrained_delaunay_triangles(poly).geoms]
+    return np.asarray(tris, float).reshape(-1, 3, 2)
+
+
+def _area2(p):
+    return 0.5 * ((p[1, 0] - p[0, 0]) * (p[2, 1] - p[0, 1]) - (p[2, 0] - p[0, 0]) * (p[1, 1] - p[0, 1]))
 
 
 def cast(q, A, B, C, W3, sign, chunk=96):
@@ -166,152 +177,191 @@ def _to_xyz(plane, a, b, w):
     return np.stack([w, a, b], axis=-1)
 
 
-def _planes(pos):
-    return {"xy": (pos[:, :, [0, 1]], pos[:, :, 2]), "yz": (pos[:, :, [1, 2]], pos[:, :, 0])}
+def _orient(pos, nrm, uv):
+    """삼각형 감김 방향을 정점 법선 평균 쪽으로 맞춘다 (세 배열을 같은 순서로 바꾼다)."""
+    cross = np.cross(pos[:, 1] - pos[:, 0], pos[:, 2] - pos[:, 0])
+    flip = np.einsum("ij,ij->i", cross, nrm.mean(axis=1)) < 0
+    perm = np.where(flip[:, None], np.array([0, 2, 1]), np.array([0, 1, 2]))
+    rows = np.arange(len(pos))[:, None]
+    return pos[rows, perm], nrm[rows, perm], uv[rows, perm]
 
 
-def _refine(P, a, b, s, n_v, ti_v, tri, tri2, w3, nrm, sign, rounds=3):
-    """차체가 덮개 삼각형 가운데를 뚫으면 (무게중심의 차체 깊이가 덮개보다 바깥) 그 무게중심에 꼭짓점을 넣고 세 조각으로 나눈다.
-    어느 삼각형도 버리지 않고, 나눈 조각은 이웃과 같은 꼭짓점을 쓴다. 새 꼭짓점의 깊이는 차체 실제 깊이 + OFFSET이다."""
-    for _ in range(rounds):
-        cs = s[tri].mean(axis=1)
-        ca = a[tri].mean(axis=1)
-        cb = b[tri].mean(axis=1)
-        ti, bary, ok = cast(np.stack([ca, cb], axis=1), tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
-        act = np.where(ok, sign * (bary * w3[ti]).sum(axis=1), -np.inf)
-        bad = np.nonzero(act > cs - 0.5 * OFFSET)[0]
-        if len(bad) == 0:
-            break
-        m = len(a) + np.arange(len(bad))
-        nb = (bary[bad][:, :, None] * nrm[ti[bad]]).sum(axis=1)
-        nb = nb / np.maximum(np.linalg.norm(nb, axis=1, keepdims=True), 1e-12)
-        P = np.vstack([P, P[tri[bad]].mean(axis=1)])
-        a = np.concatenate([a, ca[bad]])
-        b = np.concatenate([b, cb[bad]])
-        s = np.concatenate([s, act[bad] + OFFSET])
-        n_v = np.vstack([n_v, nb])
-        ti_v = np.concatenate([ti_v, ti[bad]])
-        tb = tri[bad]
-        tri = np.vstack([np.delete(tri, bad, axis=0),
-                         np.stack([tb[:, 0], tb[:, 1], m], axis=1),
-                         np.stack([tb[:, 1], tb[:, 2], m], axis=1),
-                         np.stack([tb[:, 2], tb[:, 0], m], axis=1)])
-    return P, a, b, s, n_v, ti_v, tri
+def _smooth_grid(region, view, tri2, w3, nrm, sign, shape):
+    """영역 격자 (GRID_PX)에서 차체 바깥 면 깊이 (부호 공간)를 구하고, 별도 부품·구멍 점을 뺀 뒤 평활한다.
+    반환: {S: 평활 깊이 (ny,nx), NN: 법선 (ny,nx,3), x0, y0}. 차체가 없으면 None."""
+    h, w = shape
+    x0, y0, x1, y1 = region.bounds
+    x0 = max(int(np.floor(x0)) - 2, 0)
+    y0 = max(int(np.floor(y0)) - 2, 0)
+    x1 = min(int(np.ceil(x1)) + 2, w - 1)
+    y1 = min(int(np.ceil(y1)) + 2, h - 1)
+    gx, gy = np.meshgrid(np.arange(x0, x1 + 1, GRID_PX, dtype=float), np.arange(y0, y1 + 1, GRID_PX, dtype=float))
+    inside = shapely.contains_xy(region, gx.ravel(), gy.ravel()).reshape(gx.shape)
+    if not inside.any():
+        return None
+    ca, cb = view["to_model"](gx[inside], gy[inside])
+    ti, bary, ok = cast(np.stack([ca, cb], axis=1), tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
+    raw = np.full(gx.shape, np.nan)
+    raw[inside] = np.where(ok, sign * (bary * w3[ti]).sum(axis=1), np.nan)
+    nn_in = (bary[:, :, None] * nrm[ti]).sum(axis=1)
+    nn = np.zeros(gx.shape + (3,))
+    nn[inside] = nn_in / np.maximum(np.linalg.norm(nn_in, axis=1, keepdims=True), 1e-12)
+    valid = np.isfinite(raw)
+    if not valid.any():
+        return None
+    ind = _nearest_ind(~valid)
+    r1 = _at(raw, ind)
+    n1 = _at(nn, ind)
+    med = ndi.median_filter(r1, size=5)
+    out = r1 - med > BAND_OUT_M     # 바깥 5 cm 이상은 별도 부품으로 뺀다 (안쪽으로 꺾인 차체 모서리는 뺀다)
+    ind2 = _nearest_ind(out)
+    S = ndi.gaussian_filter(_at(r1, ind2), SMOOTH_SIGMA)
+    return {"S": S, "NN": _at(n1, ind2), "x0": x0, "y0": y0}
 
 
-def project_decals(decals, views, shapes, uv_of, pos, nrm):
-    """덮개 삼각형을 만든다. 반환: 재질 이름 -> (위치 (k,3,3), 법선 (k,3,3), UV (k,3,2)), 덮개가 덮은 차체 삼각형 번호.
-    views: 뷰 -> {"plane": "xy" 또는 "yz", "sides": [(부호, 투영 방향)], "to_model": (열, 행) -> 평면 좌표, "ppm": 픽셀/m}.
-    shapes: 뷰 -> 사진 (높이, 너비). uv_of(뷰, 열, 행) -> (u, v). pos, nrm: 차체 삼각형 꼭짓점 (T,3,3)."""
-    planes = _planes(pos)
-    out = {}
-    covered = []
-    lamp_hits = set()
-    # 정면·후면을 먼저 처리한다: 옆 등화 덮개가 같은 면을 덮으면 정면·후면 쪽을 남긴다
-    for d in sorted(decals, key=lambda d: d["view"] == "side"):
-        view = views[d["view"]]
-        h, w = shapes[d["view"]]
-        pts = d["pts"]
-        x0 = int(max(np.floor(pts[:, 0].min()) - 2, 0))
-        x1 = int(min(np.ceil(pts[:, 0].max()) + 2, w - 1))
-        y0 = int(max(np.floor(pts[:, 1].min()) - 2, 0))
-        y1 = int(min(np.ceil(pts[:, 1].max()) + 2, h - 1))
-        gx, gy = np.meshgrid(np.arange(x0, x1 + 1, GRID_PX, dtype=float), np.arange(y0, y1 + 1, GRID_PX, dtype=float))
-        mask = _poly_mask(pts, (h, w))
-        inside = mask[np.clip(np.round(gy).astype(int), 0, h - 1), np.clip(np.round(gx).astype(int), 0, w - 1)]
-        if not inside.any():
+def _decal_mesh(region, spacing_px):
+    """영역 (px)을 빈틈없이 덮는 삼각형 (k,3,2) px를 만든다. 경계점 + 안쪽 격자로 들로네 삼각분할한 뒤,
+    각 삼각형을 영역으로 잘라 조각을 제약 삼각분할한다 (들로네 삼각형의 합집합이 영역을 덮으므로 빈틈이 생기지 않는다)."""
+    bnd = np.asarray(region.exterior.coords)[:-1]     # 경계 꼭짓점만 쓴다 (밀도를 높이면 차체 조각이 잘게 쪼개진다)
+    x0, y0, x1, y1 = region.bounds
+    gx, gy = np.meshgrid(np.arange(x0, x1 + 1, spacing_px), np.arange(y0, y1 + 1, spacing_px))
+    g = np.stack([gx.ravel(), gy.ravel()], axis=1)
+    dist = shapely.distance(region.exterior, shapely.points(g))
+    keep = shapely.contains_xy(region, g[:, 0], g[:, 1]) & (dist > 0.5 * spacing_px)
+    P = np.unique(np.vstack([bnd, g[keep]]), axis=0)
+    tri = Delaunay(P).simplices
+    pieces = shapely.intersection(shapely.polygons(P[tri]), region)
+    out = []
+    for geom in pieces:
+        for piece in _polys(geom):
+            out.append(_cdt(piece))
+    return np.concatenate(out) if out else np.zeros((0, 3, 2))
+
+
+def _clip(body, pname, sign, TA, TS, region):
+    """차체 삼각형을 덮개 영역 경계에서 자른다. 영역 안 조각은 부드러운 깊이 기준 띠 [TS-BAND_IN_M, TS+BAND_OUT_M]에 든 것만 버리고,
+    영역 밖 조각과 띠 밖 조각은 남긴다. TA (k,3,2): 덮개 삼각형 (모델 좌표), TS (k,3): 꼭짓점의 부드러운 깊이 (부호 공간).
+    body: (위치 (K,3,3), 법선 (K,3,3), UV (K,3,2), 재질 (K,), 옆면 (K,)). region: 영역 다각형 (모델 좌표)."""
+    pos, nrm, uv, mat, side = body
+    ab, wi = PLANE[pname]
+    p2 = pos[:, :, list(ab)]
+    rx0, ry0, rx1, ry1 = region.bounds
+    near = (p2.max(axis=1)[:, 0] >= rx0) & (p2.min(axis=1)[:, 0] <= rx1) & \
+           (p2.max(axis=1)[:, 1] >= ry0) & (p2.min(axis=1)[:, 1] <= ry1)
+    drop = np.zeros(len(pos), dtype=bool)
+    new_tri2, new_src = [], []
+    for bidx in np.nonzero(near)[0]:
+        b2 = p2[bidx]
+        if abs(_area2(b2)) < 1e-12:
             continue
-        cpts = np.stack([gx[inside], gy[inside]], axis=1)
-        ca, cb = view["to_model"](cpts[:, 0], cpts[:, 1])
-        q = np.stack([ca, cb], axis=1)
-        tri2, w3 = planes[view["plane"]]
-        glass = d["mat"] == "car_glass"
+        B = Polygon(b2)
+        if not B.intersects(region):
+            continue
+        bw = pos[bidx][:, wi]
+        kept = []
+        for piece in _polys(B.intersection(region)):
+            for tri2 in _cdt(piece):
+                c2 = tri2.mean(axis=0)
+                sb = sign * (_bary(b2, c2[None])[0] @ bw)
+                tid, bary, ok = cast(c2[None], TA[:, 0], TA[:, 1], TA[:, 2], TS, 1.0)
+                if ok[0]:
+                    sd = float(bary[0] @ TS[tid[0]])
+                    if sd - BAND_IN_M <= sb <= sd + BAND_OUT_M:
+                        continue
+                kept.append(tri2)
+        for piece in _polys(B.difference(region)):
+            kept.extend(_cdt(piece))
+        drop[bidx] = True
+        for tri2 in kept:
+            new_tri2.append(tri2)
+            new_src.append(bidx)
+    keep = ~drop
+    if not new_tri2:
+        return pos[keep], nrm[keep], uv[keep], mat[keep], side[keep]
+    T2 = np.asarray(new_tri2)
+    src = np.asarray(new_src)
+    flat = T2.reshape(-1, 2)
+    srcr = np.repeat(src, 3)
+    wts = np.zeros((len(flat), 3))
+    for j in np.unique(src):
+        m = srcr == j
+        wts[m] = _bary(p2[j], flat[m])
+    bcw = wts.reshape(-1, 3, 3)
+    np_pos = np.einsum("kij,kjd->kid", bcw, pos[src])
+    np_nrm = np.einsum("kij,kjd->kid", bcw, nrm[src])
+    np_nrm = np_nrm / np.maximum(np.linalg.norm(np_nrm, axis=2, keepdims=True), 1e-12)
+    np_uv = np.einsum("kij,kjd->kid", bcw, uv[src])
+    np_pos, np_nrm, np_uv = _orient(np_pos, np_nrm, np_uv)
+    return (np.concatenate([pos[keep], np_pos]), np.concatenate([nrm[keep], np_nrm]),
+            np.concatenate([uv[keep], np_uv]), np.concatenate([mat[keep], mat[src]]),
+            np.concatenate([side[keep], side[src]]))
+
+
+def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
+    """덮개 삼각형을 만들고 차체를 덮개 경계에서 자른다.
+    views: 뷰 -> {"plane": "xy" 또는 "yz", "sides": [(부호, 투영 방향)], "to_model": (열, 행) -> 평면 좌표, "ppm": 픽셀/m}.
+    shapes: 뷰 -> 사진 (높이, 너비). uv_of(뷰, 열, 행) -> (u, v). 차체 삼각형: pos, nrm, uv, mat, side (K 개).
+    반환: (재질 -> (위치, 법선, UV) 덮개 삼각형, 잘린 차체 (pos, nrm, uv, mat, side), 영역 목록 (도색 비율 측정용))."""
+    body_orig = (pos, nrm, uv, mat, side)
+    regions = []
+    groups = {}
+    deco = {}
+    # 1) 모든 영역의 부드러운 깊이와 덮개 삼각형은 자르기 전 차체로 구한다
+    for d in decals:
+        vname = d["view"]
+        view = views[vname]
+        h, w = shapes[vname]
+        pname = view["plane"]
+        ab, wi = PLANE[pname]
+        tri2 = pos[:, :, list(ab)]
+        w3 = pos[:, :, wi]
+        inner = Polygon(d["pts"]).buffer(0)
+        region = inner.buffer(MARGIN_M * view["ppm"], quad_segs=4)
+        spacing = SPACING_M.get(d["mat"], SPACING_DEFAULT_M) * view["ppm"]
         for sign, direction in view["sides"]:
-            ti, bary, ok = cast(q, tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
-            if not ok.any():
+            grid = _smooth_grid(region, view, tri2, w3, nrm, sign, (h, w))
+            if grid is None:
                 continue
-            s_pt = np.where(ok, sign * (bary * w3[ti]).sum(axis=1), np.nan)
-            n_pt = (bary[:, :, None] * nrm[ti]).sum(axis=1)
-            n_pt = n_pt / np.maximum(np.linalg.norm(n_pt, axis=1, keepdims=True), 1e-12)
-            S = np.full(gx.shape, np.nan)
-            S[inside] = s_pt
-            TI = np.zeros(gx.shape, dtype=np.int64)
-            TI[inside] = ti
-            NN = np.zeros(gx.shape + (3,))
-            NN[inside] = n_pt
-            # 빗나간 점 채우기 -> 이웃보다 크게 튀는 점은 이웃 값으로 바꾸기 -> 부드러운 깊이
-            ind = _nearest_ind(np.isnan(S))
-            S1 = _at(S, ind)
-            TI1 = _at(TI, ind)
-            NN1 = _at(NN, ind)
-            med = ndi.median_filter(S1, size=5)
-            spike = np.abs(S1 - med) > OUTLIER_M
-            ind2 = _nearest_ind(spike)
-            S2 = _at(S1, ind2)
-            TI2 = _at(TI1, ind2)
-            NN2 = _at(NN1, ind2)
-            sm = ndi.gaussian_filter(S2, SMOOTH_SIGMA)
-            S_dec = np.maximum(sm, S2)
-            # 삼각분할 점 (사진 px): 덮개 깊이와 법선을 격자에서 읽는다
-            P, tri = triangulate(pts, (h, w), SPACING_M * view["ppm"])
-            if len(tri) == 0:
+            tris_px = _decal_mesh(region, spacing)
+            if len(tris_px) == 0:
                 continue
-            gi = np.clip((P[:, 1] - y0) / GRID_PX, 0, S_dec.shape[0] - 1)
-            gj = np.clip((P[:, 0] - x0) / GRID_PX, 0, S_dec.shape[1] - 1)
-            s_v = ndi.map_coordinates(S_dec, [gi, gj], order=1, mode="nearest")
+            P = tris_px.reshape(-1, 2)
+            tg = np.arange(len(P)).reshape(-1, 3)
+            S = grid["S"]
+            gi = np.clip((P[:, 1] - grid["y0"]) / GRID_PX, 0, S.shape[0] - 1)
+            gj = np.clip((P[:, 0] - grid["x0"]) / GRID_PX, 0, S.shape[1] - 1)
+            s_sm = ndi.map_coordinates(S, [gi, gj], order=1, mode="nearest")
             near = (np.round(gi).astype(int), np.round(gj).astype(int))
-            ti_v = TI2[near]
-            n_v = NN2[near]
+            n_v = grid["NN"][near]
             n_v = n_v / np.maximum(np.linalg.norm(n_v, axis=1, keepdims=True), 1e-12)
-            a, b = view["to_model"](P[:, 0], P[:, 1])
-            # 꼭짓점마다 차체 실제 표면을 다시 쏜다: 격자 보간은 지붕·유리 모서리처럼 가파른 곳에서 차체를 뚫는다
-            ti_p, bary_p, ok_p = cast(np.stack([a, b], axis=1), tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
-            act = np.where(ok_p, sign * (bary_p * w3[ti_p]).sum(axis=1), -np.inf)
-            s_v = np.maximum(s_v, act) + OFFSET
-            P, a, b, s_v, n_v, ti_v, tg = _refine(P, a, b, s_v, n_v, ti_v, tri, tri2, w3, nrm, sign)
-            pos3 = _to_xyz(view["plane"], a, b, sign * s_v)
-            if glass:
-                X = pos3[tg].reshape(-1, 3)
+            ca, cb = view["to_model"](P[:, 0], P[:, 1])
+            sdec = s_sm + OFFSET_M[vname]
+            p3 = _to_xyz(pname, ca, cb, sign * sdec)
+            if d["mat"] == "car_glass":
+                X = p3[tg].reshape(-1, 3)
                 Xc = X - X.mean(axis=0)
                 plane_n = np.linalg.svd(Xc, full_matrices=False)[2][-1]
                 if plane_n @ np.asarray(direction, float) < 0:
                     plane_n = -plane_n
                 n_v = GLASS_PLANE_MIX * plane_n[None, :] + (1 - GLASS_PLANE_MIX) * n_v
                 n_v = n_v / np.maximum(np.linalg.norm(n_v, axis=1, keepdims=True), 1e-12)
-            keep = np.ones(len(tg), dtype=bool)
-            if d["view"] == "side" and d["mat"] in ("car_light_front", "car_light_rear") and lamp_hits:
-                keep = ~np.isin(ti_v[tg], list(lamp_hits)).any(axis=1)
-            tk = tg[keep]
-            if len(tk) == 0:
-                continue
-            if d["view"] != "side" and d["mat"] in ("car_light_front", "car_light_rear"):
-                lamp_hits.update(np.unique(ti_v[tk]).tolist())
-            vpos = pos3[tk]
-            vnrm = n_v[tk]
-            cc = P[tk][:, :, 0]
-            rr = P[tk][:, :, 1]
-            u, v = uv_of(d["view"], cc, rr)
-            vuv = np.stack([u, v], axis=-1)
-            out.setdefault(d["mat"], []).append((vpos, vnrm, vuv))
-            covered.append(np.unique(ti_v[tk].ravel()))
-    merged = {}
-    for mat, parts in out.items():
-        merged[mat] = tuple(np.concatenate([p[k] for p in parts]) for k in range(3))
-    cov = np.unique(np.concatenate(covered)) if covered else np.zeros(0, dtype=np.int64)
-    return merged, cov
-
-
-def fill_under(atlas, uv_tris):
-    """덮개 밑 차체 텍스처를 주변 도색 색으로 메운다. 덮은 차체 삼각형의 UV 영역을 5 px 넓혀서 채운다."""
-    import cv2
-    S = atlas.shape[0]
-    mask = np.zeros((S, S), np.uint8)
-    for t in uv_tris:
-        cv2.fillPoly(mask, [np.round(t * S).astype(np.int32)], 1)
-    m = ndi.binary_dilation(mask.astype(bool), structure=_disk(5))
-    if not m.any():
-        return atlas
-    return _at(atlas, _nearest_ind(m))
+            uvv = np.stack(uv_of(vname, P[tg][:, :, 0], P[tg][:, :, 1]), axis=-1)
+            P3, N3, U3 = _orient(p3[tg], n_v[tg], uvv)
+            deco.setdefault(d["mat"], []).append((P3, N3, U3))
+            groups.setdefault((vname, sign), []).append((np.stack([ca[tg], cb[tg]], axis=-1), s_sm[tg]))
+            regions.append({"key": f"{vname}/{d['name'] or d['mat']}", "plane": pname, "sign": sign,
+                            "inner": inner, "to_model": view["to_model"], "S": S,
+                            "x0": grid["x0"], "y0": grid["y0"]})
+    # 2) 차체를 덮개 경계에서 자른다 (앞·뒤 먼저, 옆은 나중)
+    body = body_orig
+    for key in sorted(groups, key=lambda k: (k[0] == "side", k[0], k[1])):
+        vname, sign = key
+        TA = np.concatenate([t for t, _ in groups[key]])
+        TS = np.concatenate([s_t for _, s_t in groups[key]])
+        reg = shapely.union_all(shapely.polygons(TA))
+        body = _clip(body, views[vname]["plane"], sign, TA, TS, reg)
+    deco_out = {m: tuple(np.concatenate([part[i] for part in parts]) for i in range(3)) for m, parts in deco.items()}
+    return deco_out, body, regions
 
 
 def paint_fill(rgb, polys, px=8):
@@ -340,28 +390,47 @@ def soften_dark(atlas, body_mask, frac=0.75, radius=6):
     return out
 
 
-def paint_ratio(decals, views, shapes, body_pos, decal_pos, step=4):
-    """덮개 다각형 안을 축 방향으로 쏘아, 맨 앞 면이 차체 도색인 비율 (%)을 부위별로 돌려준다. 맞는 면이 없으면 도색으로 센다."""
+def paint_ratio(regions, body_pos, decal_pos, step=4):
+    """영역 안을 축 방향으로 쏘아 재는 도색 비율 (%)이다. 반환: 키 -> {paint, hole, occluder (%), rays}.
+    덮개가 가장 바깥이면 정상이다. 별도 부품 (바깥 BAND_OUT_M 이상)이 가린 픽셀은 분모에서 뺀다 (occluder로 따로 적는다).
+    paint: 차체 도색이 덮개 자리에 보임. hole: 덮개가 없고 차체 안쪽이나 배경이 보임."""
     allpos = np.concatenate([body_pos, decal_pos])
-    is_dec = np.concatenate([np.zeros(len(body_pos), dtype=bool), np.ones(len(decal_pos), dtype=bool)])
-    planes = _planes(allpos)
-    counts = {}
-    for d in decals:
-        view = views[d["view"]]
-        h, w = shapes[d["view"]]
-        mask = _poly_mask(d["pts"], (h, w))
-        ys, xs = np.nonzero(mask[::step, ::step])
-        if len(xs) == 0:
+    is_dec = np.r_[np.zeros(len(body_pos), dtype=bool), np.ones(len(decal_pos), dtype=bool)]
+    planes = {}
+    stats = {}
+    for r in regions:
+        pname = r["plane"]
+        if pname not in planes:
+            ab, wi = PLANE[pname]
+            planes[pname] = (allpos[:, :, list(ab)], allpos[:, :, wi])
+        tri2, w3 = planes[pname]
+        inner = r["inner"]
+        x0, y0, x1, y1 = inner.bounds
+        gx, gy = np.meshgrid(np.arange(np.floor(x0), np.ceil(x1) + 1, step, dtype=float),
+                             np.arange(np.floor(y0), np.ceil(y1) + 1, step, dtype=float))
+        inside = shapely.contains_xy(inner, gx.ravel(), gy.ravel())
+        if not inside.any():
             continue
-        cpts = np.stack([xs * step, ys * step], axis=1).astype(float)
-        a, b = view["to_model"](cpts[:, 0], cpts[:, 1])
-        q = np.stack([a, b], axis=1)
-        tri2, w3 = planes[view["plane"]]
-        key = f"{d['view']}/{d['name'] or d['mat']}"
-        for sign, _ in view["sides"]:
-            ti, bary, ok = cast(q, tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
-            paint = (~ok) | (~is_dec[ti])
-            c = counts.setdefault(key, [0, 0])
-            c[0] += int(paint.sum())
-            c[1] += int(len(paint))
-    return {k: round(100.0 * p / max(n, 1), 2) for k, (p, n) in counts.items()}
+        px = gx.ravel()[inside]
+        py = gy.ravel()[inside]
+        ca, cb = r["to_model"](px, py)
+        sign = r["sign"]
+        ti, bary, ok = cast(np.stack([ca, cb], axis=1), tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
+        s_hit = np.where(ok, sign * (bary * w3[ti]).sum(axis=1), np.nan)
+        S = r["S"]
+        gi = np.clip((py - r["y0"]) / GRID_PX, 0, S.shape[0] - 1)
+        gj = np.clip((px - r["x0"]) / GRID_PX, 0, S.shape[1] - 1)
+        s_ref = ndi.map_coordinates(S, [gi, gj], order=1, mode="nearest")
+        dec = ok & is_dec[ti]
+        bod = ok & ~is_dec[ti]
+        occ = bod & (s_hit > s_ref + BAND_OUT_M)
+        pnt = bod & ~occ & (s_hit >= s_ref - BAND_IN_M)
+        hole = ~(dec | occ | pnt)
+        c = stats.setdefault(r["key"], np.zeros(5, dtype=np.int64))
+        c += np.array([len(px), dec.sum(), occ.sum(), pnt.sum(), hole.sum()])
+    out = {}
+    for k, (n, dec, occ, pnt, hole) in stats.items():
+        den = max(int(n - occ), 1)
+        out[k] = {"paint": round(100.0 * pnt / den, 2), "hole": round(100.0 * hole / den, 2),
+                  "occluder": round(100.0 * occ / max(int(n), 1), 2), "rays": int(n)}
+    return out
