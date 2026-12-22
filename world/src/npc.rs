@@ -1,7 +1,10 @@
 // NPC 차·보행자를 서버에서 계산(NpcSim)하고 클라이언트에서 그대로 보여주기(퍼펫) 위한 공용 API
 use bevy::prelude::*;
 use bevy_garage_car::{Car, Player};
-use bevy_rapier3d::prelude::Velocity;
+use bevy_rapier3d::prelude::{
+    RapierConfiguration, RapierRigidBodyHandle, ReadRapierContext, SimulationToRenderTime,
+    TimestepMode, Velocity,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::time::Duration;
@@ -10,7 +13,9 @@ use crate::pedestrian::{
     pedestrian_assets_start_system, set_leg_transform, spawn_ped_puppet_entity, HIP_X, LEG_SWING,
     MAX_PEDS,
 };
-use crate::traffic::{spawn_npc_car, MAX_NPC};
+use crate::traffic::{
+    follow_target, physics_body_pose, physics_time_this_frame, spawn_npc_car, FollowTarget, MAX_NPC,
+};
 use crate::{
     chunk_of, desired_chunks, pedestrian_spawn_system, pedestrian_walk_system,
     traffic_drive_system, traffic_spawn_system, vehicle_models_start_system, ActiveChunks,
@@ -94,7 +99,13 @@ pub fn spawn_car_puppet(
         pose.ground + Vec3::Y * center_y,
         Quat::from_rotation_y(pose.yaw),
     );
-    commands.entity(entity).insert(pose);
+    commands.entity(entity).insert((
+        pose,
+        PuppetPrevTarget {
+            position: pose.ground + Vec3::Y * center_y,
+            yaw: pose.yaw,
+        },
+    ));
     entity
 }
 
@@ -107,14 +118,75 @@ pub fn spawn_ped_puppet(
     spawn_ped_puppet_entity(commands, assets, pose)
 }
 
+/// Where a car puppet was on the previous frame, so its own motion can feed forward.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct PuppetPrevTarget {
+    pub position: Vec3,
+    pub yaw: f32,
+}
+
+/// Car puppets with the components their system writes. Runs every frame: the net
+/// client interpolates poses, so each frame has a new target.
+type CarPuppetPoseQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NpcCarPose,
+        &'static mut Transform,
+        Option<&'static mut NpcCar>,
+        Option<&'static mut Velocity>,
+        &'static mut PuppetPrevTarget,
+        Option<&'static RapierRigidBodyHandle>,
+    ),
+>;
+
 /// Moves car puppets to their `NpcCarPose` and keeps the hijack speed in sync.
+///
+/// With physics the puppet body is steered in closed loop onto the pose, using the
+/// pose's own motion since the previous frame as feed-forward. Without physics the
+/// transform is set directly.
 pub(crate) fn npc_car_puppet_system(
-    mut puppets: Query<(&NpcCarPose, &mut Transform, Option<&mut NpcCar>), Changed<NpcCarPose>>,
+    time: Res<Time>,
+    rapier: ReadRapierContext,
+    timestep: Option<Res<TimestepMode>>,
+    sim_time: Query<&SimulationToRenderTime>,
+    physics_contexts: Query<(), With<RapierConfiguration>>,
+    mut puppets: CarPuppetPoseQuery,
 ) {
-    for (pose, mut transform, car) in &mut puppets {
+    let dt = time.delta_secs().min(0.1);
+    let physics_driven = !physics_contexts.is_empty();
+    let physics = if physics_driven {
+        rapier.single().ok()
+    } else {
+        None
+    };
+    let step_time = physics_time_this_frame(
+        timestep.map(|timestep| *timestep),
+        sim_time.single().map_or(0.0, |sim| sim.diff),
+        time.delta_secs(),
+    );
+    for (pose, mut transform, car, velocity, mut prev, handle) in &mut puppets {
         let center_y = pose.kind.dims().height * 0.5;
-        transform.translation = pose.ground + Vec3::Y * center_y;
-        transform.rotation = Quat::from_rotation_y(pose.yaw);
+        let position = pose.ground + Vec3::Y * center_y;
+        if physics_driven {
+            if dt > 0.0 {
+                let target = FollowTarget::moving(position, pose.yaw, prev.position, prev.yaw, dt);
+                let body = physics_body_pose(physics.as_ref(), handle, &transform);
+                if let Some(mut velocity) = velocity {
+                    if let Some((position, rotation)) =
+                        follow_target(&target, body, step_time, &mut velocity)
+                    {
+                        transform.translation = position;
+                        transform.rotation = rotation;
+                    }
+                }
+            }
+        } else {
+            transform.translation = position;
+            transform.rotation = Quat::from_rotation_y(pose.yaw);
+        }
+        prev.position = position;
+        prev.yaw = pose.yaw;
         if let Some(mut car) = car {
             car.speed = pose.speed;
         }
@@ -542,6 +614,7 @@ mod tests {
             .insert_resource(models.clone())
             .insert_resource(ButtonInput::<KeyCode>::default())
             .add_message::<HijackRequest>()
+            .init_resource::<Time>()
             .add_systems(Update, (enter_exit_car_system, npc_car_puppet_system));
 
         let pose = NpcCarPose {
@@ -569,7 +642,7 @@ mod tests {
         assert!(entity_ref.get::<Collider>().is_some());
         assert_eq!(
             *entity_ref.get::<RigidBody>().unwrap(),
-            RigidBody::KinematicPositionBased
+            RigidBody::KinematicVelocityBased
         );
         assert!(entity_ref.get::<Children>().is_some());
         let center_y = pose.kind.dims().height * 0.5;
