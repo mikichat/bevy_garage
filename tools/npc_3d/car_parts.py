@@ -360,33 +360,3 @@ def closest_on_mesh(P, tris, chunk=24):
         pts.append(out[rows, best])
         tids.append(best)
     return np.concatenate(dists), np.concatenate(pts), np.concatenate(tids)
-
-
-def _split_poly(verts, inside):
-    """정점 (위치, 법선, UV, 장 값) 목록을 장 값 >= 0 쪽 (inside) 또는 < 0 쪽으로 자른다. 교점은 선형 보간."""
-    out = []
-    n = len(verts)
-    for i in range(n):
-        a, b = verts[i], verts[(i + 1) % n]
-        ia = (a[3] >= 0) == inside
-        ib = (b[3] >= 0) == inside
-        if ia:
-            out.append(a)
-        if ia != ib:
-            t = a[3] / (a[3] - b[3])
-            out.append(tuple(np.asarray(a[k]) + (np.asarray(b[k]) - np.asarray(a[k])) * t for k in range(4)))
-    return out
-
-
-def split_by_field(pos, nrm, uv, fld):
-    """삼각형 하나를 장 값 fld (3,)의 0 등고선으로 나눈다. 반환: (안쪽 조각 목록, 바깥 조각 목록), 조각은 (pos, nrm, uv) 삼각형."""
-    verts = [(pos[i], nrm[i], uv[i], float(fld[i])) for i in range(3)]
-    res = []
-    for inside in (True, False):
-        pieces = []
-        poly = _split_poly(verts, inside)
-        for k in range(1, len(poly) - 1):
-            tri = [poly[0], poly[k], poly[k + 1]]
-            pieces.append((np.array([t[0] for t in tri]), np.array([t[1] for t in tri]), np.array([t[2] for t in tri])))
-        res.append(pieces)
-    return res[0], res[1]

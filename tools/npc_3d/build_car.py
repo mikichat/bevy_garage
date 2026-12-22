@@ -29,7 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 from car_parts import (arch_liner_prim, box_corners, carve_arches, closest_on_mesh, ellipsoid_prim,  # noqa: E402
-                        handle_prim, mirror_parts, plate_prim, split_by_field, wheel_prims, wiper_prim)
+                        handle_prim, mirror_parts, plate_prim, wheel_prims, wiper_prim)
+import car_decals  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
 # side_front: 옆 사진에서 앞쪽이 있는 쪽. 옆 사진 마스크는 load_side가 맡는다 (차종별 임계값 없음).
@@ -471,60 +472,7 @@ def row_to_y(row, rows, ys):
     return np.interp(row, r[o], yv[o])
 
 
-REGION_FILE = os.path.join(HERE, "car_regions.json")   # 사람이 찍은 재질 다각형 (car-lights 워커가 만든다)
-POLY_MATS = (MAT_GLASS, MAT_TRIM, MAT_SIG_L, MAT_SIG_R, MAT_LIGHT_F, MAT_LIGHT_R)   # 다각형으로 정하는 재질 (칠하는 순서)
-VIEW_NAMES = ("side", "front", "rear")                 # 텍셀 소속 사진 번호 0, 1, 2
-
-
-def load_regions(path, kind):
-    """car_regions.json에서 차종의 사진별 재질 다각형을 읽는다. 차종 항목이 없으면 (None, {})다 (그 차종은 전부 car_paint).
-    점은 사진 원본 픽셀 좌표다 (왼쪽 위가 원점, 픽셀 인덱스 좌표). 옆 사진 다각형은 좌우 차체가 같이 쓴다.
-    번호판 (plate) 다각형은 재질이 아니라 번호판 판의 중심과 크기만 준다 (plates: 사진 이름 -> 점)."""
-    if not os.path.exists(path):
-        return None, {}
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    if kind not in data:
-        return None, {}
-    out = {}
-    plates = {}
-    for view in VIEW_NAMES:
-        spec = data[kind].get(view)
-        if spec is None:
-            continue
-        regs = []
-        for r in spec["regions"]:
-            if r.get("name") == "mirror":
-                continue                         # 미러는 차체 폭 밖이라 차체 재질에 쓰지 않는다 (미러 부품은 도색)
-            name = r["material"]
-            if name not in MAT_NAMES:
-                raise ValueError(f"알 수 없는 재질 이름: {name}")
-            if r.get("name") == "plate":
-                plates[view] = np.asarray(r["points"], float)
-                continue
-            m = MAT_NAMES.index(name)
-            if m == MAT_PAINT:
-                print(f"경고: {kind} {view} {r.get('name', '')} (car_paint)는 다각형 재질이 아니라서 무시한다", file=sys.stderr)
-                continue
-            regs.append((m, np.asarray(r["points"], float)))
-        out[view] = (tuple(spec["size"]), regs)
-    return out, plates
-
-
-def region_sdfs(spec, shape):
-    """사진 한 장의 재질별 부호거리장 (안쪽 양수, 사진 px). 같은 재질의 다각형들은 합집합이다."""
-    import cv2
-    size, regs = spec
-    assert (shape[1], shape[0]) == tuple(size), f"다각형 사진 크기 {size}와 사진 {shape[1]}x{shape[0]}가 다르다"
-    out = {}
-    for m in sorted({m for m, _ in regs}):
-        canvas = np.zeros(shape, np.uint8)
-        for mm, pts in regs:
-            if mm == m:
-                cv2.fillPoly(canvas, [np.round(pts * 16).astype(np.int32)], 1, lineType=cv2.LINE_8, shift=4)
-        inside = canvas.astype(bool)
-        out[m] = ndi.distance_transform_edt(inside) - ndi.distance_transform_edt(~inside)
-    return out
+REGION_FILE = os.path.join(HERE, "car_regions.json")   # 사람이 찍은 덮개 다각형 (car-lights 워커가 만든다)
 
 
 def photo_px(view, P, photos, W, H):
@@ -545,62 +493,8 @@ def photo_px(view, P, photos, W, H):
     return rows, cols
 
 
-def dominant_view(Nn):
-    """텍셀이 따를 사진 번호: 옆(|nx|가 큼) 0, 앞 1, 뒤 2. 지붕(수평)은 -1 (사진 다각형 없음)."""
-    flat = Nn[:, 1] > 0.7                   # 위를 보는 면 (지붕·지붕 가장자리)은 도색
-    side = (np.abs(Nn[:, 0]) > np.abs(Nn[:, 2])) & ~flat
-    lab = np.full(len(Nn), -1)
-    lab[side] = 0
-    lab[(~side) & (Nn[:, 2] > 0) & ~flat] = 1
-    lab[(~side) & (Nn[:, 2] < 0) & ~flat] = 2
-    return lab
-
-
-def polygon_fields(P, lab, sdfs, photos, W, H):
-    """텍셀마다 소속 사진의 다각형 거리장을 사진 좌표에서 샘플한다. 소속 사진에 다각형이 없으면 -1 (도색)이다."""
-    out = {m: np.full(len(P), -1.0) for m in POLY_MATS}
-    for vi, view in enumerate(VIEW_NAMES):
-        sel = lab == vi
-        if view not in sdfs or not sel.any():
-            continue
-        rows, cols = photo_px(view, P[sel], photos, W, H)
-        for m, fld in sdfs[view].items():
-            if m in out:
-                out[m][sel] = ndi.map_coordinates(fld, [rows, cols], order=1, mode="nearest")
-    return out
-
-
-def view_colour(P, lab, src, W, H):
-    """텍셀마다 담당 사진 한 장의 색 (lab 번호의 사진에서 샘플). src는 photos 또는 photos_raw 형식이다."""
-    out = np.full((len(P), 3), 0.5)
-    for vi, view in enumerate(VIEW_NAMES):
-        sel = lab == vi
-        if not sel.any():
-            continue
-        rows, cols = photo_px(view, P[sel], src, W, H)
-        out[sel] = sample_channels(src[view][0], rows, cols)
-    return out
-
-
-def single_view_colour(col, P, lab, fb, photos, photos_raw, W, H, keep):
-    """다각형 텍셀은 담당 사진 한 장의 색을 쓴다 (앞·옆·뒤 사진을 섞지 않는다). 유리·트림·뒤 등은 원색, 나머지는 도색 사진 처리 색.
-    keep (바퀴 자리 등)은 그대로 둔다. 다각형이 없는 텍셀은 기존 혼합 색이다."""
-    poly = np.zeros(len(P), dtype=bool)
-    for m in POLY_MATS:
-        poly |= fb[m] >= 0
-    poly &= ~keep
-    if not poly.any():
-        return col
-    sty = view_colour(P, lab, photos, W, H)
-    raw = view_colour(P, lab, photos_raw, W, H)
-    use_raw = (fb[MAT_GLASS] >= 0) | (fb[MAT_TRIM] >= 0) | (fb[MAT_LIGHT_R] >= 0)
-    colour = np.where(use_raw[:, None], raw, sty)
-    return np.where(poly[:, None], colour, col)
-
-
-def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw):
-    """텍스처 한 장과 재질 지도를 굽는다. 차종의 다각형 (regions)이 있으면 재질은 다각형으로 정하고 텍셀 거리장 field_atlas를 돌려준다.
-    다각형이 없으면 모든 텍셀이 car_paint이고 field_atlas는 None이다."""
+def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
+    """차체 텍스처 한 장을 굽는다. 차체는 전부 도색이다 (재질 분류 없음). 덮개 밑 메우기는 build_car에서 한다."""
     S = ATLAS
     px, py = np.meshgrid(np.arange(S), np.arange(S))
     u = (px + 0.5) / S
@@ -608,10 +502,6 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw)
     out = np.zeros((S, S, 3))
     valid = np.zeros((S, S), dtype=bool)
     nst = grid.shape[0]
-    field_atlas = None
-    if regions is not None:
-        sdfs = {vw: region_sdfs(regions[vw], photos[vw][0].shape[:2]) for vw in regions}
-        field_atlas = {m: np.full((S, S), -1.0, dtype=np.float32) for m in POLY_MATS}
 
     body = v < BODY_V
     fi = np.clip(u[body] * (nst - 1), 0, nst - 1 - 1e-6)
@@ -641,12 +531,6 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw)
     col_b[(~ok_b) & (P[:, 1] < 0.2) & ~dark & ~light] = 0.12   # 사진이 없는 차체 바닥: 어두운 하부 색 (흰 판 방지)
     valid[body] = ok_b | dark | light | ((~ok_b) & (P[:, 1] < 0.2))
     out[body] = col_b
-    if regions is not None:
-        lab_b = dominant_view(Nb)
-        fb = polygon_fields(P, lab_b, sdfs, photos, W, H)
-        out[body] = single_view_colour(col_b, P, lab_b, fb, photos, photos_raw, W, H, dark | light)
-        for m in POLY_MATS:
-            field_atlas[m][body] = fb[m]
 
     fr = (v >= BODY_V) & (u < 0.25)
     rr = (v >= BODY_V) & (u >= 0.25) & (u < 0.5)
@@ -657,36 +541,21 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw)
     cf_, okf = shade(Pf, np.tile([0.0, 0.0, 1.0], (len(Pf), 1)), photos, L, W, H, cap=True)
     cr_, okr = shade(Pr, np.tile([0.0, 0.0, -1.0], (len(Pr), 1)), photos, L, W, H, cap=True)
     # 사진 밖 앞·뒤 덮개 텍셀: 가까운 색을 번지게 하지 않고 고정색으로 채운다 (아래는 어두운 하부, 위는 차체 흰색)
-    # 번진 밝은 색이 해치백 앞 판과 SUV 뒤 쐐기가 된 원인이었다
     cf_ = np.where(okf[:, None], cf_, np.where((yf_ < 0.3)[:, None], 0.12, 0.88))
     cr_ = np.where(okr[:, None], cr_, np.where((yr_ < 0.3)[:, None], 0.12, 0.88))
-    if regions is not None:
-        lab_f = np.full(len(Pf), 1)
-        lab_r = np.full(len(Pr), 2)
-        ff = polygon_fields(Pf, lab_f, sdfs, photos, W, H)
-        fr_r = polygon_fields(Pr, lab_r, sdfs, photos, W, H)
-        cf_ = single_view_colour(cf_, Pf, lab_f, ff, photos, photos_raw, W, H, np.zeros(len(Pf), dtype=bool))
-        cr_ = single_view_colour(cr_, Pr, lab_r, fr_r, photos, photos_raw, W, H, np.zeros(len(Pr), dtype=bool))
-        for m in POLY_MATS:
-            field_atlas[m][fr] = ff[m]
-            field_atlas[m][rr] = fr_r[m]
     out[fr] = cf_; valid[fr] = True
     out[rr] = cr_; valid[rr] = True
 
     if (~valid).any() and valid.any():
         ind = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
         out = out[ind[0], ind[1]]
-    # 자유 영역 패치: 번호판·사이드미러는 흰 패치, 손잡이·와이퍼는 어두운 패치를 쓴다 (채움 뒤에 그린다)
+    # 자유 영역 패치: 번호판·사이드미러는 흰 패치, 손잡이·와이퍼는 어두운 패치, 방향지시등 대체 (호박색)
     for (cu, cv), val in ((WHITE_UV, 0.92), (DARK_UV, 0.10)):
         m = (np.abs(u - cu) < 0.03) & (np.abs(v - cv) < 0.04)
         out[m] = val
     m = (np.abs(u - AMBER_UV[0]) < 0.03) & (np.abs(v - AMBER_UV[1]) < 0.04)
     out[m] = AMBER_RGB
-    matmap = np.zeros((S, S), dtype=np.int64)
-    if regions is not None:
-        for m in reversed(POLY_MATS):           # 앞에 칠한 재질이 우선이다 (split_materials 순서와 같다)
-            matmap[field_atlas[m] >= 0] = m
-    return np.clip(out, 0.0, 1.0), matmap, field_atlas
+    return np.clip(out, 0.0, 1.0)
 
 
 PARTS = {
@@ -697,32 +566,6 @@ PARTS = {
     "bus": {"mirror": (4.70, 2.30), "handles": (1.30, [4.60]), "plate_y": 0.85, "wiper": (5.15, 2.00)},
     "truck": {"mirror": (2.90, 2.00), "handles": (1.20, [2.10]), "plate_y": 0.60, "wiper": (3.35, 1.90)},
 }
-
-
-def split_materials(pos, nrm, uv, mat, fields):
-    """다각형 거리장 (텍셀 기준 부호거리)의 0 등고선으로 삼각형을 나눈다. 재질 0 (도색)에서 시작해 POLY_MATS 순서로 칠한다."""
-    pos_l, nrm_l, uv_l, mat_l = list(pos), list(nrm), list(uv), list(mat)
-    for m in POLY_MATS:
-        field = fields[m]
-        nP, nN, nU, nM = [], [], [], []
-        for k in range(len(pos_l)):
-            if mat_l[k] != MAT_PAINT:
-                nP.append(pos_l[k]); nN.append(nrm_l[k]); nU.append(uv_l[k]); nM.append(mat_l[k])
-                continue
-            f = ndi.map_coordinates(field, [uv_l[k][:, 1] * ATLAS - 0.5, uv_l[k][:, 0] * ATLAS - 0.5],
-                                    order=1, mode="nearest")
-            if (f >= 0).all():
-                nP.append(pos_l[k]); nN.append(nrm_l[k]); nU.append(uv_l[k]); nM.append(m)
-            elif (f < 0).all():
-                nP.append(pos_l[k]); nN.append(nrm_l[k]); nU.append(uv_l[k]); nM.append(MAT_PAINT)
-            else:
-                ins, outs = split_by_field(pos_l[k], nrm_l[k], uv_l[k], f)
-                for pp_, nn_, uu_ in ins:
-                    nP.append(pp_); nN.append(nn_); nU.append(uu_); nM.append(m)
-                for pp_, nn_, uu_ in outs:
-                    nP.append(pp_); nN.append(nn_); nU.append(uu_); nM.append(MAT_PAINT)
-        pos_l, nrm_l, uv_l, mat_l = nP, nN, nU, nM
-    return np.asarray(pos_l), np.asarray(nrm_l), np.asarray(uv_l), np.asarray(mat_l)
 
 
 def build_car(args, report):
@@ -833,65 +676,8 @@ def build_car(args, report):
         ya = row_to_y(hy0, tf["rows"], tf["ys"])
         yb = row_to_y(hy1, tf["rows"], tf["ys"])
         head3d.append((min(xa, xb), max(xa, xb), min(ya, yb), max(ya, yb)))
-    regions, plates = load_regions(args.regions or REGION_FILE, kind)
-    photos_raw = None if regions is None else {
-        "side": (rgb_s_n, msk_s_in, y0, ground, amap),
-        "front": (rgb_f_n, msk_f_in, np.asarray(tf["ys"], float), np.asarray(tf["rows"], float), tuple(tf["cols"])),
-        "rear": (rgb_r_n, msk_r_in, np.asarray(tr["ys"], float), np.asarray(tr["rows"], float), tuple(tr["cols"])),
-    }
-    atlas, matmap, fields = bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase, regions, photos_raw)
-    # 디버그: 재질 지도 (색 = 재질 번호) 를 작업 폴더에 남긴다
-    pal = np.array([[0.85, 0.85, 0.85], [0.2, 0.6, 1.0], [1.0, 1.0, 0.3], [1.0, 0.2, 0.2],
-                    [1.0, 0.6, 0.0], [0.6, 1.0, 0.0], [0.1, 0.1, 0.1]])
-    Image.fromarray((pal[matmap] * 255).astype(np.uint8)).save(os.path.join(args.work_dir, "mat_map.png"))
-    buf = io.BytesIO()
-    Image.fromarray((atlas * 255 + 0.5).astype(np.uint8), "RGB").save(buf, format="JPEG", quality=92, subsampling=0)
-    atlas_jpeg = buf.getvalue()
-
-    # 바퀴 원판: 앞축 사진 자리에서 자른다 (반지름은 표 값 비율)
-    half = WHEEL_HALF * r_px
-    gx = np.linspace(-half, half, WHEEL_TEX)
-    GX, GY = np.meshgrid(gx, gx)
-    disc = np.clip(sample_channels(rgb_s_n, (ground - r_px) + GY, xf + GX), 0, 1)
-    disc[-12:, -12:] = 0.0
-    dbuf = io.BytesIO()
-    Image.fromarray((disc * 255 + 0.5).astype(np.uint8), "RGB").save(dbuf, format="JPEG", quality=92)
-    disc_jpeg = dbuf.getvalue()
-
-    glb = GlbBuilder()
-    samp = glb.add_sampler(wrap_s=33071, wrap_t=33071)
-    body_tex = glb.add_texture(glb.add_image(atlas_jpeg, "image/jpeg", name="car_albedo"), samp)
-    # 재질 7개는 아틀라스 한 장을 공유한다. 도색 색은 car_paint에만 곱한다 (유리·등화·트림은 사진 색 그대로).
-    def body_material(name, factor, rough, metal):
-        return glb.add_material({
-            "name": name,
-            "pbrMetallicRoughness": {
-                "baseColorTexture": {"index": body_tex},
-                "baseColorFactor": factor,
-                "metallicFactor": metal,
-                "roughnessFactor": rough,
-            },
-        })
-    one = [1.0, 1.0, 1.0, 1.0]
-    glb_mats = {
-        "car_paint": body_material("car_paint", [float(x) for x in args.paint] + [1.0], 0.4, 0.2),
-        "car_glass": body_material("car_glass", one, 0.3, 0.0),       # 거칠기 0.3 이상으로 둔다. 반사 값은 게임 점등 쪽에서 정한다 (세단 뒤 창 흰 번짐 원인 후보)
-        "car_light_front": body_material("car_light_front", one, 0.2, 0.0),
-        "car_light_rear": body_material("car_light_rear", one, 0.25, 0.0),
-        "car_signal_l": body_material("car_signal_l", one, 0.3, 0.0),
-        "car_signal_r": body_material("car_signal_r", one, 0.3, 0.0),
-        "car_trim": body_material("car_trim", one, 0.7, 0.0),
-    }
-    mat_paint = glb_mats["car_paint"]
-    mat_trim = glb_mats["car_trim"]
-    wheel_tex = glb.add_texture(glb.add_image(disc_jpeg, "image/jpeg", name="wheel_albedo"), samp)
-    wheel_mat = glb.add_material({
-        "name": "wheel",
-        "pbrMetallicRoughness": {"baseColorTexture": {"index": wheel_tex},
-                                 "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
-                                 "metallicFactor": 0.0, "roughnessFactor": 0.8},
-    })
-
+    decals, plates = car_decals.load_decals(args.regions or REGION_FILE, kind)
+    atlas = bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase)
     nst = n_st
     verts = [grid.reshape(-1, 3)]
     norms = [nrm.reshape(-1, 3)]
@@ -947,10 +733,87 @@ def build_car(args, report):
     # 측면 아치: 아치 원 (32각형)으로 자른다. 삼각형 단위 톱니를 없앤다
     tri_pos, tri_nrm, tri_uvv, tri_mat, side_t = carve_arches(
         tri_pos, tri_nrm, tri_uvv, tri_mat, side_t, [(zc, yc, r) for zc, yc, r in arch], ARCH_SCALE, M=32)
-    # 재질 경계: 다각형 거리장의 0 등고선으로 삼각형을 자른다 (다각형이 없으면 모두 도색으로 남는다)
-    if fields is not None:
-        tri_pos, tri_nrm, tri_uvv, tri_mat = split_materials(tri_pos, tri_nrm, tri_uvv, tri_mat, fields)
-    body_prims = []
+    # 덮개: 재질 영역마다 얇은 면을 차체에 투사한다 (차체 삼각형은 자르지 않는다)
+    def front_to_model(c, r):
+        return (c - fxl_) / (fxr_ - fxl_) * W - W / 2, row_to_y(r, tf["rows"], tf["ys"])
+
+    def rear_to_model(c, r):
+        rxl_, rxr_ = tr["cols"]
+        return W / 2 - (c - rxl_) / (rxr_ - rxl_) * W, row_to_y(r, tr["rows"], tr["ys"])
+
+    zg = np.linspace(-L / 2, L / 2, 4001)
+    cg = np.asarray(amap.col_of_z(zg), float)
+    cg_order = np.argsort(cg)
+
+    def side_to_model(c, r):
+        return H * (1 - (r - y0) / (ground - y0)), np.interp(c, cg[cg_order], zg[cg_order])
+
+    views = {
+        "front": {"plane": "xy", "sides": [(1.0, (0.0, 0.0, 1.0))], "to_model": front_to_model,
+                  "ppm": (fxr_ - fxl_) / W},
+        "rear": {"plane": "xy", "sides": [(-1.0, (0.0, 0.0, -1.0))], "to_model": rear_to_model,
+                 "ppm": (tr["cols"][1] - tr["cols"][0]) / W},
+        "side": {"plane": "yz", "sides": [(1.0, (1.0, 0.0, 0.0)), (-1.0, (-1.0, 0.0, 0.0))],
+                 "to_model": side_to_model, "ppm": abs(cg[-1] - cg[0]) / L},
+    }
+    shapes = {"front": rgb_f_n.shape[:2], "side": rgb_s_n.shape[:2], "rear": rgb_r_n.shape[:2]}
+    dimg, dlayout, DW, DH = car_decals.make_decal_atlas(
+        {"front": (rgb_f_n, msk_f), "side": (rgb_s_n, msk_s), "rear": (rgb_r_n, msk_r)})
+    decal_geo, hit = car_decals.project_decals(
+        decals, views, shapes, lambda view, c, r: car_decals.decal_uv(dlayout, DW, DH, view, c, r), tri_pos, tri_nrm)
+    atlas = car_decals.fill_under(atlas, tri_uvv[hit])
+    buf = io.BytesIO()
+    Image.fromarray((atlas * 255 + 0.5).astype(np.uint8), "RGB").save(buf, format="JPEG", quality=92, subsampling=0)
+    atlas_jpeg = buf.getvalue()
+    dbuf_d = io.BytesIO()
+    Image.fromarray((dimg * 255 + 0.5).astype(np.uint8), "RGB").save(dbuf_d, format="JPEG", quality=92, subsampling=0)
+    decal_jpeg = dbuf_d.getvalue()
+
+    # 바퀴 원판: 앞축 사진 자리에서 자른다 (반지름은 표 값 비율)
+    half = WHEEL_HALF * r_px
+    gx = np.linspace(-half, half, WHEEL_TEX)
+    GX, GY = np.meshgrid(gx, gx)
+    disc = np.clip(sample_channels(rgb_s_n, (ground - r_px) + GY, xf + GX), 0, 1)
+    disc[-12:, -12:] = 0.0
+    dbuf = io.BytesIO()
+    Image.fromarray((disc * 255 + 0.5).astype(np.uint8), "RGB").save(dbuf, format="JPEG", quality=92)
+    disc_jpeg = dbuf.getvalue()
+
+    glb = GlbBuilder()
+    samp = glb.add_sampler(wrap_s=33071, wrap_t=33071)
+    body_tex = glb.add_texture(glb.add_image(atlas_jpeg, "image/jpeg", name="car_albedo"), samp)
+    decal_tex = glb.add_texture(glb.add_image(decal_jpeg, "image/jpeg", name="car_decal_albedo"), samp)
+    # 재질 7개는 아틀라스 한 장을 공유한다. 도색 색은 car_paint에만 곱한다 (유리·등화·트림은 사진 색 그대로).
+    def body_material(name, factor, rough, metal, tex=None):
+        return glb.add_material({
+            "name": name,
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": body_tex if tex is None else tex},
+                "baseColorFactor": factor,
+                "metallicFactor": metal,
+                "roughnessFactor": rough,
+            },
+        })
+    one = [1.0, 1.0, 1.0, 1.0]
+    glb_mats = {
+        "car_paint": body_material("car_paint", [float(x) for x in args.paint] + [1.0], 0.4, 0.2),
+        "car_glass": body_material("car_glass", one, 0.3, 0.0, decal_tex),       # 거칠기 0.3 이상으로 둔다. 반사 값은 게임 점등 쪽에서 정한다 (세단 뒤 창 흰 번짐 원인 후보)
+        "car_light_front": body_material("car_light_front", one, 0.2, 0.0, decal_tex),
+        "car_light_rear": body_material("car_light_rear", one, 0.25, 0.0, decal_tex),
+        "car_signal_l": body_material("car_signal_l", one, 0.3, 0.0, decal_tex),
+        "car_signal_r": body_material("car_signal_r", one, 0.3, 0.0, decal_tex),
+        "car_trim": body_material("car_trim", one, 0.7, 0.0, decal_tex),
+    }
+    mat_paint = glb_mats["car_paint"]
+    mat_trim = body_material("car_trim", one, 0.7, 0.0)     # 부품 (번호판·손잡이·와이퍼·아치 라이너)은 차체 아틀라스를 쓴다
+    wheel_tex = glb.add_texture(glb.add_image(disc_jpeg, "image/jpeg", name="wheel_albedo"), samp)
+    wheel_mat = glb.add_material({
+        "name": "wheel",
+        "pbrMetallicRoughness": {"baseColorTexture": {"index": wheel_tex},
+                                 "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                                 "metallicFactor": 0.0, "roughnessFactor": 0.8},
+    })
+
     body_prims = []
     tri_by_mat = {}
     for mi, mname in enumerate(MAT_NAMES):
@@ -1042,7 +905,7 @@ def build_car(args, report):
         else:
             cx, cy = sx * 0.7 * float(wfun(0.5 * H)), 0.55 * H
         sig_specs.append((sx, (cx * 0.95, cy, -L / 2 - 0.15)))
-    poly_sig_sides = {sx for sx, m in ((1, MAT_SIG_L), (-1, MAT_SIG_R)) if (tri_mat == m).any()}
+    poly_sig_sides = {sx for sx, name in ((1.0, "car_signal_l"), (-1.0, "car_signal_r")) if name in decal_geo}
     for sx, target in sig_specs:
         if sx in poly_sig_sides:                 # 다각형 면이 있으면 타원체 부품 대신 면을 쓴다
             continue
@@ -1053,6 +916,10 @@ def build_car(args, report):
         extra.append(ellipsoid_prim(glb, ctr, radii, AMBER_UV, mat_sig, seg=8, rings=4))
         add_gap("signal", box_corners(ctr, radii))
     report["part_gap_m"] = {k: [round(min(a for a, _ in v), 4), round(max(b for _, b in v), 4)] for k, v in gaps.items()}
+    for mat_name, (dp, dn, du) in decal_geo.items():
+        k = len(dp)
+        extra.append(make_primitive(glb, dp.reshape(-1, 3), dn.reshape(-1, 3), du.reshape(-1, 2),
+                                    np.arange(k * 3), glb_mats[mat_name]))
     body_mesh = glb.add_mesh(body_prims + extra, "car_body_mesh")
     body_node = glb.add_node({"name": "car_body", "mesh": body_mesh})
 
