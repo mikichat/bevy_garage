@@ -43,7 +43,8 @@ KINDS = {
 N_ST = 56
 LOOP = 14
 S_LEVELS = (0.0, 0.3, 0.6, 0.85, 1.0)
-CORNER_R = 0.5
+CORNER_R = 0.5      # 앞뒤 모서리 구간 길이 (m)
+CORNER_I = 0.15     # 앞뒤 끝에서 줄이는 폭 (m)
 SILL = 0.22
 ATLAS = 1024
 BODY_V = 0.75
@@ -75,6 +76,37 @@ PHOTO_TABLE = {
                 "bottom": 790, "tyre_cols": [(270, 340), (650, 750)]},
     },
 }
+
+
+# 앞 사진의 앞 등 상자 (x0, y0, x1, y1), 1024 px 기준. 헤드라이트 자리를 회색으로 낮춘다.
+HEAD_BOX = {
+    "sedan": [(228, 622, 350, 692), (670, 622, 797, 692)],
+    "hatchback": [(240, 545, 360, 615), (665, 545, 785, 615)],
+    "suv": [(232, 485, 362, 538), (657, 485, 790, 538)],
+    "van": [(300, 550, 395, 615), (630, 550, 725, 615)],
+    "bus": [(280, 655, 385, 700), (640, 655, 745, 700)],
+    "truck": [(290, 605, 375, 715), (650, 605, 735, 715)],
+}
+GLASS_SRGB = 30 / 255                              # 유리·그릴·하부: 어둡게 (도색 색을 곱해도 검게 보인다)
+FRONT_LIGHT_SRGB = 128 / 255                       # 앞 등: 회색
+REAR_LIGHT_SRGB = np.array([0.36, 0.06, 0.06])     # 뒤 등: 어두운 빨강
+
+
+def stylize(rgb, head_boxes=None):
+    """어두운 부분(유리·그릴·하부)은 GLASS_SRGB로, 빨간 부분(뒤 등)은 어두운 빨강으로, 앞 등 상자는 회색으로 바꾼다. 경계는 부드럽게 섞는다."""
+    lum = rgb @ np.array([0.299, 0.587, 0.114])
+    dark_w = np.clip((0.45 - lum) / 0.15, 0, 1)
+    out = rgb * (1 - dark_w[..., None]) + GLASS_SRGB * dark_w[..., None]
+    red = rgb[..., 0] - np.maximum(rgb[..., 1], rgb[..., 2])
+    red_w = np.clip((red - 0.15) / 0.15, 0, 1)
+    out = out * (1 - red_w[..., None]) + REAR_LIGHT_SRGB * red_w[..., None]
+    if head_boxes:
+        box = np.zeros(lum.shape)
+        for x0, y0, x1, y1 in head_boxes:
+            box[y0:y1, x0:x1] = 1.0
+        w = np.clip(ndi.gaussian_filter(box, 4.0) * 1.8, 0, 1)
+        out = out * (1 - w[..., None]) + FRONT_LIGHT_SRGB * w[..., None]
+    return out
 
 
 def disk(r):
@@ -199,9 +231,10 @@ def front_width(mask, W, H, kind):
     hm = half * (W / (xr - xl + 1))
     y_m = np.interp(rows, np.asarray(tab["rows"], float)[::-1], np.asarray(tab["ys"], float)[::-1])
     o = np.argsort(y_m)
-    ys, hs = y_m[o], ndi.gaussian_filter1d(hm[o], 6.0, mode="nearest")
+    # 중앙값 후 완만하게: 벨트 높이 근처의 좁은 폭 튐이 뒤 모서리에 뾰족한 정점을 만든다
+    ys, hs = y_m[o], ndi.gaussian_filter1d(ndi.median_filter(hm[o], size=31, mode="nearest"), 8.0, mode="nearest")
     wmax = float(hs.max())
-    floor = np.where(ys < 0.35, 0.90 * wmax, np.where(ys <= 1.0, 0.95 * wmax, 0.0))
+    floor = np.where(ys < 0.35, 0.90 * wmax, 0.95 * wmax * np.clip((1.25 - ys) / 0.25, 0, 1))
     hs = np.maximum(hs, floor)
     if kind in ("bus", "truck"):
         hs = np.full_like(hs, 0.97 * wmax)           # 상자형: 거의 일정한 폭
@@ -247,8 +280,9 @@ def halfwidth(hh, z, wfun, L):
     d = abs(z) - (L / 2 - CORNER_R)
     if d <= 0:
         return w
-    corner = (w - CORNER_R) + math.sqrt(max(0.0, CORNER_R ** 2 - d ** 2))
-    return max(0.02, min(w, corner))
+    t = min(d / CORNER_R, 1.0)
+    # 타원 모서리: 앞뒤 끝에서 폭을 CORNER_I만큼만 줄인다 (끝 정점이 뾰족하게 튀지 않게)
+    return max(0.02, w - CORNER_I * (1.0 - math.sqrt(max(0.0, 1.0 - t * t))))
 
 
 def build_rings(zs, tops, bots, wfun, L):
@@ -318,6 +352,9 @@ def shade(P, Nn, photos, L, W, H, cap=False):
     wf = np.where(side_only, 0.0, wf)
     wr = np.where(side_only, 0.0, wr)
     wt = np.where(side_only, 0.0, wt)
+    front_corner = side_only & (z > L / 2 - 0.35)     # 앞 모서리: 옆 사진 대신 앞 사진만 써서 헤드라이트 이중 표시를 막는다
+    wf = np.where(front_corner, ws, wf)
+    ws = np.where(front_corner, 0.0, ws)
 
     rgb_f, msk_f, fys, frows, (fxl, fxr) = photos["front"]
     cols_f = fxl + np.clip((x + W / 2) / W, 0, 1) * (fxr - fxl)
@@ -467,12 +504,24 @@ def build_car(args, report):
     wfun = lambda hh: np.interp(hh, yf, hf)
 
     zs = np.linspace(L / 2, -L / 2, N_ST)
-    tops = np.clip(ndi.gaussian_filter1d(np.interp(zs, zc, top_m), 1.5, mode="nearest"), SILL + 0.3, H)
-    bots = np.clip(np.interp(zs, zc, bot_m), SILL * 0.6, SILL + 0.1)
+    # 지붕 윤곽: 중앙값 필터로 튀는 정점을 없앤 뒤 완만하게 한다 (뒤 모서리의 뾰족한 조각 원인)
+    tops = np.clip(ndi.gaussian_filter1d(ndi.median_filter(np.interp(zs, zc, top_m), size=7, mode="nearest"), 2.0, mode="nearest"), SILL + 0.3, H)
+    bots = np.clip(ndi.gaussian_filter1d(ndi.median_filter(np.interp(zs, zc, bot_m), size=7, mode="nearest"), 2.0, mode="nearest"), SILL * 0.6, SILL + 0.1)
+    e = np.clip((np.abs(zs) - (L / 2 - 0.35)) / 0.35, 0, 1)   # 앞·뒤 끝 아래 모서리를 올려 상자 바닥을 없앤다
+    bots = bots + 0.10 * e ** 2
 
     rings = build_rings(zs, tops, bots, wfun, L)
+    rings = ndi.median_filter(rings, size=(5, 1, 1), mode="nearest")   # 단면 사이 한 칸짜리 튐 제거 (정점 방향)
     grid = grid_with_seam(rings)
     center = np.array([0.0, 0.6, 0.0])
+    # 정점 검사: 이웃 단면 사이 이동량이 튀는 곳을 report에 남긴다
+    # 2차 차분이 튀는 정점 = 뾰족한 조각 (단순 기울기는 실제 지붕 경사이므로 제외)
+    d2 = np.linalg.norm(grid[2:, :LOOP] - 2 * grid[1:-1, :LOOP] + grid[:-2, :LOOP], axis=2)
+    flat = np.argsort(-d2.ravel())[:6]
+    report["ring_curv_med_m"] = round(float(np.median(d2)), 4)
+    report["ring_curv_top"] = [[round(float(zs[i // LOOP + 1]), 2), int(i % LOOP), round(float(d2.ravel()[i]), 3)] for i in flat]
+    si, sj = divmod(int(flat[0]), LOOP)
+    report["curv_debug"] = [[round(float(zs[s]), 3), round(float(grid[s, sj, 0]), 3), round(float(grid[s, sj, 1]), 3), round(float(grid[s, sj, 2]), 3)] for s in range(max(si, 0), min(si + 4, grid.shape[0]))]
     nrm = grid_normals(grid, center)
 
     # 표의 축(검은 자리), 표에 없는 사진 축(지움)
@@ -501,10 +550,11 @@ def build_car(args, report):
     rgb_r_n, msk_r_in, ref_r = norm_photo(rgb_r, msk_r, EDGE_TRIM)
     tf = photo_table(msk_f, "front", kind, H)
     tr = photo_table(msk_r, "rear", kind, H)
+    # 유리·등화 색 규칙은 텍스처 샘플에만 쓴다 (바퀴 원판은 원래 사진 색을 쓴다)
     photos = {
-        "side": (rgb_s_n, msk_s_in, y0, ground, amap),
-        "front": (rgb_f_n, msk_f_in, np.asarray(tf["ys"], float), np.asarray(tf["rows"], float), tuple(tf["cols"])),
-        "rear": (rgb_r_n, msk_r_in, np.asarray(tr["ys"], float), np.asarray(tr["rows"], float), tuple(tr["cols"])),
+        "side": (stylize(rgb_s_n), msk_s_in, y0, ground, amap),
+        "front": (stylize(rgb_f_n, HEAD_BOX[kind]), msk_f_in, np.asarray(tf["ys"], float), np.asarray(tf["rows"], float), tuple(tf["cols"])),
+        "rear": (stylize(rgb_r_n), msk_r_in, np.asarray(tr["ys"], float), np.asarray(tr["rows"], float), tuple(tr["cols"])),
     }
     atlas = bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase)
     buf = io.BytesIO()
