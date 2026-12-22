@@ -4,16 +4,52 @@ use std::f32::consts::PI;
 
 use crate::{Car, CarSpec, CarWheels, Wheel};
 
-pub fn aero_system(mut car_query: Query<(&Velocity, &Transform, &mut ExternalForce), With<Car>>) {
-    for (velocity, transform, mut force) in car_query.iter_mut() {
+/// 공기저항·하향력과 구름 저항을 차체 힘으로 쓴다. 이 시스템이 `force.force`를 매 프레임 대입하므로 구름 저항도 여기서 더한다.
+pub fn aero_system(
+    mut car_query: Query<
+        (
+            &Velocity,
+            &Transform,
+            &mut ExternalForce,
+            &ReadMassProperties,
+            &Car,
+        ),
+        With<Car>,
+    >,
+) {
+    for (velocity, transform, mut force, mass, car) in car_query.iter_mut() {
         let car_vector = transform.rotation.mul_vec3(Vec3::Z);
         let car_vector_norm = car_vector.normalize();
         let car_mps = velocity.linear.length();
         let f_drag = 1. / 2. * 1.2 * car_mps.powi(2) * 0.2 * 1.5;
         let f_down = car_mps.powi(2) * 2.;
         // println!("drag:{f_drag:.1} down:{f_down:.1}");
-        force.force = -Vec3::Y * f_down - car_vector_norm * f_drag;
+        force.force = -Vec3::Y * f_down - car_vector_norm * f_drag
+            + coasting_rolling_force(car, velocity.linear, mass.get().mass);
     }
+}
+
+/// 타이어 구름 저항 계수(포장 도로 승용차 대략 0.010~0.020). 차 무게에 이 비율의 힘이 속도 반대 방향으로 걸린다.
+const ROLLING_RESISTANCE_COEFF: f32 = 0.015;
+const GRAVITY: f32 = 9.81;
+/// 이 속도(m/s) 아래에서는 구름 저항이 선형으로 줄어 부호가 떨리지 않는다.
+const ROLLING_SPEED_EPS: f32 = 0.005;
+
+/// 구름 저항을 걸지 정한다. 가스나 브레이크를 밟는 동안에는 0이고, 둘 다 0일 때(관성 주행과 정지)만 건다.
+pub(crate) fn coasting_rolling_force(car: &Car, linear: Vec3, mass: f32) -> Vec3 {
+    if car.gas != 0. || car.brake != 0. {
+        return Vec3::ZERO;
+    }
+    rolling_resistance_force(linear, mass)
+}
+
+/// 구름 저항 힘(N). 차 무게 × Crr을 수평 속도 반대 방향으로 건다.
+/// `v / sqrt(|v|² + ε²)`로 부드럽게 해서 정지 근처에서 힘이 떨리지 않게 한다.
+pub(crate) fn rolling_resistance_force(linear: Vec3, mass: f32) -> Vec3 {
+    let planar = Vec3::new(linear.x, 0., linear.z);
+    let magnitude = ROLLING_RESISTANCE_COEFF * mass * GRAVITY;
+    let smooth = (planar.length_squared() + ROLLING_SPEED_EPS * ROLLING_SPEED_EPS).sqrt();
+    -planar * (magnitude / smooth)
 }
 
 // Quat::from_axis_angle(-Vec3::Y, PI / 2.) = Quat(-0.0, -0.70710677, -0.0, 0.70710677);
@@ -34,8 +70,8 @@ pub fn esp_system(
         &Velocity,
         &mut ImpulseJoint,
     )>,
-    #[cfg(feature = "graphics")] car_res: Res<crate::CarRes>,
-    #[cfg(feature = "graphics")] mut gizmos: Gizmos,
+    #[cfg(feature = "graphics")] car_res: Option<Res<crate::CarRes>>,
+    #[cfg(feature = "graphics")] mut gizmos: Option<Gizmos>,
 ) {
     let d_seconds = time.delta_secs();
     for (mut car, spec, car_wheels, velocity, transform) in car_query.iter_mut() {
@@ -113,10 +149,12 @@ pub fn esp_system(
                 f.torque = transform.rotation.mul_vec3(wheel_torque);
 
                 #[cfg(feature = "graphics")]
-                if car_res.show_rays {
+                if car_res.as_ref().is_some_and(|r| r.show_rays) {
                     let start = transform.translation + WHEEL_RAY_SHIFT;
                     let end = start + WHEEL_RAY_END_QUAT.mul_vec3(f.torque) / 200.;
-                    gizmos.line(start, end, css::VIOLET);
+                    if let Some(g) = gizmos.as_mut() {
+                        g.line(start, end, css::VIOLET);
+                    }
                 }
 
                 j.data.as_mut().set_local_basis1(quat);
@@ -135,10 +173,12 @@ pub fn esp_system(
                 f.torque = transform.rotation.mul_vec3(wheel_torque);
 
                 #[cfg(feature = "graphics")]
-                if car_res.show_rays {
+                if car_res.as_ref().is_some_and(|r| r.show_rays) {
                     let start = transform.translation + WHEEL_RAY_SHIFT;
                     let end = start + WHEEL_RAY_END_QUAT.mul_vec3(f.torque) / 200.;
-                    gizmos.line(start, end, Color::BLACK);
+                    if let Some(g) = gizmos.as_mut() {
+                        g.line(start, end, Color::BLACK);
+                    }
                 }
             }
         }
