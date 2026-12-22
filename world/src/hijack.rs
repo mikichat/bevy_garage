@@ -3,6 +3,7 @@ use bevy::prelude::*;
 use bevy_garage_car::{spawn_car_with_spec, CarRes, CarSpec, CarWheels};
 use bevy_rapier3d::prelude::Velocity;
 
+use crate::npc_models::{spawn_car_model, PhysicalWheelRig};
 use crate::{
     spawn_vehicle_visual, HijackRequest, NpcCar, VehicleColor, VehicleKind, VehicleModels,
 };
@@ -133,10 +134,11 @@ fn apply_pending_momentum(
 /// `VehicleKind`, keeping the NPC's position, yaw and speed.
 ///
 /// The physical car is built from the kind's dimensions and mass with no body
-/// gltf scene; the kind's own visual is attached with
-/// `spawn_vehicle_visual(..., with_wheels = false)` so the physics wheels
-/// render themselves. `ground_offset` aligns that visual's ground plane with
-/// the wheels' resting contact plane.
+/// gltf scene. With the real models loaded, the kind's car GLB is attached as its
+/// visual (`PhysicalWheelRig`): its wheel nodes follow the physical wheels, and the
+/// physical wheels get no race scene. Until then the kind's box visual is attached
+/// and the physics wheels draw the race wheel scene. `ground_offset` aligns the
+/// visual's ground plane with the wheels' resting contact plane.
 ///
 /// `spawn_car_with_spec` is fully deferred (it spawns the body and the four
 /// wheels through `Commands`), so the new wheel entities cannot be queried in
@@ -188,10 +190,19 @@ pub fn hijack_system(
         let forward = transform.rotation * Vec3::Z;
         // Car::new (used by spawn_car_with_spec) starts with gas = 0, brake = 0
         // and steering = 0, so the pedals are neutral without extra work.
+        // A default handle never loads, so the physics wheels draw nothing when the car GLB
+        // provides the wheels.
+        let no_wheel_scene = Handle::<WorldAsset>::default();
+        let real = models.real.as_ref();
+        let physical_wheel_scene = if real.is_some() {
+            &no_wheel_scene
+        } else {
+            wheel_scene
+        };
         let car = spawn_car_with_spec(
             &mut commands,
             None,
-            wheel_scene,
+            physical_wheel_scene,
             true,
             transform,
             spec,
@@ -202,15 +213,31 @@ pub fn hijack_system(
             VehicleColor(request.color_index),
             HijackMomentum(forward * request.speed),
         ));
-        spawn_vehicle_visual(
-            &mut commands,
-            car,
-            &models,
-            kind,
-            request.color_index,
-            ground_offset,
-            false,
-        );
+        match real {
+            Some(real) => {
+                let visual = spawn_car_model(
+                    &mut commands,
+                    car,
+                    real,
+                    kind,
+                    request.color_index,
+                    ground_offset,
+                    true,
+                );
+                commands.entity(visual).insert(PhysicalWheelRig::new(car));
+            }
+            None => {
+                spawn_vehicle_visual(
+                    &mut commands,
+                    car,
+                    &models,
+                    kind,
+                    request.color_index,
+                    ground_offset,
+                    false,
+                );
+            }
+        }
     }
 }
 
