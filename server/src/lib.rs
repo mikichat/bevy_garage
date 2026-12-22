@@ -1230,7 +1230,6 @@ mod tests {
     /// NpcSim이 실제 교통을 돌리면 활성화한다. 두 클라이언트가 같은 NPC 차를
     /// 같은 자세로 받고, 한 명이 탈취하면 둘 다 NpcRemoved를 받아야 한다.
     #[test]
-    #[ignore = "NpcSim 병합 후 활성화"]
     fn two_clients_see_same_npc_and_both_get_removed_on_hijack() {
         use bevy_garage_net::NpcCarState;
 
