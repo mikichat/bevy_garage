@@ -9,14 +9,15 @@ use std::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::{
-    chunk_of, ActiveChunks, NpcCar, Pedestrian, RoadAxis, RoadGraph, SignalClockOffset,
-    VehicleKind, CROSSWALK_WIDTH, PED_CROSS_SPEED, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
+    chunk_of, ActiveChunks, NpcCar, NpcPedPose, NpcPopulationCaps, Pedestrian, RoadAxis, RoadGraph,
+    SignalClockOffset, VehicleKind, CROSSWALK_WIDTH, PED_CROSS_SPEED, PED_LOOKS, ROAD_HALF_WIDTH,
+    SIDEWALK_CENTER,
 };
 
 /// Pedestrians targeted per active chunk.
 const PEDS_PER_CHUNK: usize = 12;
-/// Upper bound on simultaneously live pedestrians.
-const MAX_PEDS: usize = 300;
+/// Upper bound on simultaneously live pedestrians near one player.
+pub(crate) const MAX_PEDS: usize = 300;
 /// Sidewalk walking speed range (m/s); every pedestrian picks its own value.
 const WALK_SPEED_MIN: f32 = 1.1;
 const WALK_SPEED_MAX: f32 = 1.6;
@@ -39,7 +40,7 @@ const CROSSWALK_CAR_CLEARANCE: f32 = 0.5;
 /// Distance covered by one full two-step walk cycle (metres).
 const STRIDE_LENGTH: f32 = 1.4;
 /// Maximum leg swing angle (radians).
-const LEG_SWING: f32 = 0.45;
+pub(crate) const LEG_SWING: f32 = 0.45;
 
 /// Minimum horizontal speed (m/s) of a player-driven car that knocks a pedestrian down.
 const KNOCK_SPEED_THRESHOLD: f32 = 1.5;
@@ -70,7 +71,7 @@ const LEG_LENGTH: f32 = 0.56;
 /// Hip to leg capsule centre.
 const LEG_CENTER_OFFSET: f32 = LEG_LENGTH * 0.5 + LEG_RADIUS;
 const HIP_Y: f32 = 0.80;
-const HIP_X: f32 = 0.12;
+pub(crate) const HIP_X: f32 = 0.12;
 
 const SHIRT_COLORS: [&str; 8] = [
     "c0392b", "2e86de", "27ae60", "f39c12", "8e44ad", "16a085", "d35400", "ecf0f1",
@@ -122,11 +123,7 @@ impl CornerGraph {
             for sz in [-1i8, 1] {
                 for sx in [-1i8, 1] {
                     corners.push(
-                        p + Vec3::new(
-                            sx as f32 * SIDEWALK_CENTER,
-                            0.,
-                            sz as f32 * SIDEWALK_CENTER,
-                        ),
+                        p + Vec3::new(sx as f32 * SIDEWALK_CENTER, 0., sz as f32 * SIDEWALK_CENTER),
                     );
                 }
             }
@@ -286,6 +283,10 @@ pub struct PedLegs {
 #[derive(Component, Debug)]
 pub struct PedLeg;
 
+/// Shirt index of a locally spawned pedestrian (0..PED_LOOKS).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PedLook(pub u8);
+
 /// Knock-down state of a pedestrian hit by a moving player-driven car. While this
 /// component is present the pedestrian ignores further hits, stops following the
 /// walk graph and is posed by the fall, lie and rise phases.
@@ -324,6 +325,11 @@ pub struct PedestrianAssets {
 }
 
 impl PedestrianAssets {
+    /// Shirt material for a pedestrian look (index wraps into the palette).
+    pub(crate) fn shirt(&self, look: u8) -> &Handle<StandardMaterial> {
+        &self.shirt_materials[look as usize % self.shirt_materials.len()]
+    }
+
     fn build(meshes: &mut Assets<Mesh>, materials: &mut Assets<StandardMaterial>) -> Self {
         let torso_mesh = meshes.add(Capsule3d::new(TORSO_RADIUS, TORSO_LENGTH));
         let head_mesh = meshes.add(Sphere::new(HEAD_RADIUS));
@@ -359,14 +365,28 @@ impl PedestrianAssets {
     }
 }
 
+/// Builds the shared pedestrian visuals once at startup so clients in Remote
+/// mode have the resource even though the local spawner never runs.
+pub fn pedestrian_assets_start_system(
+    mut commands: Commands,
+    assets: Option<Res<PedestrianAssets>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if assets.is_none() {
+        commands.insert_resource(PedestrianAssets::build(&mut meshes, &mut materials));
+    }
+}
+
 fn yaw_rotation(forward: Vec3) -> Quat {
     Quat::from_rotation_y(forward.x.atan2(forward.z))
 }
 
-fn set_leg_transform(transform: &mut Transform, x: f32, swing: f32) {
+pub(crate) fn set_leg_transform(transform: &mut Transform, x: f32, swing: f32) {
     let rot = Quat::from_rotation_x(swing);
     transform.rotation = rot;
-    transform.translation = Vec3::new(x, HIP_Y, 0.0) + rot * Vec3::new(0.0, -LEG_CENTER_OFFSET, 0.0);
+    transform.translation =
+        Vec3::new(x, HIP_Y, 0.0) + rot * Vec3::new(0.0, -LEG_CENTER_OFFSET, 0.0);
     transform.scale = Vec3::ONE;
 }
 
@@ -449,7 +469,8 @@ pub fn walker_pose(cg: &CornerGraph, walker: &PedWalker) -> PedPose {
             } else {
                 (next_link.b, next_link.a)
             };
-            if let Some(next_dir) = (cg.corners[next_end] - cg.corners[next_start]).try_normalize() {
+            if let Some(next_dir) = (cg.corners[next_end] - cg.corners[next_start]).try_normalize()
+            {
                 forward = next_dir;
             }
         }
@@ -534,11 +555,13 @@ pub fn pedestrian_spawn_system(
     player: Query<&Transform, (With<Player>, Without<Pedestrian>)>,
     corner_graph: Option<Res<CornerGraph>>,
     assets: Option<Res<PedestrianAssets>>,
+    caps: Option<Res<NpcPopulationCaps>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut cache: Local<Option<SpawnCache>>,
     mut rng: Local<Option<StdRng>>,
 ) {
+    let caps = caps.as_deref().copied().unwrap_or_default();
     let graph_owned: CornerGraph;
     let cg: &CornerGraph = match &corner_graph {
         Some(existing) => existing,
@@ -558,7 +581,7 @@ pub fn pedestrian_spawn_system(
         }
         alive += 1;
     }
-    let target = (active.0.len() * PEDS_PER_CHUNK).min(MAX_PEDS);
+    let target = (active.0.len() * PEDS_PER_CHUNK).min(caps.peds);
     if alive >= target {
         return;
     }
@@ -581,7 +604,7 @@ pub fn pedestrian_spawn_system(
         return;
     }
 
-    let player_pos = player.single().ok().map(|tf| tf.translation);
+    let player_positions: Vec<Vec3> = player.iter().map(|tf| tf.translation).collect();
 
     let assets_owned: PedestrianAssets;
     let assets: &PedestrianAssets = match &assets {
@@ -620,15 +643,15 @@ pub fn pedestrian_spawn_system(
         if !active.0.contains(&chunk_of(pose.position)) {
             continue;
         }
-        if let Some(pp) = player_pos {
+        if player_positions.iter().any(|pp| {
             let dx = pose.position.x - pp.x;
             let dz = pose.position.z - pp.z;
-            if dx * dx + dz * dz < PLAYER_SPAWN_CLEARANCE * PLAYER_SPAWN_CLEARANCE {
-                continue;
-            }
+            dx * dx + dz * dz < PLAYER_SPAWN_CLEARANCE * PLAYER_SPAWN_CLEARANCE
+        }) {
+            continue;
         }
-        let shirt = &assets.shirt_materials[rng.random_range(0..assets.shirt_materials.len())];
-        spawn_pedestrian(&mut commands, assets, shirt, proto, pose);
+        let look = rng.random_range(0..assets.shirt_materials.len()) as u8;
+        spawn_pedestrian(&mut commands, assets, look, proto, pose);
         alive += 1;
         spawned += 1;
     }
@@ -644,26 +667,28 @@ fn link_midpoint(cg: &CornerGraph, link: usize) -> Vec3 {
     (cg.corners[l.a] + cg.corners[l.b]) * 0.5
 }
 
-/// Builds one humanoid root (capsule torso, sphere head with a nose marker for
-/// facing, two swinging capsule legs) sharing the cached assets. No colliders.
-fn spawn_pedestrian(
+/// Builds the humanoid root and shared children (torso, head with nose, two
+/// swinging legs). Returns the root and the leg handles; the caller inserts
+/// its walker or puppet state.
+fn spawn_pedestrian_visual(
     commands: &mut Commands,
     assets: &PedestrianAssets,
-    shirt: &Handle<StandardMaterial>,
-    walker: PedWalker,
-    pose: PedPose,
-) {
+    look: u8,
+    position: Vec3,
+    rotation: Quat,
+    swing: f32,
+) -> (Entity, PedLegs) {
     let root = commands
         .spawn((
             Name::new("npc-pedestrian"),
             Pedestrian,
-            Transform::from_translation(pose.position).with_rotation(yaw_rotation(pose.forward)),
+            Transform::from_translation(position).with_rotation(rotation),
             Visibility::Inherited,
         ))
         .id();
     commands.spawn((
         Mesh3d(assets.torso_mesh.clone()),
-        MeshMaterial3d(shirt.clone()),
+        MeshMaterial3d(assets.shirt(look).clone()),
         Transform::from_xyz(0.0, TORSO_CENTER_Y, 0.0),
         Visibility::Inherited,
         NotShadowCaster,
@@ -688,7 +713,7 @@ fn spawn_pedestrian(
         ChildOf(root),
     ));
     let mut left_tf = Transform::IDENTITY;
-    set_leg_transform(&mut left_tf, HIP_X, walker.swing);
+    set_leg_transform(&mut left_tf, HIP_X, swing);
     let left = commands
         .spawn((
             Mesh3d(assets.leg_mesh.clone()),
@@ -701,7 +726,7 @@ fn spawn_pedestrian(
         ))
         .id();
     let mut right_tf = Transform::IDENTITY;
-    set_leg_transform(&mut right_tf, -HIP_X, -walker.swing);
+    set_leg_transform(&mut right_tf, -HIP_X, -swing);
     let right = commands
         .spawn((
             Mesh3d(assets.leg_mesh.clone()),
@@ -713,7 +738,48 @@ fn spawn_pedestrian(
             ChildOf(root),
         ))
         .id();
-    commands.entity(root).insert((walker, PedLegs { left, right }));
+    (root, PedLegs { left, right })
+}
+
+/// Builds one humanoid root (capsule torso, sphere head with a nose marker for
+/// facing, two swinging capsule legs) sharing the cached assets. No colliders.
+fn spawn_pedestrian(
+    commands: &mut Commands,
+    assets: &PedestrianAssets,
+    look: u8,
+    walker: PedWalker,
+    pose: PedPose,
+) {
+    let (root, legs) = spawn_pedestrian_visual(
+        commands,
+        assets,
+        look,
+        pose.position,
+        yaw_rotation(pose.forward),
+        walker.swing,
+    );
+    commands.entity(root).insert((walker, legs, PedLook(look)));
+}
+
+/// Spawns the visual body of a remote pedestrian puppet with no walker state.
+pub(crate) fn spawn_ped_puppet_entity(
+    commands: &mut Commands,
+    assets: &PedestrianAssets,
+    pose: NpcPedPose,
+) -> Entity {
+    let roll = pose.roll.clamp(-1.0, 1.0);
+    let rotation = Quat::from_rotation_y(pose.yaw) * Quat::from_rotation_z(-roll * FRAC_PI_2);
+    let swing = pose.swing.clamp(-1.0, 1.0) * LEG_SWING;
+    let (root, legs) = spawn_pedestrian_visual(
+        commands,
+        assets,
+        pose.look.min(PED_LOOKS - 1),
+        pose.position,
+        rotation,
+        swing,
+    );
+    commands.entity(root).insert((pose, legs));
+    root
 }
 
 /// Broad-phase footprint and knock-back values of one moving player-driven car.
@@ -868,12 +934,8 @@ type PedestrianWalkPedsQuery<'w, 's> = Query<
     (With<Pedestrian>, Without<NpcCar>),
 >;
 /// Leg transforms swung by the walking system.
-type PedestrianLegsQuery<'w, 's> = Query<
-    'w,
-    's,
-    &'static mut Transform,
-    (With<PedLeg>, Without<Pedestrian>, Without<NpcCar>),
->;
+type PedestrianLegsQuery<'w, 's> =
+    Query<'w, 's, &'static mut Transform, (With<PedLeg>, Without<Pedestrian>, Without<NpcCar>)>;
 /// NPC cars that can knock down pedestrians.
 type PedestrianCarsQuery<'w, 's> = Query<
     'w,
@@ -1097,12 +1159,8 @@ mod tests {
             for sx in [-1i8, 1] {
                 for sz in [-1i8, 1] {
                     let c = cg.corners[CornerGraph::corner_index(node, sx, sz)];
-                    let expected = p
-                        + Vec3::new(
-                            sx as f32 * SIDEWALK_CENTER,
-                            0.,
-                            sz as f32 * SIDEWALK_CENTER,
-                        );
+                    let expected =
+                        p + Vec3::new(sx as f32 * SIDEWALK_CENTER, 0., sz as f32 * SIDEWALK_CENTER);
                     assert!((c - expected).length() < 1e-4);
                 }
             }
@@ -1162,8 +1220,7 @@ mod tests {
             .expect("interior node has crossings");
         let (cross_node, axis) = cg.crossing_of(crossing).unwrap();
         let corner = cg.links[crossing].a;
-        let approach = *cg
-            .corner_links[corner]
+        let approach = *cg.corner_links[corner]
             .iter()
             .find(|&&l| l != crossing)
             .unwrap();
@@ -1201,10 +1258,16 @@ mod tests {
             assert!(walker.waiting);
             assert_eq!(walker.link, approach);
             assert_eq!(walker.next, Some(crossing));
-            let flat = Vec2::new(pose.position.x - corner_pos.x, pose.position.z - corner_pos.z);
+            let flat = Vec2::new(
+                pose.position.x - corner_pos.x,
+                pose.position.z - corner_pos.z,
+            );
             assert!(flat.length() < 1e-4);
             assert!((pose.position.y - SIDEWALK_TOP).abs() < 1e-4);
-            assert!(pose.forward.dot(crossing_dir) > 0.999, "waiting walker faces the crossing");
+            assert!(
+                pose.forward.dot(crossing_dir) > 0.999,
+                "waiting walker faces the crossing"
+            );
         }
 
         // Allowed: enters the crossing link and advances at PED_CROSS_SPEED.
@@ -1213,9 +1276,16 @@ mod tests {
         assert_eq!(walker.link, crossing);
         assert_eq!(walker.next, None);
         let expected = PED_CROSS_SPEED * dt;
-        let step = Vec2::new(pose.position.x - corner_pos.x, pose.position.z - corner_pos.z);
+        let step = Vec2::new(
+            pose.position.x - corner_pos.x,
+            pose.position.z - corner_pos.z,
+        );
         assert!((step.length() - expected).abs() < 1e-4);
-        assert!(step.normalize().dot(Vec2::new(pose.forward.x, pose.forward.z)) > 0.999);
+        assert!(
+            step.normalize()
+                .dot(Vec2::new(pose.forward.x, pose.forward.z))
+                > 0.999
+        );
 
         // Once on the crosswalk, a red signal does not stop the walker.
         let before = walker.progress;
@@ -1280,11 +1350,31 @@ mod tests {
                 }
             };
             assert!(car_in_crosswalk(&cg, crossing, center));
-            assert!(car_in_crosswalk(&cg, crossing, center + arm * (along_limit - 0.1)));
-            assert!(car_in_crosswalk(&cg, crossing, center - arm * (along_limit - 0.1)));
-            assert!(!car_in_crosswalk(&cg, crossing, center + arm * (along_limit + 0.1)));
-            assert!(car_in_crosswalk(&cg, crossing, center + across * (across_limit - 0.1)));
-            assert!(!car_in_crosswalk(&cg, crossing, center + across * (across_limit + 0.1)));
+            assert!(car_in_crosswalk(
+                &cg,
+                crossing,
+                center + arm * (along_limit - 0.1)
+            ));
+            assert!(car_in_crosswalk(
+                &cg,
+                crossing,
+                center - arm * (along_limit - 0.1)
+            ));
+            assert!(!car_in_crosswalk(
+                &cg,
+                crossing,
+                center + arm * (along_limit + 0.1)
+            ));
+            assert!(car_in_crosswalk(
+                &cg,
+                crossing,
+                center + across * (across_limit - 0.1)
+            ));
+            assert!(!car_in_crosswalk(
+                &cg,
+                crossing,
+                center + across * (across_limit + 0.1)
+            ));
             // A bus reaches farther: a point clear of a sedan still counts for the bus.
             let bus_reach = along_limit + 0.5;
             assert!(!car_in_crosswalk(&cg, crossing, center + arm * bus_reach));
@@ -1336,7 +1426,11 @@ mod tests {
             .iter()
             .position(|l| l.kind == PedLinkKind::Sidewalk)
             .unwrap();
-        assert!(!car_in_crosswalk(&cg, sidewalk, cg.corners[cg.links[sidewalk].a]));
+        assert!(!car_in_crosswalk(
+            &cg,
+            sidewalk,
+            cg.corners[cg.links[sidewalk].a]
+        ));
 
         // Allowed signal but a car in the crosswalk keeps the walker waiting.
         let crossing = node_crossings[0];
@@ -1358,19 +1452,32 @@ mod tests {
         let corner_pos = cg.corners[corner];
         let dt = 1.0 / 60.0;
         for _ in 0..10 {
-            let pose =
-                advance_walker(&cg, &roads, &mut walker, dt, allowed_t, |l| l == crossing, &mut rng);
+            let pose = advance_walker(
+                &cg,
+                &roads,
+                &mut walker,
+                dt,
+                allowed_t,
+                |l| l == crossing,
+                &mut rng,
+            );
             assert!(walker.waiting, "car in crosswalk blocks the start");
             assert_eq!(walker.link, approach);
             assert_eq!(walker.next, Some(crossing));
-            let flat = Vec2::new(pose.position.x - corner_pos.x, pose.position.z - corner_pos.z);
+            let flat = Vec2::new(
+                pose.position.x - corner_pos.x,
+                pose.position.z - corner_pos.z,
+            );
             assert!(flat.length() < 1e-4);
         }
         let pose = advance_walker(&cg, &roads, &mut walker, dt, allowed_t, |_| false, &mut rng);
         assert!(!walker.waiting, "starts once the crosswalk is clear");
         assert_eq!(walker.link, crossing);
         assert!(walker.progress > 0.0);
-        let flat = Vec2::new(pose.position.x - corner_pos.x, pose.position.z - corner_pos.z);
+        let flat = Vec2::new(
+            pose.position.x - corner_pos.x,
+            pose.position.z - corner_pos.z,
+        );
         assert!((flat.length() - PED_CROSS_SPEED * dt).abs() < 1e-4);
     }
 
@@ -1512,13 +1619,17 @@ mod tests {
                         match road_axis {
                             RoadAxis::X => {
                                 // Stripe centered SIDEWALK_CENTER along X, spanning the road in Z.
-                                assert!(((pose.position.x - p.x).abs() - SIDEWALK_CENTER).abs()
-                                    <= CROSSWALK_WIDTH * 0.5 + 1e-4);
+                                assert!(
+                                    ((pose.position.x - p.x).abs() - SIDEWALK_CENTER).abs()
+                                        <= CROSSWALK_WIDTH * 0.5 + 1e-4
+                                );
                                 assert!((pose.position.z - p.z).abs() <= SIDEWALK_CENTER + 1e-4);
                             }
                             RoadAxis::Z => {
-                                assert!(((pose.position.z - p.z).abs() - SIDEWALK_CENTER).abs()
-                                    <= CROSSWALK_WIDTH * 0.5 + 1e-4);
+                                assert!(
+                                    ((pose.position.z - p.z).abs() - SIDEWALK_CENTER).abs()
+                                        <= CROSSWALK_WIDTH * 0.5 + 1e-4
+                                );
                                 assert!((pose.position.x - p.x).abs() <= SIDEWALK_CENTER + 1e-4);
                             }
                         }
@@ -1564,7 +1675,10 @@ mod tests {
         assert_eq!(spawned.len(), MAX_PEDS, "25 chunks x 12 = 300 cap");
         for (_, pos) in &spawned {
             let d = Vec2::new(pos.x, pos.z).length();
-            assert!(d >= PLAYER_SPAWN_CLEARANCE - 1e-3, "spawn too close to player: {d}");
+            assert!(
+                d >= PLAYER_SPAWN_CLEARANCE - 1e-3,
+                "spawn too close to player: {d}"
+            );
             assert!(pos.y >= ASPHALT_TOP - 1e-4);
             let c = chunk_of(*pos);
             assert!(((-2..=2).contains(&c.x)) && ((-2..=2).contains(&c.y)));

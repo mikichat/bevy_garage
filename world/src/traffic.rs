@@ -12,8 +12,24 @@ use crate::{
     CROSSWALK_WIDTH, LANE_LENGTH, ROAD_HALF_WIDTH, SIDEWALK_CENTER,
 };
 
-/// Upper bound on simultaneously live NPC cars.
+/// Upper bound on simultaneously live NPC cars near one player.
 pub const MAX_NPC: usize = 60;
+/// Population ceilings used by a system. Defaults to the single-player limits;
+/// the headless server simulation raises them for multiple players.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NpcPopulationCaps {
+    pub cars: usize,
+    pub peds: usize,
+}
+
+impl Default for NpcPopulationCaps {
+    fn default() -> Self {
+        Self {
+            cars: MAX_NPC,
+            peds: crate::pedestrian::MAX_PEDS,
+        }
+    }
+}
 /// Loaded directed-lane metres per NPC; the target count scales with loaded lanes.
 const METERS_PER_NPC: f32 = 600.0;
 /// Lanes sampled per frame while measuring how much road is inside the active chunks.
@@ -280,7 +296,12 @@ pub fn should_stop_for_signal(signal: Signal, distance_to_stop: f32, speed: f32)
 
 /// Number of NPCs the loaded lane length asks for, capped at `MAX_NPC`.
 pub fn npc_target(loaded_lane_length: f32) -> usize {
-    ((loaded_lane_length.max(0.0) / METERS_PER_NPC).round() as usize).min(MAX_NPC)
+    npc_target_with_cap(loaded_lane_length, MAX_NPC)
+}
+
+/// Number of NPCs the loaded lane length asks for, capped at `cap`.
+fn npc_target_with_cap(loaded_lane_length: f32, cap: usize) -> usize {
+    ((loaded_lane_length.max(0.0) / METERS_PER_NPC).round() as usize).min(cap)
 }
 
 /// True when every other NPC along-lane coordinate is far enough from
@@ -377,8 +398,7 @@ fn blocking_obstacle_room(
         if lateral.abs() > half_width {
             continue;
         }
-        let room =
-            (along - half_length - obstacle.half_length - PLAYER_STOP_CLEARANCE).max(0.0);
+        let room = (along - half_length - obstacle.half_length - PLAYER_STOP_CLEARANCE).max(0.0);
         nearest = Some(match nearest {
             Some(current) => current.min(room),
             None => room,
@@ -428,8 +448,9 @@ fn turn_obstacle_room(
             if station < start {
                 continue;
             }
-            let room = (station - obstacle.half_length - start - half_length - PLAYER_STOP_CLEARANCE)
-                .max(0.0);
+            let room =
+                (station - obstacle.half_length - start - half_length - PLAYER_STOP_CLEARANCE)
+                    .max(0.0);
             nearest = Some(nearest.map_or(room, |current: f32| current.min(room)));
         }
     }
@@ -462,7 +483,12 @@ fn pedestrian_on_exit_crosswalk(obstacles: &[Obstacle], node: Vec3, out_dir: Vec
 
 /// Arc distance along `curve` where its projection on `out_dir` from `origin`
 /// first reaches `target`. None when the curve never reaches it.
-fn curve_station_at_coord(curve: &TurnCurve, origin: Vec3, out_dir: Vec3, target: f32) -> Option<f32> {
+fn curve_station_at_coord(
+    curve: &TurnCurve,
+    origin: Vec3,
+    out_dir: Vec3,
+    target: f32,
+) -> Option<f32> {
     let coord = |t: f32| flat(curve.point(t) - origin).dot(out_dir);
     if coord(0.0) >= target {
         return Some(0.0);
@@ -732,23 +758,33 @@ impl LaneBuckets {
                 from: snapshot.from,
             };
             match snapshot.turn {
-                None => self.buckets.entry(lane).or_default().push(LaneEntry::OnLane {
-                    index,
-                    progress: snapshot.progress,
-                }),
-                Some(turn) => {
-                    self.buckets.entry(lane).or_default().push(LaneEntry::Leaving {
+                None => self
+                    .buckets
+                    .entry(lane)
+                    .or_default()
+                    .push(LaneEntry::OnLane {
                         index,
-                        distance: turn.distance,
-                    });
+                        progress: snapshot.progress,
+                    }),
+                Some(turn) => {
+                    self.buckets
+                        .entry(lane)
+                        .or_default()
+                        .push(LaneEntry::Leaving {
+                            index,
+                            distance: turn.distance,
+                        });
                     let join = LaneKey {
                         edge: turn.next_edge,
                         from: turn.to,
                     };
-                    self.buckets.entry(join).or_default().push(LaneEntry::Joining {
-                        index,
-                        remaining: turn.curve.length - turn.distance,
-                    });
+                    self.buckets
+                        .entry(join)
+                        .or_default()
+                        .push(LaneEntry::Joining {
+                            index,
+                            remaining: turn.curve.length - turn.distance,
+                        });
                 }
             }
         }
@@ -781,18 +817,12 @@ impl LaneBuckets {
         };
         for &entry in entries {
             match (me.turn, entry) {
-                (None, LaneEntry::OnLane {
-                    index: i,
-                    progress,
-                }) => {
+                (None, LaneEntry::OnLane { index: i, progress }) => {
                     if i != index && progress > me.progress {
                         consider(progress - me.progress, snapshots[i].half_length);
                     }
                 }
-                (None, LaneEntry::Leaving {
-                    index: i,
-                    distance,
-                }) => {
+                (None, LaneEntry::Leaving { index: i, distance }) => {
                     if i != index {
                         consider(
                             (LANE_LENGTH - me.progress) + distance,
@@ -801,10 +831,7 @@ impl LaneBuckets {
                     }
                 }
                 (None, LaneEntry::Joining { .. }) => {}
-                (Some(my_turn), LaneEntry::OnLane {
-                    index: i,
-                    progress,
-                }) => {
+                (Some(my_turn), LaneEntry::OnLane { index: i, progress }) => {
                     if i != index {
                         consider(
                             (my_turn.curve.length - my_turn.distance) + progress,
@@ -812,10 +839,13 @@ impl LaneBuckets {
                         );
                     }
                 }
-                (Some(my_turn), LaneEntry::Joining {
-                    index: i,
-                    remaining,
-                }) => {
+                (
+                    Some(my_turn),
+                    LaneEntry::Joining {
+                        index: i,
+                        remaining,
+                    },
+                ) => {
                     // Another NPC turning into the same exit lane, whether it came from our
                     // lane or another approach, is ahead while it is closer to the lane start.
                     let my_remaining = my_turn.curve.length - my_turn.distance;
@@ -843,10 +873,9 @@ impl LaneBuckets {
         entries
             .iter()
             .filter_map(|entry| match *entry {
-                LaneEntry::OnLane {
-                    index: i,
-                    progress,
-                } if i != index => Some((progress, snapshots[i].half_length)),
+                LaneEntry::OnLane { index: i, progress } if i != index => {
+                    Some((progress, snapshots[i].half_length))
+                }
                 LaneEntry::Joining {
                     index: i,
                     remaining,
@@ -957,10 +986,12 @@ pub fn traffic_spawn_system(
     npcs: Query<(Entity, &NpcCar, &Transform, Option<&VehicleKind>), With<NpcCar>>,
     player: Query<&Transform, (With<Player>, Without<NpcCar>)>,
     models: Option<Res<VehicleModels>>,
+    caps: Option<Res<NpcPopulationCaps>>,
     mut cache: Local<Option<LoadedLaneCache>>,
     mut rng: Local<Option<StdRng>>,
     mut scratch: Local<TrafficSpawnScratch>,
 ) {
+    let caps = caps.as_deref().copied().unwrap_or_default();
     let rng = rng.get_or_insert_with(|| StdRng::seed_from_u64(SPAWN_SEED));
 
     // Reuse the occupancy buffer across frames instead of allocating per frame.
@@ -976,7 +1007,7 @@ pub fn traffic_spawn_system(
         let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
         LaneOccupancy::push_for_car(&graph, car, kind.dims().half_length(), occupancy);
     }
-    if alive >= MAX_NPC {
+    if alive >= caps.cars {
         return;
     }
 
@@ -992,17 +1023,20 @@ pub fn traffic_spawn_system(
     let Some(cache) = cache.as_ref() else {
         return;
     };
-    let target = npc_target(cache.length);
+    let target = npc_target_with_cap(cache.length, caps.cars);
     if alive >= target || cache.lanes.is_empty() {
         return;
     }
 
-    let player_pose = player.single().ok().map(|tf| {
-        (
-            tf.translation,
-            flat(tf.rotation * Vec3::Z).normalize_or_zero(),
-        )
-    });
+    let player_poses: Vec<(Vec3, Vec3)> = player
+        .iter()
+        .map(|tf| {
+            (
+                tf.translation,
+                flat(tf.rotation * Vec3::Z).normalize_or_zero(),
+            )
+        })
+        .collect();
 
     let Some(models) = models.as_deref() else {
         return;
@@ -1024,10 +1058,10 @@ pub fn traffic_spawn_system(
         if !active.0.contains(&chunk_of(ground)) {
             continue;
         }
-        if let Some((player_pos, player_forward)) = player_pose {
-            if spawn_point_blocked_by_player(player_pos, player_forward, ground) {
-                continue;
-            }
+        if player_poses.iter().any(|&(player_pos, player_forward)| {
+            spawn_point_blocked_by_player(player_pos, player_forward, ground)
+        }) {
+            continue;
         }
         let clear = spawn_position_clear(
             progress,
@@ -1075,7 +1109,7 @@ pub fn traffic_spawn_system(
 
 /// Builds the kinematic car body of `kind` (visual children via the shared
 /// `VehicleModels` resource) and its collider matching the body dimensions.
-fn spawn_npc_car(
+pub(crate) fn spawn_npc_car(
     commands: &mut Commands,
     models: &VehicleModels,
     kind: VehicleKind,
@@ -1154,31 +1188,31 @@ pub fn traffic_drive_system(
     let obstacle_list = &mut scratch.obstacles;
     obstacle_list.clear();
     obstacle_list.extend(obstacles.iter().map(|(tf, kind, car, walker)| {
-            let is_person = kind.is_none() && car.is_none();
-            let half_length = if let Some(kind) = kind {
-                kind.dims().half_length()
-            } else if is_person {
-                PERSON_HALF_LENGTH
-            } else {
-                DEFAULT_CAR_HALF_LENGTH
-            };
-            let crossing_link_center = walker.and_then(|walker| {
-                let cg = crosswalk_graph?;
-                let link = cg.links.get(walker.link)?;
-                match link.kind {
-                    PedLinkKind::Crossing { .. } => {
-                        Some((cg.corners[link.a] + cg.corners[link.b]) * 0.5)
-                    }
-                    PedLinkKind::Sidewalk => None,
+        let is_person = kind.is_none() && car.is_none();
+        let half_length = if let Some(kind) = kind {
+            kind.dims().half_length()
+        } else if is_person {
+            PERSON_HALF_LENGTH
+        } else {
+            DEFAULT_CAR_HALF_LENGTH
+        };
+        let crossing_link_center = walker.and_then(|walker| {
+            let cg = crosswalk_graph?;
+            let link = cg.links.get(walker.link)?;
+            match link.kind {
+                PedLinkKind::Crossing { .. } => {
+                    Some((cg.corners[link.a] + cg.corners[link.b]) * 0.5)
                 }
-            });
-            Obstacle {
-                pos: tf.translation,
-                half_length,
-                is_person,
-                crossing_link_center,
+                PedLinkKind::Sidewalk => None,
             }
-        }));
+        });
+        Obstacle {
+            pos: tf.translation,
+            half_length,
+            is_person,
+            crossing_link_center,
+        }
+    }));
 
     // Reused per-frame snapshot buffer and its entity -> index lookup (no O(N)
     // position search per car).
@@ -1242,8 +1276,9 @@ pub fn traffic_drive_system(
             // a car still on its first stretch, or another NPC still turning into it.
             if dist_to_stop > 0.0 {
                 if let Some(next_edge) = car.next_edge {
-                    if let Some((p, other_half)) =
-                        scratch.lane_buckets.nearest_entering_lane(snapshots, index, next_edge, to)
+                    if let Some((p, other_half)) = scratch
+                        .lane_buckets
+                        .nearest_entering_lane(snapshots, index, next_edge, to)
                     {
                         if p < my_half_length + other_half + MIN_FOLLOW_GAP {
                             target_speed = target_speed.min(speed_limit_for_distance(dist_to_stop));
@@ -1766,8 +1801,7 @@ mod tests {
         // A parked car 9 m ahead and an on-foot player 6 m ahead: the nearer wins,
         // and both bodies' half lengths are subtracted from the centre distance.
         let room_near = (6.0 - half - PERSON_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
-        let room_far =
-            (9.0 - half - DEFAULT_CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
+        let room_far = (9.0 - half - DEFAULT_CAR_HALF_LENGTH - PLAYER_STOP_CLEARANCE).max(0.0);
         let obstacles = [
             Obstacle {
                 pos: car + Vec3::new(0.0, 0.0, 9.0),
@@ -1978,32 +2012,28 @@ mod tests {
 
         // A short 10 m corridor misses the crosswalk from the start of the turn,
         // while the longer obstacle look-ahead sees it immediately.
-        assert!(
-            turn_obstacle_room(
-                &curve,
-                0.0,
-                &ped_obstacle,
-                PLAYER_BLOCK_DISTANCE,
-                half,
-                corridor
-            )
-            .is_none()
-        );
+        assert!(turn_obstacle_room(
+            &curve,
+            0.0,
+            &ped_obstacle,
+            PLAYER_BLOCK_DISTANCE,
+            half,
+            corridor
+        )
+        .is_none());
         let lookahead = obstacle_lookahead(kind.cruise_range().0);
         assert!(lookahead >= crate::SIDEWALK_CENTER);
         let early_room = turn_obstacle_room(&curve, 0.0, &ped_obstacle, lookahead, half, corridor)
             .expect("long look-ahead must see the crosswalk from the turn start");
-        let early_expected =
-            (station - PERSON_HALF_LENGTH - half - PLAYER_STOP_CLEARANCE).max(0.0);
+        let early_expected = (station - PERSON_HALF_LENGTH - half - PLAYER_STOP_CLEARANCE).max(0.0);
         assert!(
             (early_room - early_expected).abs() <= TURN_CORRIDOR_STEP,
             "early_room={early_room} expected={early_expected}"
         );
 
         let approach = (station - 6.0).max(0.0);
-        let room =
-            turn_obstacle_room(&curve, approach, &ped_obstacle, lookahead, half, corridor)
-                .expect("turning car must see the pedestrian on the crosswalk ahead");
+        let room = turn_obstacle_room(&curve, approach, &ped_obstacle, lookahead, half, corridor)
+            .expect("turning car must see the pedestrian on the crosswalk ahead");
         let expected =
             (station - PERSON_HALF_LENGTH - approach - half - PLAYER_STOP_CLEARANCE).max(0.0);
         assert!(
@@ -2037,7 +2067,8 @@ mod tests {
             crossing_link_center: None,
         }];
         assert!(
-            turn_obstacle_room(&curve, approach, &off_obstacle, lookahead, half, corridor).is_none()
+            turn_obstacle_room(&curve, approach, &off_obstacle, lookahead, half, corridor)
+                .is_none()
         );
         assert!(turn_obstacle_room(&curve, approach, &[], lookahead, half, corridor).is_none());
     }
@@ -2121,7 +2152,8 @@ mod tests {
         // The curve corridor samples every TURN_CORRIDOR_STEP metres, so the
         // estimated clearance can be off by up to one step.
         assert!(
-            bumper <= station - PERSON_HALF_LENGTH - PLAYER_STOP_CLEARANCE + TURN_CORRIDOR_STEP + 1e-3,
+            bumper
+                <= station - PERSON_HALF_LENGTH - PLAYER_STOP_CLEARANCE + TURN_CORRIDOR_STEP + 1e-3,
             "bumper={bumper} station={station}"
         );
         assert!(distance < station - half);
@@ -2134,8 +2166,7 @@ mod tests {
         let edge = g.node_edges[node][0];
         let from = g.other(edge, node);
         let in_dir = lane_dir(&g, edge, from);
-        let next_edge = g
-            .node_edges[node]
+        let next_edge = g.node_edges[node]
             .iter()
             .copied()
             .find(|&e| e != edge && in_dir.dot(lane_dir(&g, e, node)).abs() < 0.5)
@@ -2162,8 +2193,8 @@ mod tests {
         let mut finished_at = None;
         for _ in 0..1200 {
             let on_link = time < crossing_duration;
-            let ped_pos = crosswalk_center
-                + right * (crate::SIDEWALK_CENTER - crate::PED_CROSS_SPEED * time);
+            let ped_pos =
+                crosswalk_center + right * (crate::SIDEWALK_CENTER - crate::PED_CROSS_SPEED * time);
             let ped_obstacle = [Obstacle {
                 pos: ped_pos,
                 half_length: PERSON_HALF_LENGTH,
@@ -2178,14 +2209,8 @@ mod tests {
             let fwd = curve.tangent(t);
             let straight_room =
                 blocking_obstacle_room(pos, fwd, &ped_obstacle, lookahead, half, corridor);
-            let curve_room = turn_obstacle_room(
-                &curve,
-                distance,
-                &ped_obstacle,
-                lookahead,
-                half,
-                corridor,
-            );
+            let curve_room =
+                turn_obstacle_room(&curve, distance, &ped_obstacle, lookahead, half, corridor);
             let room = match (straight_room, curve_room) {
                 (Some(straight), Some(curve)) => Some(straight.min(curve)),
                 (straight, curve) => straight.or(curve),
@@ -2273,14 +2298,9 @@ mod tests {
             let mut target_speed = cruise;
             let mut stop_cap = f32::INFINITY;
             let mut obstacle_limit = f32::INFINITY;
-            if let Some(room) = blocking_obstacle_room(
-                car_pos,
-                dir,
-                &ped_obstacle,
-                lookahead,
-                half,
-                corridor,
-            ) {
+            if let Some(room) =
+                blocking_obstacle_room(car_pos, dir, &ped_obstacle, lookahead, half, corridor)
+            {
                 obstacle_limit = obstacle_speed_limit(room);
                 target_speed = target_speed.min(obstacle_limit);
                 stop_cap = stop_cap.min(progress + room);
