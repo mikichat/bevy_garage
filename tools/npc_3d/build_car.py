@@ -661,11 +661,14 @@ def build_car(args, report):
     rgb_r_n, msk_r_in, ref_r = norm_photo(rgb_r, msk_r, EDGE_TRIM)
     tf = photo_table(msk_f, "front", kind, H)
     tr = photo_table(msk_r, "rear", kind, H)
+    # 덮개 다각형 밑 사진 색은 주변 도색으로 바꾼다 (차체 텍스처에 유리·등화·트림 색이 번지지 않게). 덮개 쪽은 원래 사진을 쓴다
+    decals, plates = car_decals.load_decals(args.regions or REGION_FILE, kind)
+    polys = {v: [d["pts"] for d in decals if d["view"] == v] for v in ("front", "side", "rear")}
     # 유리·등화 색 규칙은 텍스처 샘플에만 쓴다 (바퀴 원판은 원래 사진 색을 쓴다)
     photos = {
-        "side": (stylize(rgb_s_n), msk_s_in, y0, ground, amap),
-        "front": (stylize(rgb_f_n, HEAD_BOX[kind]), msk_f_in, np.asarray(tf["ys"], float), np.asarray(tf["rows"], float), tuple(tf["cols"])),
-        "rear": (stylize(rgb_r_n), msk_r_in, np.asarray(tr["ys"], float), np.asarray(tr["rows"], float), tuple(tr["cols"])),
+        "side": (stylize(car_decals.paint_fill(rgb_s_n, polys["side"])), msk_s_in, y0, ground, amap),
+        "front": (stylize(car_decals.paint_fill(rgb_f_n, polys["front"]), HEAD_BOX[kind]), msk_f_in, np.asarray(tf["ys"], float), np.asarray(tf["rows"], float), tuple(tf["cols"])),
+        "rear": (stylize(car_decals.paint_fill(rgb_r_n, polys["rear"])), msk_r_in, np.asarray(tr["ys"], float), np.asarray(tr["rows"], float), tuple(tr["cols"])),
     }
     # 앞 등 상자를 사진 좌표에서 3D (x, y)로 옮긴다 (shade와 같은 대응: 열 -> x, 행 -> y)
     fxl_, fxr_ = tf["cols"]
@@ -676,7 +679,6 @@ def build_car(args, report):
         ya = row_to_y(hy0, tf["rows"], tf["ys"])
         yb = row_to_y(hy1, tf["rows"], tf["ys"])
         head3d.append((min(xa, xb), max(xa, xb), min(ya, yb), max(ya, yb)))
-    decals, plates = car_decals.load_decals(args.regions or REGION_FILE, kind)
     atlas = bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase)
     nst = n_st
     verts = [grid.reshape(-1, 3)]
@@ -762,6 +764,12 @@ def build_car(args, report):
     decal_geo, hit = car_decals.project_decals(
         decals, views, shapes, lambda view, c, r: car_decals.decal_uv(dlayout, DW, DH, view, c, r), tri_pos, tri_nrm)
     atlas = car_decals.fill_under(atlas, tri_uvv[hit])
+    # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
+    body_rows = np.zeros(atlas.shape[:2], dtype=bool)
+    body_rows[: int(round(BODY_V * atlas.shape[0]))] = True
+    atlas = car_decals.soften_dark(atlas, body_rows)
+    dpos = np.concatenate([v[0] for v in decal_geo.values()]) if decal_geo else np.zeros((0, 3, 3))
+    report["paint_visible_pct"] = car_decals.paint_ratio(decals, views, shapes, tri_pos, dpos)
     buf = io.BytesIO()
     Image.fromarray((atlas * 255 + 0.5).astype(np.uint8), "RGB").save(buf, format="JPEG", quality=92, subsampling=0)
     atlas_jpeg = buf.getvalue()
