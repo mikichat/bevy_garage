@@ -1,4 +1,5 @@
 // 오픈월드 멀티플레이 클라이언트: 서버 접속, 내 상태 전송, 다른 플레이어 표시
+mod npcs;
 mod remote;
 
 use bevy::prelude::*;
@@ -8,7 +9,8 @@ use bevy_garage_net::{
     PROTOCOL_ID, RELIABLE, TICK_HZ, UNRELIABLE,
 };
 use bevy_garage_world::{
-    FootCharacter, RoadGraph, SignalClockOffset, VehicleColor, VehicleKind, VehicleModels, LANE_LENGTH,
+    FootCharacter, NpcAuthority, RoadGraph, SignalClockOffset, VehicleColor, VehicleKind,
+    VehicleModels, LANE_LENGTH,
 };
 use bevy_rapier3d::prelude::Velocity;
 use renet::RenetClient;
@@ -44,14 +46,20 @@ impl Plugin for NetClientPlugin {
         .init_resource::<ClockSync>()
         .init_resource::<RemotePlayers>()
         .init_resource::<SignalClockOffset>()
+        .init_resource::<NpcAuthority>()
+        .init_resource::<npcs::ServerNpcs>()
+        .init_resource::<npcs::NpcPuppetSpawner>()
         .add_systems(Startup, net_start_system)
         .add_systems(
             Update,
             (
+                npcs::hijack_npc_system,
                 net_transport_system,
                 net_message_system,
                 net_send_state_system,
                 interpolate_remote_players_system,
+                npcs::interpolate_server_npcs_system,
+                npcs::expire_server_npcs_system,
             )
                 .chain(),
         )
@@ -161,6 +169,8 @@ fn net_transport_system(
     mut clock: ResMut<SignalClockOffset>,
     mut inbox: ResMut<NetInbox>,
     mut remotes: ResMut<RemotePlayers>,
+    mut authority: ResMut<NpcAuthority>,
+    mut server_npcs: ResMut<npcs::ServerNpcs>,
 ) {
     let Some(connection) = connection_res.as_deref_mut() else {
         return;
@@ -185,6 +195,8 @@ fn net_transport_system(
             &mut clock_sync,
             &mut clock,
             &mut remotes,
+            &mut authority,
+            &mut server_npcs,
         );
         return;
     }
@@ -215,6 +227,8 @@ fn net_transport_system(
             &mut clock_sync,
             &mut clock,
             &mut remotes,
+            &mut authority,
+            &mut server_npcs,
         );
     }
 }
@@ -232,6 +246,8 @@ fn cleanup_disconnected(
     clock_sync: &mut ClockSync,
     clock: &mut SignalClockOffset,
     remotes: &mut RemotePlayers,
+    authority: &mut NpcAuthority,
+    server_npcs: &mut npcs::ServerNpcs,
 ) {
     session.connected = false;
     session.hello_sent = false;
@@ -246,6 +262,7 @@ fn cleanup_disconnected(
     for (_, entry) in remotes.map.drain() {
         despawn_remote(commands, entry.entity);
     }
+    npcs::on_disconnect(commands, authority, server_npcs);
     commands.remove_resource::<NetConnection>();
 }
 
@@ -266,6 +283,7 @@ fn net_message_system(
     mut materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut cars: OffsetCarQuery,
     feet: Query<(), (With<FootCharacter>, With<Player>)>,
+    mut npc_state: npcs::NpcWelcomeContext,
 ) {
     if !session.connected {
         inbox.0.clear();
@@ -286,6 +304,12 @@ fn net_message_system(
                 }
                 let offset = clock_sync.observe(world_time, time.elapsed_secs_f64());
                 clock.0 = offset;
+                npcs::on_welcome(
+                    &mut commands,
+                    &mut npc_state.authority,
+                    &mut npc_state.server_npcs,
+                    npc_state.local_npcs.iter(),
+                );
                 if !session.slot_applied && session.pending_slot.is_none() {
                     if slot == 0 {
                         session.slot_applied = true;
@@ -295,7 +319,26 @@ fn net_message_system(
                 }
             }
             ServerMessage::Joined { .. } => {}
-            ServerMessage::Npcs { .. } | ServerMessage::NpcRemoved { .. } => {}
+            ServerMessage::Npcs {
+                world_time,
+                cars,
+                peds,
+            } => {
+                if *npc_state.authority == NpcAuthority::Remote {
+                    npc_state.server_npcs.apply_message(
+                        &mut commands,
+                        world_time,
+                        &cars,
+                        &peds,
+                        time.elapsed_secs_f64(),
+                    );
+                }
+            }
+            ServerMessage::NpcRemoved { id } => {
+                if *npc_state.authority == NpcAuthority::Remote {
+                    npc_state.server_npcs.remove_and_tombstone(&mut commands, id);
+                }
+            }
             ServerMessage::Left { id } => {
                 if let Some(entry) = remotes.map.remove(&id) {
                     despawn_remote(&mut commands, entry.entity);
@@ -775,6 +818,8 @@ mod tests {
             .init_resource::<ClockSync>()
             .init_resource::<SignalClockOffset>()
             .init_resource::<RemotePlayers>()
+            .init_resource::<NpcAuthority>()
+            .init_resource::<npcs::ServerNpcs>()
             .add_systems(
                 Update,
                 (net_message_system, interpolate_remote_players_system).chain(),
@@ -1062,6 +1107,8 @@ mod tests {
             .insert_resource(ClockSync::default())
             .insert_resource(SignalClockOffset::default())
             .insert_resource(RemotePlayers::default())
+            .insert_resource(NpcAuthority::default())
+            .init_resource::<npcs::ServerNpcs>()
             .insert_resource(CarRes {
                 car_scene: Some(Handle::default()),
                 wheel_scene: Some(Handle::default()),
@@ -1410,6 +1457,8 @@ mod tests {
             .insert_resource(ClockSync::default())
             .insert_resource(SignalClockOffset::default())
             .insert_resource(RemotePlayers::default())
+            .insert_resource(NpcAuthority::default())
+            .init_resource::<npcs::ServerNpcs>()
             .insert_resource(CarRes {
                 car_scene: Some(Handle::default()),
                 wheel_scene: Some(Handle::default()),
