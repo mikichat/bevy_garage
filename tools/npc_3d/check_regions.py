@@ -313,12 +313,13 @@ def check_view(kind, view, data, errors, warnings):
             ("taillight_r", "car_light_rear"),
             ("signal_l", "car_signal_l"),
             ("signal_r", "car_signal_r"),
-            ("plate", "car_trim"),
         ]
         for nm, mt in need:
             found = [1 for _, n, m, _ in parsed if n == nm and m == mt]
             if not found:
                 errors.append(f"{tag}: missing required region {nm} ({mt})")
+        if not any(n == "plate" for _, n, _, _ in parsed):
+            warnings.append(f"{tag}: no plate region (번호판이 사진에 보이지 않으면 생략)")
         if len([1 for _, n, m, _ in parsed if n == "mirror" and m == "car_trim"]) < 2:
             errors.append(f"{tag}: expected two mirror (car_trim) regions")
     else:  # side
