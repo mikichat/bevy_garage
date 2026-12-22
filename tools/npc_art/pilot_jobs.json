@@ -1,0 +1,184 @@
+{
+  "meta": {
+    "purpose": "Pilot generations: verify quality, timing, VRAM and compare front/back consistency method.",
+    "model": "z-image-turbo-fp8-e5m2.safetensors",
+    "defaults": {
+      "steps": 8,
+      "cfg": 1,
+      "sampler": "res_multistep",
+      "scheduler": "simple",
+      "shift": 3
+    }
+  },
+  "jobs": [
+    {
+      "id": "pilot_look0_sheet",
+      "workflow": "txt2img",
+      "group": "pilot_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20261222,
+      "prompt": "One wide studio photograph showing two full-body views of the exact same fictional ordinary person standing side by side at identical scale on a seamless uniform light neutral gray backdrop: the LEFT figure is a FRONT view facing the camera directly, and the RIGHT figure is a BACK view facing directly away from the camera, showing the back of her head and the back of her sweater, jeans, and shoes. The person is a fictional ordinary 27-year-old Korean woman with an average build, shoulder-length straight black hair tucked behind one ear, calm neutral expression, natural minimal makeup, wearing a mustard-yellow long-sleeve crewneck sweater, straight-leg navy blue jeans, and dark brown lace-up sneakers. In both views she stands upright in a relaxed A-pose: feet shoulder-width apart and slightly apart, legs slightly apart, both arms straight and held about 35 degrees away from her torso, hands open and relaxed, fingers naturally separated. Entire body from the top of the head to the soles of her shoes completely inside the frame in both views, with generous empty space above the head and below the shoes; the two figures do not overlap and neither is cropped. Same face, same hairstyle, same sweater, same jeans, same shoes in both views. Telephoto 85mm studio photograph, minimal perspective distortion, photorealistic, natural skin and fabric texture. Flat soft diffused even lighting, very soft minimal contact shadow under the shoes, seamless flat light neutral gray background with no horizon line, no props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/pilot_look0_sheet.png",
+      "notes": "Experiment A v1: front+back turnaround in one wide frame (left=front, right=back)."
+    },
+    {
+      "id": "pilot_sedan_side",
+      "workflow": "txt2img",
+      "group": "pilot_car",
+      "width": 1344,
+      "height": 768,
+      "seed": 20261222,
+      "prompt": "Photorealistic studio photograph of a generic modern four-door family sedan viewed from a perfectly straight-on left side profile, facing to the right. Compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, long low hood, gently sloping roofline into a short trunk, four silver alloy wheels, black window trim, clear headlights, red taillights. The entire vehicle is centered and fully inside the frame with generous margins, both bumpers and all tires completely visible, no cropping. Perfectly perpendicular orthographic-like side view, no perspective, camera level with the middle of the car. Seamless uniform light neutral gray studio backdrop (#c4c4c4) with no horizon line, soft even diffused studio lighting, very soft minimal shadow directly under the tires. 85mm telephoto lens, sharp focus, realistic automotive photography. Completely debadged: no brand logo, no emblem, no lettering, no text, no license plate, no watermark.",
+      "output": "raw/vehicles/pilot_sedan_side.png",
+      "notes": "Pilot vehicle side profile v1."
+    },
+    {
+      "id": "pilot_look0_sheet_v2",
+      "workflow": "txt2img",
+      "group": "pilot_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20261222,
+      "prompt": "Studio character turnaround photograph: two full-body views of the exact same fictional ordinary person standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of her head, the back of her sweater, the back pockets of her jeans, and the heels of her shoes. The person is a fictional ordinary 27-year-old Korean woman with an average build, shoulder-length straight black hair tucked behind one ear, calm neutral expression, natural minimal makeup, wearing a mustard-yellow long-sleeve crewneck sweater, straight-leg navy blue jeans, and dark brown lace-up sneakers. Both figures stand upright in a wide relaxed A-pose: legs straight and spread about shoulder-width apart with a clear empty gap between the legs and between the shoes, feet about 30 cm apart, both arms straight and held diagonally outward at about 40 degrees from the torso, elbows locked and hands clearly away from the hips, creating large clear triangular gaps between the arms and the torso; hands open and relaxed, fingers slightly separated. Same face, same hairstyle, same sweater, same jeans, same shoes in both views. Entire body from top of head to soles of shoes completely inside the frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. Background: completely flat uniform light neutral gray studio backdrop filling the entire frame edge to edge, perfectly even exposure, no gradient, no vignette, no floor line, no horizon, no wall-floor seam. Soft flat even lighting, only a tiny faint contact shadow directly under the shoes. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. No props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/pilot_look0_sheet_v2.png",
+      "notes": "Experiment A v2: stronger 40-degree A-pose and flat gray backdrop wording."
+    },
+    {
+      "id": "pilot_look0_front_v1",
+      "workflow": "txt2img",
+      "group": "pilot_person",
+      "width": 768,
+      "height": 1152,
+      "seed": 20261223,
+      "prompt": "Photorealistic full-body studio photograph of a fictional ordinary 27-year-old Korean woman with an average build, shoulder-length straight black hair tucked behind one ear, calm neutral expression, natural minimal makeup, wearing a mustard-yellow long-sleeve crewneck sweater, straight-leg navy blue jeans, and dark brown lace-up sneakers. She stands upright facing the camera directly in a wide relaxed A-pose: legs straight and spread about shoulder-width apart with a clear empty gap between the legs and between the shoes, feet about 30 cm apart; both arms straight and held diagonally outward at about 40 degrees from her torso, elbows locked, hands clearly away from her hips, creating large clear triangular gaps between her arms and her body; palms facing forward, fingers relaxed and slightly apart. Calm neutral expression, natural minimal makeup, looking straight into the camera. Entire body from top of head to soles of shoes completely inside the frame, generous empty margins above the head and below the shoes, no cropping. Background: completely flat uniform light neutral gray studio backdrop filling the entire frame edge to edge, perfectly even exposure, no gradient, no vignette, no floor line, no horizon, no wall-floor seam. Soft flat even lighting, only a tiny faint contact shadow directly under the shoes. 85mm telephoto studio lens, minimal perspective distortion, photorealistic photograph, natural skin texture. No props, no text, no watermark, no logos.",
+      "output": "raw/people/pilot_look0_front_v1.png",
+      "notes": "Experiment B step 1: single front view for img2img back comparison."
+    },
+    {
+      "id": "pilot_look0_back_i2i_d060",
+      "workflow": "img2img",
+      "group": "pilot_person",
+      "width": 768,
+      "height": 1152,
+      "seed": 20261223,
+      "denoise": 0.6,
+      "source": "raw/people/pilot_look0_front_v1.png",
+      "prompt": "Photorealistic full-body studio photograph of the exact same fictional ordinary 27-year-old Korean woman seen from directly behind, facing directly away from the camera. Show the back of her head with shoulder-length straight black hair, the back of her mustard-yellow long-sleeve crewneck sweater, the back pockets and seams of her straight-leg navy blue jeans, and the heels of her dark brown lace-up sneakers. Same average build, same hairstyle, same clothes, same shoes. She stands upright in the same wide relaxed A-pose: legs straight and spread about shoulder-width apart with a clear empty gap between the legs and shoes, both arms straight and held diagonally outward at about 40 degrees from her torso, elbows locked, hands clearly away from her hips, large clear triangular gaps between the arms and torso, palms facing backward, fingers relaxed and slightly apart. Entire body from top of head to soles of shoes completely inside the frame, generous empty margins above the head and below the shoes, no cropping. Background: completely flat uniform light neutral gray studio backdrop filling the entire frame edge to edge, perfectly even exposure, no gradient, no vignette, no floor line, no horizon, no wall-floor seam. Soft flat even lighting, only a tiny faint contact shadow directly under the shoes. 85mm telephoto studio lens, minimal perspective distortion, photorealistic photograph, natural skin and fabric texture. No props, no text, no watermark, no logos.",
+      "output": "raw/people/pilot_look0_back_i2i_d060.png",
+      "notes": "Experiment B step 2: img2img back from single front, denoise 0.60."
+    },
+    {
+      "id": "pilot_sedan_side_v2",
+      "workflow": "txt2img",
+      "group": "pilot_car",
+      "width": 1344,
+      "height": 768,
+      "seed": 20261222,
+      "prompt": "Photorealistic studio photograph of a generic modern four-door family sedan viewed from a perfectly straight-on left side profile, facing to the right. Compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, long low hood, gently sloping roofline into a short trunk, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights. The entire vehicle is centered and fully inside the frame with generous margins, both bumpers and all tires completely visible, no cropping. Perfectly perpendicular orthographic-like side view, no perspective, camera level with the middle of the car. Background: completely flat uniform light neutral gray studio backdrop filling the entire frame edge to edge, perfectly even exposure, no gradient, no vignette, no floor line, no horizon, no wall-floor seam. Soft flat even studio lighting, only a very faint minimal contact shadow directly under the tires. 85mm telephoto lens, sharp focus, realistic automotive photography. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "raw/vehicles/pilot_sedan_side_v2.png",
+      "notes": "Pilot vehicle side profile v2: blank center caps, flat gray backdrop wording."
+    },
+    {
+      "id": "pilot_look0_sheet_v3",
+      "workflow": "txt2img",
+      "group": "pilot_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20261222,
+      "prompt": "Studio character turnaround photograph: two full-body views of the exact same fictional ordinary person standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of her head, the back of her sweater, the back pockets of her jeans, and the heels of her shoes. The person is a fictional ordinary 27-year-old Korean woman with an average build, chin-length straight black hair in a neat bob ending at the jawline, calm neutral expression, natural minimal makeup, wearing a mustard-yellow long-sleeve crewneck sweater, straight-leg navy blue jeans, and dark brown lace-up sneakers. Both figures stand upright in a wide relaxed A-pose with a wide stance: legs straight and clearly spread apart with feet planted wide, about shoulder-width apart, a clear empty gap visible between the thighs, knees, calves, ankles and shoes, the shoes do not touch; both arms straight and held diagonally outward at about 40 degrees from the torso, elbows locked and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; hands open and relaxed, fingers slightly separated. Same face, same bob haircut, same sweater, same jeans, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. Background: completely flat uniform light neutral gray studio backdrop filling the entire frame edge to edge, perfectly even exposure, no gradient, no vignette, no floor line, no horizon, no wall-floor seam. Soft flat even lighting, only a tiny faint contact shadow directly under the shoes. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. No props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/pilot_look0_sheet_v3.png",
+      "notes": "Experiment A v3: stronger wide leg stance, chin-length bob to reduce hair-length mismatch."
+    },
+    {
+      "id": "pilot_look0_back_i2i_d085",
+      "workflow": "img2img",
+      "group": "pilot_person",
+      "width": 768,
+      "height": 1152,
+      "seed": 20261223,
+      "denoise": 0.85,
+      "source": "raw/people/pilot_look0_front_v1.png",
+      "prompt": "Photorealistic full-body studio photograph of the exact same fictional ordinary 27-year-old Korean woman seen from directly behind, facing directly away from the camera. Show the back of her head with shoulder-length straight black hair, the back of her mustard-yellow long-sleeve crewneck sweater, the back pockets and seams of her straight-leg navy blue jeans, and the heels of her dark brown lace-up sneakers. Same average build, same hairstyle, same clothes, same shoes. She stands upright in the same wide relaxed A-pose: legs straight and spread about shoulder-width apart with a clear empty gap between the legs and shoes, both arms straight and held diagonally outward at about 40 degrees from her torso, elbows locked, hands clearly away from her hips, large clear triangular gaps between the arms and torso, palms facing backward, fingers relaxed and slightly apart. Entire body from top of head to soles of shoes completely inside the frame, generous empty margins above the head and below the shoes, no cropping. Background: completely flat uniform light neutral gray studio backdrop filling the entire frame edge to edge, perfectly even exposure, no gradient, no vignette, no floor line, no horizon, no wall-floor seam. Soft flat even lighting, only a tiny faint contact shadow directly under the shoes. 85mm telephoto studio lens, minimal perspective distortion, photorealistic photograph, natural skin and fabric texture. No props, no text, no watermark, no logos.",
+      "output": "raw/people/pilot_look0_back_i2i_d085.png",
+      "notes": "Experiment B step 2: img2img back from single front, denoise 0.85."
+    },
+    {
+      "id": "pilot_sedan_front_v1",
+      "workflow": "txt2img",
+      "group": "pilot_car",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20261224,
+      "prompt": "Photorealistic studio photograph of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on front view at headlight height, centered symmetrically. Wide hood, slim clear headlights, narrow black grille with horizontal slats, lower front bumper with a blank smooth empty center section and no license plate, windshield with subtle reflections. The entire vehicle is centered and fully inside the frame with generous margins on both sides, all corners and front tires visible, no cropping. Camera perfectly level and perpendicular, no perspective distortion, symmetrical composition. Background: completely flat uniform light neutral gray studio backdrop filling the entire frame edge to edge, perfectly even exposure, no gradient, no vignette, no floor line, no horizon, no wall-floor seam. Soft flat even studio lighting, only a very faint minimal contact shadow directly under the tires. 85mm telephoto lens, sharp focus, realistic automotive photography. Completely debadged and brand-free: no brand logo, no emblem, no hood ornament, no badges, no lettering, no text, no license plate, no watermark, clean empty front bumper and blank grille center.",
+      "output": "raw/vehicles/pilot_sedan_front_v1.png",
+      "notes": "Pilot vehicle front view: debadged pearl-white sedan."
+    },
+    {
+      "id": "pilot_sedan_rear_v1",
+      "workflow": "txt2img",
+      "group": "pilot_car",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20261224,
+      "prompt": "Photorealistic studio photograph of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on rear view at mid-body height, centered symmetrically. Short trunk lid, red horizontal taillights on both sides, large rear windshield with subtle reflections, blank smooth rear bumper with a completely clean empty surface and no license plate or plate recess, rear tires visible at the bottom, subtle black lower bumper trim. The entire vehicle is centered and fully inside the frame with generous margins on both sides, all corners and tires visible, no cropping. Camera perfectly level and perpendicular, no perspective distortion, symmetrical composition. Background: completely flat uniform light neutral gray studio backdrop filling the entire frame edge to edge, perfectly even exposure, no gradient, no vignette, no floor line, no horizon, no wall-floor seam. Soft flat even studio lighting, only a very faint minimal contact shadow directly under the tires. 85mm telephoto lens, sharp focus, realistic automotive photography. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, blank smooth trunk lid and bumper.",
+      "output": "raw/vehicles/pilot_sedan_rear_v1.png",
+      "notes": "Pilot vehicle rear view: debadged pearl-white sedan."
+    },
+    {
+      "id": "pilot_look0_sheet_noshadow",
+      "workflow": "txt2img",
+      "group": "pilot_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20261222,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary person standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of her head, the back of her sweater, the back pockets of her jeans, and the heels of her shoes. The person is a fictional ordinary 27-year-old Korean woman with an average build, chin-length straight black hair in a neat bob ending at the jawline, calm neutral expression, natural minimal makeup, wearing a mustard-yellow long-sleeve crewneck sweater, straight-leg navy blue jeans, and dark brown lace-up sneakers. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms straight and held diagonally outward at about 40 degrees from the torso, elbows locked and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; hands open and relaxed, fingers slightly separated. Same face, same bob haircut, same sweater, same jeans, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. No props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/pilot_look0_sheet_noshadow.png",
+      "notes": "Prompt experiment: shadowless isolated on flat gray, modest leg gap."
+    },
+    {
+      "id": "pilot_sedan_side_noshadow",
+      "workflow": "txt2img",
+      "group": "pilot_car",
+      "width": 1344,
+      "height": 768,
+      "seed": 20261222,
+      "prompt": "Photorealistic studio product photograph of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right. Long low hood, gently sloping roofline into a short trunk, four doors. The entire vehicle is centered and fully inside the frame with generous margins, both bumpers and all tires completely visible, no cropping. Perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. The car is completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto lens, sharp focus, realistic automotive photography. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "raw/vehicles/pilot_sedan_side_noshadow.png",
+      "notes": "Prompt experiment: shadowless flat gray backdrop."
+    },
+    {
+      "id": "pilot_sedan_front_noshadow",
+      "workflow": "txt2img",
+      "group": "pilot_car",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20261224,
+      "prompt": "Photorealistic studio product photograph of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on front view at headlight height, centered symmetrically. Wide hood, slim clear headlights, narrow black grille with horizontal slats, lower front bumper with a blank smooth empty center section and no license plate, windshield with subtle reflections. The entire vehicle is centered and fully inside the frame with generous margins on both sides, all corners and front tires visible, no cropping. Camera perfectly level and perpendicular, no perspective distortion, symmetrical composition. The car is completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto lens, sharp focus, realistic automotive photography. Completely debadged and brand-free: no brand logo, no emblem, no hood ornament, no badges, no lettering, no text, no license plate, no watermark, clean empty front bumper and blank grille center.",
+      "output": "raw/vehicles/pilot_sedan_front_noshadow.png",
+      "notes": "Prompt experiment: shadowless flat gray backdrop."
+    },
+    {
+      "id": "pilot_look0_sheet_chroma",
+      "workflow": "txt2img",
+      "group": "pilot_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20261222,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary person standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of her head, the back of her sweater, the back pockets of her jeans, and the heels of her shoes. The person is a fictional ordinary 27-year-old Korean woman with an average build, chin-length straight black hair in a neat bob ending at the jawline, calm neutral expression, natural minimal makeup, wearing a mustard-yellow long-sleeve crewneck sweater, straight-leg navy blue jeans, and dark brown lace-up sneakers. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms straight and held diagonally outward at about 40 degrees from the torso, elbows locked and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; hands open and relaxed, fingers slightly separated. Same face, same bob haircut, same sweater, same jeans, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat solid saturated chroma-key green background (#00b140) that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette, and neutral white studio lighting with no green color cast on the subject. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. No props, no text, no labels, no watermark, no logos. Clean crisp edges with no green spill or green rim light on the person or clothing.",
+      "output": "raw/people/pilot_look0_sheet_chroma.png",
+      "notes": "Experiment C: chroma-key backdrop for clean no-model matte + gray composite."
+    },
+    {
+      "id": "pilot_sedan_side_chroma",
+      "workflow": "txt2img",
+      "group": "pilot_car",
+      "width": 1344,
+      "height": 768,
+      "seed": 20261222,
+      "prompt": "Photorealistic studio product photograph of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right. Long low hood, gently sloping roofline into a short trunk, four doors. The entire vehicle is centered and fully inside the frame with generous margins, both bumpers and all tires completely visible, no cropping. Perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. The car is completely isolated on a perfectly flat solid saturated chroma-key green background (#00b140) that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette, and neutral white studio lighting with no green color cast on the subject. Completely shadowless flat even studio lighting from all directions. 85mm telephoto lens, sharp focus, realistic automotive photography. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels. Clean crisp edges with no green spill or green reflection on the car paint.",
+      "output": "raw/vehicles/pilot_sedan_side_chroma.png",
+      "notes": "Experiment C: chroma-key backdrop for clean no-model matte + gray composite."
+    }
+  ]
+}

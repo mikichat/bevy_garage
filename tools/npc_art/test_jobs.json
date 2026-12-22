@@ -1,0 +1,58 @@
+{
+  "meta": {
+    "purpose": "Pilot round 5: floating cutout wording, blue chroma backdrop, and front 3/4 view test.",
+    "defaults": {
+      "steps": 8,
+      "cfg": 1,
+      "sampler": "res_multistep",
+      "scheduler": "simple",
+      "shift": 3
+    }
+  },
+  "jobs": [
+    {
+      "id": "test_sedan_rear_float",
+      "workflow": "txt2img",
+      "group": "test_car",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20261230,
+      "prompt": "Photorealistic game asset render of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view showing the back of the car, trunk lid, red taillights and rear bumper facing the camera, centered symmetrically, camera perfectly level, no perspective distortion. Short trunk lid, red horizontal taillights on both sides, large rear windshield with subtle reflections, blank smooth rear bumper with a completely clean empty surface and no license plate or plate recess, rear tires visible at the bottom, subtle black lower bumper trim. The entire vehicle is centered and fully inside the frame with generous margins on both sides, all corners and tires visible, no cropping. The car is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "raw/vehicles/test_sedan_rear_float.png",
+      "notes": "Round 5: floating cutout wording (rear)."
+    },
+    {
+      "id": "test_sedan_side_float",
+      "workflow": "txt2img",
+      "group": "test_car",
+      "width": 1344,
+      "height": 768,
+      "seed": 20261230,
+      "prompt": "Photorealistic game asset render of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right, perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. Long low hood, gently sloping roofline into a short trunk, four doors. The entire vehicle is centered and fully inside the frame with generous margins, both bumpers and all tires completely visible, no cropping. The car is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "raw/vehicles/test_sedan_side_float.png",
+      "notes": "Round 5: floating cutout wording (side)."
+    },
+    {
+      "id": "test_sedan_rear_blue",
+      "workflow": "txt2img",
+      "group": "test_car",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20261230,
+      "prompt": "Photorealistic game asset render of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view showing the back of the car, trunk lid, red taillights and rear bumper facing the camera, centered symmetrically, camera perfectly level, no perspective distortion. Short trunk lid, red horizontal taillights on both sides, large rear windshield with subtle reflections, blank smooth rear bumper with a completely clean empty surface and no license plate or plate recess, rear tires visible at the bottom, subtle black lower bumper trim. The entire vehicle is centered and fully inside the frame with generous margins on both sides, all corners and tires visible, no cropping. Background: a solid completely flat uniform saturated chroma-key blue background (#1a66cc) that fills the entire frame edge to edge, with a small soft contact shadow directly under the tires, no gradient, no vignette, no horizon line. Neutral white studio lighting with no blue color cast on the car paint or chrome. 85mm telephoto lens, sharp focus, realistic automotive photography. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "raw/vehicles/test_sedan_rear_blue.png",
+      "notes": "Round 5: blue chroma backdrop (rear)."
+    },
+    {
+      "id": "test_sedan_34_float",
+      "workflow": "txt2img",
+      "group": "test_car",
+      "width": 1344,
+      "height": 768,
+      "seed": 20261230,
+      "prompt": "Photorealistic game asset render of a generic modern four-door family sedan, compact executive proportions, smooth matte light pearl-white achromatic body paint, four doors, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a front three-quarter angle from the front-left corner of the car, camera slightly above hood height, showing the front fascia and the left side of the car at the same time, front bumper and left headlight closer to the camera, rear of the car receding to the right. Wide hood, slim clear headlights, narrow black grille with horizontal slats, lower front bumper with a blank smooth empty center section and no license plate, windshield with subtle reflections, four alloy wheels visible, the front-left wheel prominent. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. 85mm telephoto lens, sharp focus, photorealistic. The car is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "raw/vehicles/test_sedan_34_float.png",
+      "notes": "Round 5: front three-quarter view, floating cutout wording."
+    }
+  ]
+}

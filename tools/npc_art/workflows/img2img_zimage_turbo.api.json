@@ -1,0 +1,154 @@
+{
+  "1": {
+    "_meta": {
+      "title": "Load Z-Image Turbo fp8 UNET"
+    },
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "z-image-turbo-fp8-e5m2.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "_meta": {
+      "title": "Load Qwen3-4B text encoder"
+    },
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen_3_4b.safetensors",
+      "type": "lumina2",
+      "device": "default"
+    }
+  },
+  "3": {
+    "_meta": {
+      "title": "Load ae VAE"
+    },
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "ae.safetensors"
+    }
+  },
+  "4": {
+    "_meta": {
+      "title": "Positive prompt"
+    },
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "PROMPT_PLACEHOLDER"
+    }
+  },
+  "5": {
+    "_meta": {
+      "title": "Zeroed negative conditioning (CFG 1 distilled model)"
+    },
+    "class_type": "ConditioningZeroOut",
+    "inputs": {
+      "conditioning": [
+        "4",
+        0
+      ]
+    }
+  },
+  "6": {
+    "_meta": {
+      "title": "Load source image from isolated input directory"
+    },
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "SOURCE_PLACEHOLDER.png"
+    }
+  },
+  "7": {
+    "_meta": {
+      "title": "Encode source image"
+    },
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": [
+        "6",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    }
+  },
+  "8": {
+    "_meta": {
+      "title": "AuraFlow sampling shift"
+    },
+    "class_type": "ModelSamplingAuraFlow",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "shift": 3
+    }
+  },
+  "9": {
+    "_meta": {
+      "title": "KSampler img2img"
+    },
+    "class_type": "KSampler",
+    "inputs": {
+      "model": [
+        "8",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "7",
+        0
+      ],
+      "seed": 0,
+      "steps": 8,
+      "cfg": 1,
+      "sampler_name": "res_multistep",
+      "scheduler": "simple",
+      "denoise": 0.62
+    }
+  },
+  "10": {
+    "_meta": {
+      "title": "Decode image"
+    },
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "9",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    }
+  },
+  "11": {
+    "_meta": {
+      "title": "Save raw image"
+    },
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": [
+        "10",
+        0
+      ],
+      "filename_prefix": "npc_art"
+    }
+  }
+}
