@@ -25,7 +25,7 @@ pub const SIGNAL_HALF_PERIOD: f32 = 0.35;
 
 /// Light glass tint (sRGB hex): the photo texture shows through, dimmed.
 const GLASS_COLOR: &str = "b4b4b4";
-const GLASS_ROUGHNESS: f32 = 0.2;
+const GLASS_ROUGHNESS: f32 = 0.4;
 const GLASS_METALLIC: f32 = 0.0;
 const GLASS_REFLECTANCE: f32 = 1.0;
 
@@ -37,9 +37,11 @@ const TRIM_REFLECTANCE: f32 = 0.25;
 
 /// Emissive values (linear RGB, HDR; no light sources are added).
 const FRONT_EMISSIVE: LinearRgba = LinearRgba::rgb(0.35, 0.32, 0.26);
-const REAR_DIM_EMISSIVE: LinearRgba = LinearRgba::rgb(0.45, 0.025, 0.015);
+const REAR_DIM_EMISSIVE: LinearRgba = LinearRgba::rgb(0.12, 0.012, 0.008);
 const REAR_BRIGHT_EMISSIVE: LinearRgba = LinearRgba::rgb(3.2, 0.16, 0.08);
 const SIGNAL_ON_EMISSIVE: LinearRgba = LinearRgba::rgb(3.0, 1.15, 0.06);
+/// Lit turn-signal lens colour (sRGB hex). Off keeps the photo pattern of the lens.
+const SIGNAL_ON_COLOR: &str = "ff8c1f";
 const SIGNAL_OFF_EMISSIVE: LinearRgba = LinearRgba::BLACK;
 
 /// Physical player pedal thresholds.
@@ -143,6 +145,9 @@ impl CarMaterialCache {
         }
         let mut material = materials.get(base).cloned().unwrap_or_default();
         material.emissive = variant.emissive();
+        if variant == LightVariant::SignalOn {
+            material.base_color = Srgba::hex(SIGNAL_ON_COLOR).expect("signal hex is valid").into();
+        }
         // The emissive factor must read directly as the state color, without a source map.
         material.emissive_texture = None;
         let handle = materials.add(material);
@@ -919,7 +924,7 @@ mod tests {
         );
 
         let glass = entity_material(&app, parts_a[CAR_GLASS_MATERIAL]);
-        assert!(glass.perceptual_roughness >= 0.1 && glass.perceptual_roughness <= 0.25);
+        assert!(glass.perceptual_roughness >= 0.35 && glass.perceptual_roughness <= 0.5);
         assert!(glass.reflectance >= 0.8);
         let g = glass.base_color.to_linear();
         assert!(g.red > 0.3 && g.green > 0.3 && g.blue > 0.3);
