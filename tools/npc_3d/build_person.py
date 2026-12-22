@@ -367,6 +367,8 @@ def load_cutout(path):
     im = Image.open(path).convert("RGBA")
     a = np.asarray(im).astype(np.float32) / 255.0
     rgb = a[..., :3]; alpha = a[..., 3]
+    # 실루엣 가장자리 2px에는 배경색 흰 띠가 남아 있어 텍스처 가장자리에 흰 선이 되므로 버린다
+    alpha = np.where(ndi.binary_erosion(alpha > 0.5, iterations=2), alpha, 0.0).astype(np.float32)
     ys, xs = np.where(alpha > 0.5)
     bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
     return {"rgb": rgb, "alpha": alpha, "bbox": bbox, "size": im.size, "path": path}
@@ -599,6 +601,7 @@ def main():
     ap.add_argument("--weight-smooth", type=int, default=60, help="관절 가중치 이웃 평균 반복 횟수")
     ap.add_argument("--min-faces", type=int, default=30, help="이보다 면이 적은 떠 있는 조각 제거")
     ap.add_argument("--min-edge", type=float, default=0.003, help="이보다 짧은 변을 가진 조각 삼각형 제거 (m)")
+    ap.add_argument("--head-blend", type=float, default=0.12, help="머리와 목을 잇는 띠의 높이 (m)")
     ap.add_argument("--leg-gap", type=float, default=0.007, help="다리 분리에서 잘라낼 안쪽 막의 반폭 (m)")
     ap.add_argument("--crotch-max-loop", type=int, default=40, help="사타구니·골반 높이에서 메울 열린 경계 루프의 최대 정점 수")
     ap.add_argument("--sh-blend-lo", type=float, default=-0.04)
@@ -637,7 +640,7 @@ def main():
     fpos, fneg = head_silhouette(front["alpha"], front["bbox"], xmin_n, xmax_n, ymin_n, ymax_n, False, ys_sil)
     bpos, bneg = head_silhouette(back["alpha"], back["bbox"], xmin_n, xmax_n, ymin_n, ymax_n, True, ys_sil)
     sil = {"ys": ys_sil, "fpos": fpos, "fneg": fneg, "bpos": bpos, "bneg": bneg}
-    v_norm, head_info = smooth_head(v_norm, f, meta["neck_y"], sil=sil)
+    v_norm, head_info = smooth_head(v_norm, f, meta["neck_y"], sil=sil, blend=args.head_blend)
     report["head_smooth"] = head_info
     report["joints_apose"] = {k: [round(float(x), 4) for x in val] for k, val in J_A.items()}
     report["arm_info"] = {k: {"direction": [round(float(x), 4) for x in a["direction"]],
