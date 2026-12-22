@@ -189,12 +189,46 @@ def fit_depth(v, f, lo=DEPTH_MIN, hi=1.25):
     return v2, info
 
 
-def smooth_head(v, f, neck_y, blend=0.06, iters=8):
-    """목 위 머리 정점을 매끈한 타원체 표면으로 옮긴다.
+def head_silhouette(alpha, bbox, xmin, xmax, ymin, ymax, mirror, ys):
+    """사진 알파에서 높이 ys마다 x=0 중심의 실루엣 반폭(+x쪽, -x쪽, 미터)을 구한다.
 
-    TripoSR 머리는 면이 적고 입·턱·귀 부근에 뾰족한 돌출과 찢어진 조각이 있어, 옆과 3/4 보기에서 얼굴이 일그러진다.
-    정수리~목 사이 높이를 세로 반지름으로 하는 타원체를 머리 띠의 폭·깊이 분위기로 잡고, 정점을 중심에서의 방향대로 표면에 옮긴다.
-    목과 맞닿는 띠(neck_y ~ neck_y+blend)는 원래 위치와 선형으로 섞어 이음새가 끊기지 않게 한다.
+    사진 열 매핑은 build_person.bake_texture와 같다 (mirror면 뒷사진, 영상 왼쪽이 +x).
+    """
+    x0b, y0b, x1b, y1b = [int(t) for t in bbox]
+    H_, W_ = alpha.shape
+    mpp = (xmax - xmin) / max(x1b - x0b, 1)
+    fx0 = (0.0 - xmin) / (xmax - xmin)
+    col0 = (x1b - fx0 * (x1b - x0b)) if mirror else (x0b + fx0 * (x1b - x0b))
+    c = int(min(max(round(col0), 0), W_ - 1))
+    pos, neg = [], []
+    for y in ys:
+        fy = (ymax - y) / (ymax - ymin)
+        row = int(min(max(round(y0b + fy * (y1b - y0b)), 0), H_ - 1))
+        if alpha[row, c] < 0.5:
+            pos.append(0.0); neg.append(0.0)
+            continue
+        l = c
+        while l - 1 >= 0 and alpha[row, l - 1] >= 0.5:
+            l -= 1
+        r = c
+        while r + 1 < W_ and alpha[row, r + 1] >= 0.5:
+            r += 1
+        left_m = (c - l) * mpp
+        right_m = (r - c) * mpp
+        if mirror:
+            pos.append(left_m); neg.append(right_m)
+        else:
+            pos.append(right_m); neg.append(left_m)
+    return np.array(pos), np.array(neg)
+
+
+def smooth_head(v, f, neck_y, sil=None, blend=0.06, iters=8):
+    """목 위 머리 정점을 매끈한 타원체 표면으로 옮긴 뒤, 앞·뒤 사진 실루엣 폭에 맞춰 옆으로 키운다.
+
+    TripoSR 머리는 면이 적고 입·턱·귀 부근에 뾰족한 돌출과 찢어진 조각이 있어 옆 보기에서 얼굴이 일그러진다.
+    정수리~목 사이 높이를 세로 반지름으로 하는 타원체를 머리의 기준으로 쓴다.
+    sil(head_silhouette 결과)가 있으면 높이별 실루엣 폭을 따라 x·z를 늘려 머리카락 부피를 살린다.
+    목과 맞닿는 띠(neck_y ~ neck_y+blend)는 원래 위치와 섞어 이음새가 끊기지 않게 한다.
     """
     v2 = np.asarray(v, dtype=np.float64).copy()
     top = float(v2[:, 1].max())
@@ -213,8 +247,24 @@ def smooth_head(v, f, neck_y, blend=0.06, iters=8):
     d = (v2 - c) / r
     s = 1.0 / np.maximum(np.linalg.norm(d, axis=1), 1e-6)
     e = c + (v2 - c) * s[:, None]
+    info = {"center": [round(cx, 4), round(cy, 4), round(cz, 4)],
+            "radii": [round(rx, 4), round(ry, 4), round(rz, 4)], "top": round(top, 4)}
+    if sil is not None:
+        ys = sil["ys"]
+        yq = np.clip(v2[:, 1], ys[0], ys[-1])
+        fp = np.interp(yq, ys, sil["fpos"]); fn = np.interp(yq, ys, sil["fneg"])
+        bp = np.interp(yq, ys, sil["bpos"]); bn = np.interp(yq, ys, sil["bneg"])
+        side = v2[:, 0] >= 0
+        wf = np.where(side, fp, fn); wb = np.where(side, bp, bn)
+        wz = np.clip((v2[:, 2] - cz) / 0.04 + 0.5, 0.0, 1.0)
+        wsel = wz * wf + (1.0 - wz) * wb
+        well = rx * np.sqrt(np.maximum(1.0 - ((yq - yc) / ry) ** 2, 0.02))
+        k = np.clip(wsel / np.maximum(well, 1e-3), 0.75, 1.6)
+        e[:, 0] = cx + (e[:, 0] - cx) * k
+        e[:, 2] = cz + (e[:, 2] - cz) * k
+        info["silhouette_scale"] = [round(float(k.min()), 3), round(float(k.max()), 3)]
     out = (1.0 - w) * v2 + w * e
-    # 턱·입 부근의 뾰족한 웨지를 없애려고 머리 정점을 이웃 평균으로 몇 번 펴고 다시 타원체 표면에 올린다
+    # 턱·입 부근의 뾰족한 웨지를 없애려고 머리 정점을 이웃 평균으로 몇 번 펴고, 기준 표면(타원체 또는 실루엣 타원체)에 다시 올린다
     n = len(v2)
     fa = np.asarray(f, dtype=np.int64)
     rows = np.concatenate([fa[:, 0], fa[:, 1], fa[:, 2], fa[:, 1], fa[:, 2], fa[:, 0]])
@@ -226,11 +276,11 @@ def smooth_head(v, f, neck_y, blend=0.06, iters=8):
     for _ in range(iters):
         nb = (A @ out) / deg[:, None]
         out[head] = 0.5 * out[head] + 0.5 * nb[head]
-        dd = (out - c) / r
-        ss = 1.0 / np.maximum(np.linalg.norm(dd, axis=1), 1e-6)
-        out[head] = (c + (out - c) * ss[:, None])[head]
-    return out, {"center": [round(cx, 4), round(cy, 4), round(cz, 4)],
-                 "radii": [round(rx, 4), round(ry, 4), round(rz, 4)], "top": round(top, 4)}
+        if sil is None:
+            dd = (out - c) / r
+            ss = 1.0 / np.maximum(np.linalg.norm(dd, axis=1), 1e-6)
+            out[head] = (c + (out - c) * ss[:, None])[head]
+    return out, info
 
 
 def fill_crotch_holes(v, f, hip_y, cut_y, max_n=12):
@@ -311,3 +361,93 @@ def relax_long_edges(pa, pb, faces, limit=2.5, iters=20):
         nb = (A @ out) / deg[:, None]
         out[vi] = 0.5 * out[vi] + 0.5 * nb[vi]
     return out
+
+
+def boundary_loops(f):
+    """면 방향을 따라 열린 경계 루프를 찾는다. 각 루프는 경계 반변의 방향 순서 정점 목록이다."""
+    f2 = np.asarray(f, dtype=np.int64)
+    he = set()
+    for a, b, c in f2:
+        he.add((a, b)); he.add((b, c)); he.add((c, a))
+    succ = {}
+    for p, q in he:
+        if (q, p) not in he:
+            succ[p] = None if p in succ else q
+    loops, used = [], set()
+    for start in list(succ.keys()):
+        if succ.get(start) is None or start in used:
+            continue
+        loop, cur, ok = [start], succ[start], True
+        while cur != start:
+            if cur in used or cur not in succ or succ[cur] is None:
+                ok = False
+                break
+            loop.append(cur)
+            cur = succ[cur]
+        used.update(loop)
+        if ok and len(loop) >= 3:
+            loops.append(loop)
+    return loops
+
+
+def fill_crotch_apex(v, f, cut_y, depth=0.06, max_chain=60):
+    """열린 경계 루프에서 cut_y - depth 위로 올라온 구간만 중심점 부채꼴로 메운다.
+
+    사타구니 꼭짓점 부근의 열린 틈을 막고, 그 아래 다리 사이 틈은 그대로 둔다. 정점을 추가하므로 (v, f, 추가 수)를 돌려준다.
+    """
+    v2 = np.asarray(v, dtype=np.float64)
+    f2 = np.asarray(f, dtype=np.int64)
+    n0 = len(v2)
+    new_pts, new_faces = [], []
+    for loop in boundary_loops(f2):
+        L = len(loop)
+        mask = np.array([v2[p, 1] >= cut_y - depth for p in loop])
+        if not mask.any() or mask.all():
+            continue
+        k0 = int(np.argmin(mask))  # 첫 False 위치에서 시작하면 구간이 감기지 않는다
+        loop_r = loop[k0:] + loop[:k0]
+        mask_r = np.roll(mask, -k0)
+        i = 0
+        while i < L:
+            if not mask_r[i]:
+                i += 1
+                continue
+            j = i
+            while j + 1 < L and mask_r[j + 1]:
+                j += 1
+            chain = loop_r[i:j + 1]
+            i = j + 1
+            if len(chain) < 3 or len(chain) > max_chain:
+                continue
+            ci = n0 + len(new_pts)
+            new_pts.append(v2[chain].mean(0))
+            for a, b in zip(chain[:-1], chain[1:]):
+                new_faces.append((b, a, ci))
+            new_faces.append((chain[0], chain[-1], ci))
+    if not new_faces:
+        return v2, f2, 0
+    v3 = np.vstack([v2, np.array(new_pts)])
+    f3 = np.vstack([f2, np.array(new_faces, dtype=np.int64)])
+    return v3, f3, len(new_pts)
+
+
+def fill_small_holes(v, f, max_n=6):
+    """정점 max_n개 이하의 작은 열린 구멍을 중심점 부채꼴로 막는다 (다리 옆 흰 선 같은 얇은 틈)."""
+    v2 = np.asarray(v, dtype=np.float64)
+    f2 = np.asarray(f, dtype=np.int64)
+    n0 = len(v2)
+    new_pts, new_faces = [], []
+    for loop in boundary_loops(f2):
+        if len(loop) > max_n:
+            continue
+        ci = n0 + len(new_pts)
+        new_pts.append(v2[loop].mean(0))
+        L = len(loop)
+        for k in range(L):
+            p, q = loop[k], loop[(k + 1) % L]
+            new_faces.append((q, p, ci))
+    if not new_faces:
+        return v2, f2, 0
+    v3 = np.vstack([v2, np.array(new_pts)])
+    f3 = np.vstack([f2, np.array(new_faces, dtype=np.int64)])
+    return v3, f3, len(new_pts)

@@ -29,7 +29,7 @@ from scipy.sparse.csgraph import dijkstra
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
-from person_fit import fit_proportions, fit_depth, smooth_head, fill_crotch_holes, relax_long_edges, long_edge_count, drop_slivers, drop_islands, drop_foot_outliers  # noqa: E402
+from person_fit import fit_proportions, fit_depth, head_silhouette, smooth_head, fill_crotch_holes, fill_crotch_apex, fill_small_holes, relax_long_edges, long_edge_count, drop_slivers, drop_islands, drop_foot_outliers  # noqa: E402
 
 JOINT_ORDER = [
     "pelvis", "spine", "head",
@@ -599,6 +599,7 @@ def main():
     ap.add_argument("--weight-smooth", type=int, default=60, help="관절 가중치 이웃 평균 반복 횟수")
     ap.add_argument("--min-faces", type=int, default=30, help="이보다 면이 적은 떠 있는 조각 제거")
     ap.add_argument("--min-edge", type=float, default=0.003, help="이보다 짧은 변을 가진 조각 삼각형 제거 (m)")
+    ap.add_argument("--leg-gap", type=float, default=0.007, help="다리 분리에서 잘라낼 안쪽 막의 반폭 (m)")
     ap.add_argument("--crotch-max-loop", type=int, default=40, help="사타구니·골반 높이에서 메울 열린 경계 루프의 최대 정점 수")
     ap.add_argument("--sh-blend-lo", type=float, default=-0.04)
     ap.add_argument("--sh-blend-hi", type=float, default=0.07)
@@ -629,7 +630,14 @@ def main():
 
     J_A, arms_A, meta = detect_joints(v_norm, args.height)
     # 목 위 머리를 매끈한 타원체 표면으로 옮긴다 (얼굴 찢어짐과 귀 조각 제거)
-    v_norm, head_info = smooth_head(v_norm, f, meta["neck_y"])
+    # 앞·뒤 사진 실루엣 폭으로 머리 높이별 폭을 정한다 (머리카락 부피)
+    xmin_n, xmax_n = float(v_norm[:, 0].min()), float(v_norm[:, 0].max())
+    ymin_n, ymax_n = float(v_norm[:, 1].min()), float(v_norm[:, 1].max())
+    ys_sil = np.linspace(meta["neck_y"], ymax_n, 48)
+    fpos, fneg = head_silhouette(front["alpha"], front["bbox"], xmin_n, xmax_n, ymin_n, ymax_n, False, ys_sil)
+    bpos, bneg = head_silhouette(back["alpha"], back["bbox"], xmin_n, xmax_n, ymin_n, ymax_n, True, ys_sil)
+    sil = {"ys": ys_sil, "fpos": fpos, "fneg": fneg, "bpos": bpos, "bneg": bneg}
+    v_norm, head_info = smooth_head(v_norm, f, meta["neck_y"], sil=sil)
     report["head_smooth"] = head_info
     report["joints_apose"] = {k: [round(float(x), 4) for x in val] for k, val in J_A.items()}
     report["arm_info"] = {k: {"direction": [round(float(x), 4) for x in a["direction"]],
@@ -638,16 +646,24 @@ def main():
     def build_lod(tris, tex_size, jpeg_quality, glb_path, tex_path, suffix):
         v_s, f_s = simplify(v_norm, f, tris)
         # TripoSR가 붙여 놓은 다리 안쪽 막을 잘라 좌/우 다리를 분리한다(걷기 자세 늘어짐 방지).
-        v_s, f_s, side_hint, leg_stats = split_legs_geometry(v_s, f_s, meta["hip_y"] - 0.10)
+        v_s, f_s, side_hint, leg_stats = split_legs_geometry(v_s, f_s, meta["hip_y"] - 0.10, half_width=args.leg_gap)
         f_s, leg_stats["slivers_removed"] = drop_slivers(v_s, f_s, args.min_edge)
         f_s, leg_stats["islands_removed"] = drop_islands(v_s, f_s, args.min_faces)
         f_s, leg_stats["foot_outliers_removed"] = drop_foot_outliers(v_s, f_s, 0.10 * meta["hip_y"] / 0.93 + 0.02)
         n_before = len(v_s)
         v_s, f_s, n_fill = fill_crotch_holes(v_s, f_s, meta["hip_y"], meta["hip_y"] - 0.10, max_n=args.crotch_max_loop)
         leg_stats["crotch_loops_filled"] = n_fill
+        v_s, f_s, n_apex = fill_crotch_apex(v_s, f_s, meta["hip_y"] - 0.10)
+        leg_stats["crotch_apex_filled"] = n_apex
+        v_s, f_s, n_small = fill_small_holes(v_s, f_s)
+        leg_stats["small_holes_filled"] = n_small
         if len(v_s) > n_before:
             # 추가된 중심점은 몸통 쪽(0)으로 표시한다
             side_hint = np.concatenate([side_hint, np.zeros(len(v_s) - n_before, dtype=side_hint.dtype)])
+        # 인접 면의 방향을 맞춘다 (뒤집힌 면은 바깥에서 잘려 검은 삼각형이 된다)
+        fw = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
+        trimesh.repair.fix_winding(fw)
+        f_s = np.asarray(fw.faces, dtype=np.int64)
         m = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
         if m.volume < 0:
             f_s = f_s[:, ::-1].copy()
