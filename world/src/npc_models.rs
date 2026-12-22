@@ -1,5 +1,9 @@
 // 실사 NPC GLB(사람 8명 근거리·원거리, 차 6종)를 불러 게임 엔티티에 붙이고 관절과 차체 색을 갱신하는 모듈
-use bevy::{prelude::*, world_serialization::WorldInstanceReady};
+use bevy::{
+    math::Affine3A, prelude::*, transform::TransformSystems,
+    world_serialization::WorldInstanceReady,
+};
+use bevy_rapier3d::prelude::PhysicsSet;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
@@ -612,7 +616,14 @@ impl Plugin for NpcModelsPlugin {
                         .after(crate::npc::npc_ped_puppet_system),
                     upgrade_capsule_npcs.after(attach_npc_models),
                     drive_people.after(sync_person_gait),
+                    link_physical_wheel_nodes,
                 ),
+            )
+            .add_systems(
+                PostUpdate,
+                sync_physical_wheel_nodes
+                    .after(PhysicsSet::Writeback)
+                    .before(TransformSystems::Propagate),
             );
     }
 }
@@ -620,6 +631,157 @@ impl Plugin for NpcModelsPlugin {
 fn load_npc_models(mut commands: Commands, server: Option<Res<AssetServer>>) {
     if let Some(server) = server {
         commands.insert_resource(NpcModelAssets::load(&server));
+    }
+}
+
+/// Seconds after a hijacked car's wheel nodes are linked before their rest pose is taken.
+/// The car drops onto its suspension in that time; the pose is taken once it has settled.
+const WHEEL_SETTLE_SECS: f32 = 1.0;
+
+/// Marks the visual root of a hijacked car. Its car GLB wheel nodes follow the physical
+/// wheels of `car` (the drivable body that owns `CarWheels`), so the wheels keep their
+/// real spin and steering while the drawn wheels are the car's own.
+#[derive(Component, Debug)]
+pub struct PhysicalWheelRig {
+    pub car: Entity,
+    /// Set once the wheel nodes of the scene have their `WheelNodeLink`.
+    linked: bool,
+}
+
+impl PhysicalWheelRig {
+    pub fn new(car: Entity) -> Self {
+        Self { car, linked: false }
+    }
+}
+
+/// Links one car GLB wheel node to the physical wheel it follows.
+#[derive(Component)]
+struct WheelNodeLink {
+    rig: Entity,
+    car: Entity,
+    physical: Entity,
+    /// The node's GLB transform, relative to its scene parent.
+    rest: Transform,
+    /// Physical wheel pose relative to the car when the car had settled.
+    calibration: Option<Affine3A>,
+    /// Time after which `calibration` is taken.
+    calibrate_at: f32,
+}
+
+/// Physical wheel pose relative to the car body, scale ignored.
+fn relative_wheel_pose(car: Transform, wheel: Transform) -> Affine3A {
+    Affine3A::from_rotation_translation(car.rotation, car.translation).inverse()
+        * Affine3A::from_rotation_translation(wheel.rotation, wheel.translation)
+}
+
+/// Local transform of a wheel node under its visual root. The node moves with the
+/// physical wheel by the change since calibration, so it keeps its GLB rest pose when
+/// the car has not moved relative to its wheels.
+fn wheel_node_local(
+    car: Transform,
+    wheel: Transform,
+    rig: Transform,
+    calibration: Affine3A,
+    rest: Transform,
+) -> Transform {
+    let motion = relative_wheel_pose(car, wheel) * calibration.inverse();
+    let rig_pose = Affine3A::from_rotation_translation(rig.rotation, rig.translation);
+    let rest_pose = Affine3A::from_rotation_translation(rest.rotation, rest.translation);
+    let (_, rotation, translation) =
+        (rig_pose.inverse() * motion * rig_pose * rest_pose).to_scale_rotation_translation();
+    Transform {
+        translation,
+        rotation,
+        scale: rest.scale,
+    }
+}
+
+/// Links every car GLB wheel node under a hijacked car's visual root to the physical
+/// wheel nearest to it in the car's X/Z plane. Runs once per visual, when the scene is in.
+fn link_physical_wheel_nodes(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut rigs: Query<(Entity, &mut PhysicalWheelRig)>,
+    cars: Query<(&bevy_garage_car::CarWheels, &bevy_garage_car::CarSpec)>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    transforms: Query<&Transform>,
+) {
+    let now = time.elapsed_secs();
+    for (rig_entity, mut rig) in &mut rigs {
+        if rig.linked {
+            continue;
+        }
+        let Ok((wheels, spec)) = cars.get(rig.car) else {
+            continue;
+        };
+        let mut nodes = Vec::new();
+        for entity in subtree(rig_entity, &children) {
+            if names
+                .get(entity)
+                .is_ok_and(|name| name.as_str().starts_with("wheel_"))
+            {
+                nodes.push(entity);
+            }
+        }
+        if nodes.is_empty() {
+            continue;
+        }
+        for entity in nodes {
+            let Ok(&rest) = transforms.get(entity) else {
+                continue;
+            };
+            let nearest = (0..spec.wheel_mount.len())
+                .min_by(|&a, &b| {
+                    let da = xz_distance_sq(spec.wheel_mount[a].anchor, rest.translation);
+                    let db = xz_distance_sq(spec.wheel_mount[b].anchor, rest.translation);
+                    da.total_cmp(&db)
+                })
+                .unwrap_or(0);
+            commands.entity(entity).insert(WheelNodeLink {
+                rig: rig_entity,
+                car: rig.car,
+                physical: wheels.entities[nearest],
+                rest,
+                calibration: None,
+                calibrate_at: now + WHEEL_SETTLE_SECS,
+            });
+        }
+        rig.linked = true;
+    }
+}
+
+fn xz_distance_sq(a: Vec3, b: Vec3) -> f32 {
+    let d = Vec2::new(a.x - b.x, a.z - b.z);
+    d.length_squared()
+}
+
+/// Moves linked wheel nodes after physics writeback and before transform propagation, so
+/// they show this frame's wheel poses. The rest pose is taken once the car has settled.
+fn sync_physical_wheel_nodes(
+    time: Res<Time>,
+    poses: Query<&Transform, Without<WheelNodeLink>>,
+    mut nodes: Query<(&mut Transform, &mut WheelNodeLink)>,
+) {
+    let now = time.elapsed_secs();
+    for (mut transform, mut link) in &mut nodes {
+        let (Ok(&car), Ok(&wheel), Ok(&rig)) = (
+            poses.get(link.car),
+            poses.get(link.physical),
+            poses.get(link.rig),
+        ) else {
+            continue;
+        };
+        let calibration = match link.calibration {
+            Some(pose) => pose,
+            None if now >= link.calibrate_at => {
+                let pose = relative_wheel_pose(car, wheel);
+                link.calibration = Some(pose);
+                pose
+            }
+            None => continue,
+        };
+        *transform = wheel_node_local(car, wheel, rig, calibration, link.rest);
     }
 }
 
@@ -689,5 +851,44 @@ mod tests {
         // Sole height = pelvis height - leg length * cos(hip angle).
         let sole = (hip - pelvis_drop(hip, angle)) - hip * angle.cos();
         assert!(sole.abs() < 1e-5, "sole {sole}");
+    }
+
+    #[test]
+    fn wheel_node_keeps_rest_pose_when_car_and_wheel_move_together() {
+        let rest = Transform::from_xyz(0.79, 0.39, 1.45);
+        let rig = Transform::from_xyz(0.0, -0.3, 0.0);
+        let car = Transform::from_xyz(0.0, 0.5, 0.0);
+        let wheel = Transform::from_xyz(0.73, 0.2, 1.4);
+        let calibration = relative_wheel_pose(car, wheel);
+
+        // Drive the car and its wheel through the same yaw and translation.
+        let moved_car =
+            Transform::from_xyz(10.0, 0.5, 5.0).with_rotation(Quat::from_rotation_y(0.9));
+        let offset = car.rotation.inverse() * (wheel.translation - car.translation);
+        let moved_wheel = Transform {
+            translation: moved_car.translation + moved_car.rotation * offset,
+            rotation: moved_car.rotation * (car.rotation.inverse() * wheel.rotation),
+            scale: wheel.scale,
+        };
+        let local = wheel_node_local(moved_car, moved_wheel, rig, calibration, rest);
+        assert!(
+            local.translation.distance(rest.translation) < 1e-4,
+            "{local:?}"
+        );
+        assert!(local.rotation.angle_between(rest.rotation) < 1e-4);
+    }
+
+    #[test]
+    fn suspension_compression_moves_wheel_node_down_by_the_same_amount() {
+        let rest = Transform::from_xyz(0.79, 0.39, 1.45);
+        let rig = Transform::from_xyz(0.0, -0.3, 0.0);
+        let car = Transform::IDENTITY;
+        let wheel = Transform::from_xyz(0.73, 0.2, 1.4);
+        let calibration = relative_wheel_pose(car, wheel);
+
+        let compressed = Transform::from_xyz(0.73, 0.15, 1.4);
+        let local = wheel_node_local(car, compressed, rig, calibration, rest);
+        let expected = rest.translation - Vec3::Y * 0.05;
+        assert!(local.translation.distance(expected) < 1e-4, "{local:?}");
     }
 }
