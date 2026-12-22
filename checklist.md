@@ -134,11 +134,13 @@
 - [x] ComfyUI 실사 인물·차량 이미지 생성: `tools/npc_art/` (워커 npc-art, MCode)
 - [x] 이미지를 3D로 만드는 방법과 라이선스 조사 (워커 npc-research, Haiku)
 - [x] TripoSR 시제품(사람 1명, 차 1대): `tools/npc_3d/`, `assets/npc/` (워커 npc-3d, MCode)
-- [ ] 실사 보행자 8명 다듬기: `assets/npc/person_*.glb` (워커 npc-people, Haiku)
+- [x] 실사 보행자 8명 다듬기: `assets/npc/person_*.glb` (워커 npc-people, Haiku)
 - [x] 실사 차 6종 다듬기: `assets/npc/car_*.glb` (워커 npc-3d, Haiku, e6f8abc)
-- [ ] 실사 모델 표시 모듈·성능 측정: `world/src/npc_models.rs`, `examples/npc_showcase.rs` (워커 mp-client, Haiku)
+- [x] 실사 모델 표시 모듈·성능 측정: `world/src/npc_models.rs`, `examples/npc_showcase.rs` (워커 mp-client, Haiku)
 - [ ] 게임 NPC에 연결하고 사용자 확인
 - [x] 테스트 실행 60fps 제한: `src/fps_limit.rs` (지휘자)
 - [x] NPC 차 충돌 튕김·폭 무시·위치 오차 수정: `world/` (워커 cam-orbit, 48281f5·91fa254)
 - [x] NPC 동기화 병합·테스트 229개·clippy 경고 0·게임 창 2개로 NPC 일치 확인·푸시
-- [ ] 실사 NPC 병합·테스트·푸시
+- [x] 실사 NPC 병합·테스트·푸시
+- [ ] SUV·해치백 뒷면, 탈취 차의 주황색 바퀴 개선
+- [ ] p99 프레임 끊김(약 36 ms) 원인 확인: 실사 모델 이전부터 있던 문제
