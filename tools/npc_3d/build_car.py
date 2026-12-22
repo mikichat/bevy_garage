@@ -141,15 +141,27 @@ SIDE_LIGHT = 0.08   # 옆 사진: 배경보다 이만큼 밝은 픽셀은 흰 �
 SIDE_DARK = 0.30    # 옆 사진: 이보다 어두운 픽셀은 타이어·유리·하부. 그 사이 중간 밝기(바닥 그림자)는 뺀다
 
 
-def load_side(path):
-    """옆 사진 실루엣: 흰 차체와 어두운 부분만 차로 본다. 바닥 그림자는 중간 밝기라 빠진다."""
+def load_side(path, H):
+    """옆 사진 실루엣. 흰 차체와 어두운 부분은 차다. 음영 있는 중간 밝기 차체는 문 아래·펜더처럼
+    바닥(SILL 높이)보다 위에 있는 것만 차로 본다. 바닥 그림자는 바닥 높이 아래라 빠진다."""
     arr = np.asarray(Image.open(path).convert("RGBA"))
     rgb = arr[..., :3].astype(np.float64) / 255.0
     if arr[..., 3].min() < 128:
         return rgb, clean_mask(arr[..., 3] > 127)
     lum = rgb @ np.array([0.299, 0.587, 0.114])
     bg = float(np.median(np.concatenate([lum[:24].ravel(), lum[-24:].ravel()])))
-    m = ndi.binary_closing((lum > bg + SIDE_LIGHT) | (lum < SIDE_DARK), structure=disk(6))
+    white = lum > bg + SIDE_LIGHT
+    dark = lum < SIDE_DARK
+    ys, xs = np.where(white | dark)
+    top, ground0 = int(ys.min()), int(ys.max())
+    sill_row = int(round(ground0 - SILL * (ground0 - top) / H))
+    # 바퀴 열: 휠 아치의 어두운 띠가 있는 열만 바닥 높이 아래의 어두운 픽셀을 남긴다 (접지 그림자 제거)
+    arch = dark[max(top, sill_row - 70):max(top, sill_row - 5)].mean(axis=0) > 0.3
+    rows = np.arange(lum.shape[0])[:, None]
+    below = rows > sill_row
+    shaded = (np.abs(lum - bg) > 0.05) & (lum < bg + SIDE_LIGHT) & (rows >= top) & (rows <= sill_row)
+    raw = white | (dark & (~below | arch[None, :]))
+    m = ndi.binary_closing(raw | shaded, structure=disk(6))
     return rgb, clean_mask(m)
 
 
@@ -319,7 +331,7 @@ def halfwidth(hh, z, wfun, L):
     return max(0.02, w - CORNER_I * (1.0 - math.sqrt(max(0.0, 1.0 - t * t))))
 
 
-def build_rings(zs, tops, bots, wfun, L, wfun_r=None):
+def build_rings(zs, tops, bots, wfun, L, wfun_r=None, clamps=()):
     rings = np.zeros((len(zs), LOOP, 3))
     for i, (z, top, bot) in enumerate(zip(zs, tops, bots)):
         wz = wfun
@@ -328,6 +340,9 @@ def build_rings(zs, tops, bots, wfun, L, wfun_r=None):
             wz = (lambda hh, s=s: (1 - s) * wfun(hh) + s * wfun_r(hh))
         hs = bot + (top - bot) * np.asarray(S_LEVELS)
         ws = [halfwidth(h, z, wz, L) for h in hs]
+        for zc, outer, rad in clamps:                  # 바퀴 구간: 차체 벽이 바퀴 바깥 면보다 안쪽이 되게 자른다
+            if abs(z - zc) <= rad:
+                ws = [min(w, outer) if h <= 2 * rad + 0.05 else w for w, h in zip(ws, hs)]
         wt = halfwidth(top, z, wz, L)
         pts = [(ws[k], hs[k], z) for k in range(5)]
         for t in (0.5, 0.0, -0.5):
@@ -516,7 +531,7 @@ def build_car(args, report):
     L, W, H = cfg["dims"]
     os.makedirs(args.work_dir, exist_ok=True)
 
-    rgb_s, msk_s = load_side(args.side)
+    rgb_s, msk_s = load_side(args.side, H)
     rgb_f, msk_f = load_photo(args.front, FRONT_THR.get(kind, 0.14))   # 흰 범퍼가 배경과 대비 0.14 아래면 임계값을 낮춘다
     rgb_r, msk_r = load_photo(args.rear, REAR_THR.get(kind, 0.14))   # 흰 차체와 밝은 배경의 대비가 낮으면 임계값을 낮춘다
     if cfg["side_front"] == "right":
@@ -559,7 +574,10 @@ def build_car(args, report):
     e_rear = np.clip((-zs - (L / 2 - 0.35)) / 0.35, 0, 1)      # 뒤 끝 아래 모서리를 올려 상자 바닥을 둥글린다 (뒤쪽만)
     bots = bots + 0.10 * e_rear ** 2
 
-    rings = build_rings(zs, tops, bots, wfun, L, wfun_r)
+    # 바퀴 노드의 바깥 면 x = 차체 벽(앞 폭) + WHEEL_OUT. 바퀴 구간의 차체 벽은 이 값을 넘지 않는다.
+    wheel_outer = float(wfun(cfg["radius"])) + WHEEL_OUT - 0.01   # 차체 벽은 바퀴 바깥 면보다 1 cm 안쪽
+    clamps = [(z_ax, wheel_outer, cfg["radius"]) for z_ax in [cfg["front_z"]] + list(cfg["rear_zs"])]
+    rings = build_rings(zs, tops, bots, wfun, L, wfun_r, clamps)
     rings = ndi.median_filter(rings, size=(5, 1, 1), mode="nearest")   # 단면 사이 한 칸짜리 튐 제거 (정점 방향)
     grid = grid_with_seam(rings)
     center = np.array([0.0, 0.6, 0.0])
