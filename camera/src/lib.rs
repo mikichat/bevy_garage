@@ -247,13 +247,6 @@ impl CameraLook {
     }
 }
 
-/// Free view keeps its current orientation as the base for the look offsets.
-#[derive(Default)]
-pub struct FreeCamera {
-    active: bool,
-    base_rotation: Quat,
-}
-
 /// Radians of look rotation per pixel of mouse motion.
 const LOOK_SENSITIVITY: f32 = 0.0025;
 const FIRST_PERSON_PITCH_LIMIT: f32 = 80.0 * std::f32::consts::PI / 180.0;
@@ -351,6 +344,15 @@ fn orbit_offsets(from: Vec3, at: Vec3, scale: f32, look: &CameraLook) -> (Vec3, 
         rot.mul_vec3(from * offset_scale),
         rot.mul_vec3(at * offset_scale),
     )
+}
+
+/// Free look pitch clamp. It never snaps a pose that already started outside
+/// the limit: it can move back toward the range but not further past it.
+fn clamp_free_pitch(start: f32, pitch: f32) -> f32 {
+    let limit = FIRST_PERSON_PITCH_LIMIT;
+    let min_pitch = (-limit).min(start);
+    let max_pitch = limit.max(start);
+    pitch.clamp(min_pitch, max_pitch)
 }
 
 fn view_look_rotation(look: &CameraLook) -> Quat {
@@ -553,7 +555,6 @@ pub fn camera_controller_system(
     )>,
     cursor: Query<&CursorOptions>,
     mut chase: Local<ChaseFollow>,
-    mut free_camera: Local<FreeCamera>,
 ) {
     let mut mouse_delta = Vec2::ZERO;
     for mouse_event in mouse_events.read() {
@@ -578,9 +579,6 @@ pub fn camera_controller_system(
     };
     let cursor_grab = cursor.single().ok().map(|cursor| cursor.grab_mode);
 
-    if follow.is_some() {
-        free_camera.active = false;
-    }
     if !matches!(follow, Some((CameraFollowView::Chase, _, _))) {
         // Leaving Chase clears its state, so re-entering snaps to the target.
         chase.reset();
@@ -591,17 +589,19 @@ pub fn camera_controller_system(
     } else {
         drag.active || cursor_grab.is_some_and(|mode| mode != CursorGrabMode::None)
     };
-    if looking && mouse_delta != Vec2::ZERO {
-        look.yaw += mouse_delta.x * LOOK_SENSITIVITY;
-        look.pitch -= mouse_delta.y * LOOK_SENSITIVITY;
-        let (min_pitch, max_pitch) = match follow {
-            Some((CameraFollowView::Driver | CameraFollowView::Windshield, _, _)) => {
-                (-FIRST_PERSON_PITCH_LIMIT, FIRST_PERSON_PITCH_LIMIT)
-            }
-            Some((_, from, _)) => orbit_pitch_bounds(from),
-            None => (-FIRST_PERSON_PITCH_LIMIT, FIRST_PERSON_PITCH_LIMIT),
-        };
-        look.pitch = look.pitch.clamp(min_pitch, max_pitch);
+    // Free looks rotate the camera directly instead of accumulating in CameraLook.
+    if let Some((view, from, _)) = follow {
+        if looking && mouse_delta != Vec2::ZERO {
+            look.yaw += mouse_delta.x * LOOK_SENSITIVITY;
+            look.pitch -= mouse_delta.y * LOOK_SENSITIVITY;
+            let (min_pitch, max_pitch) = match view {
+                CameraFollowView::Driver | CameraFollowView::Windshield => {
+                    (-FIRST_PERSON_PITCH_LIMIT, FIRST_PERSON_PITCH_LIMIT)
+                }
+                _ => orbit_pitch_bounds(from),
+            };
+            look.pitch = look.pitch.clamp(min_pitch, max_pitch);
+        }
     }
     if scroll_lines != 0.0 {
         look.zoom = zoom_by_scroll(look.zoom, scroll_lines);
@@ -650,10 +650,6 @@ pub fn camera_controller_system(
         return;
     };
     let mut tf = *camera_tf;
-    if !free_camera.active {
-        free_camera.active = true;
-        free_camera.base_rotation = tf.rotation;
-    }
 
     if active {
         let dt = time.delta_secs();
@@ -699,7 +695,13 @@ pub fn camera_controller_system(
             + options.velocity.z * dt * forward;
     }
 
-    tf.rotation = free_camera.base_rotation * view_look_rotation(&look);
+    // Only touch rotation when looking; idle frames keep the current pose.
+    if looking && mouse_delta != Vec2::ZERO {
+        let (yaw, pitch, _roll) = tf.rotation.to_euler(EulerRot::YXZ);
+        let yaw = yaw - mouse_delta.x * LOOK_SENSITIVITY;
+        let pitch = clamp_free_pitch(pitch, pitch - mouse_delta.y * LOOK_SENSITIVITY);
+        tf.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    }
     camera_tf.translation = tf.translation;
     camera_tf.rotation = tf.rotation;
     let (yaw, pitch, _roll) = tf.rotation.to_euler(EulerRot::YXZ);
@@ -1548,5 +1550,93 @@ mod tests {
         app.update();
         let (left_looked, _) = camera_pose(&mut app);
         assert!(left_looked.rotation.angle_between(moved.rotation) > 0.01);
+    }
+
+    #[test]
+    fn free_look_after_chase_keeps_horizon_level() {
+        // Entering Free from Chase starts with the camera pitched down at the car.
+        let mut app = camera_app(CameraFollowView::Chase);
+        app.update();
+        key_tap(&mut app, KeyCode::Digit0);
+        let (tilted, _) = camera_pose(&mut app);
+        assert!((tilted.rotation * Vec3::X).y.abs() < 1e-4);
+        assert!(
+            (tilted.rotation * Vec3::NEG_Z).y < -0.05,
+            "chase pose should look down at the car"
+        );
+
+        // Dragging sideways from that tilted pose must not roll the horizon.
+        press_button_frame(&mut app, MouseButton::Right);
+        send_motion(&mut app, Vec2::new(400.0, 0.0));
+        app.update();
+        let (turned, _) = camera_pose(&mut app);
+        let right = turned.rotation * Vec3::X;
+        assert!(
+            right.y.abs() < 1e-4,
+            "free look rolled the camera: right={right:?}"
+        );
+        assert!(
+            (turned.rotation * Vec3::NEG_Z).dot(tilted.rotation * Vec3::X) > 0.3,
+            "dragging right should turn the view right"
+        );
+
+        // Mouse look in Free is not accumulated in CameraLook.
+        assert_eq!(look_state(&app).yaw, 0.0);
+        assert_eq!(look_state(&app).pitch, 0.0);
+
+        // Idle frames after release leave the orientation untouched.
+        release_button_frame(&mut app, MouseButton::Right);
+        app.update();
+        assert_eq!(camera_pose(&mut app).0, turned);
+    }
+
+    #[test]
+    fn free_pitch_is_limited_without_snapping_outside_poses() {
+        let limit_deg = 80.0_f32;
+        let limit = limit_deg.to_radians();
+        let mut app = free_camera_app();
+        app.update();
+
+        press_button_frame(&mut app, MouseButton::Right);
+        send_motion(&mut app, Vec2::new(0.0, -4000.0));
+        app.update();
+        let (up, _) = camera_pose(&mut app);
+        let (_, pitch, roll) = up.rotation.to_euler(EulerRot::YXZ);
+        assert_close(pitch, limit, 1e-4, "free up pitch limit");
+        assert_close(roll, 0.0, 1e-5, "free up roll");
+
+        send_motion(&mut app, Vec2::new(0.0, 8000.0));
+        app.update();
+        let (down, _) = camera_pose(&mut app);
+        let (_, pitch, roll) = down.rotation.to_euler(EulerRot::YXZ);
+        assert_close(pitch, -limit, 1e-4, "free down pitch limit");
+        assert_close(roll, 0.0, 1e-5, "free down roll");
+        release_button_frame(&mut app, MouseButton::Right);
+
+        // A pose already past the limit is not snapped back to 80 degrees.
+        let mut tilted_app = free_camera_app();
+        let steep = 85.0_f32.to_radians();
+        set_camera_transform(
+            &mut tilted_app,
+            Transform::from_xyz(1.0, 2.0, 3.0).with_rotation(Quat::from_euler(
+                EulerRot::YXZ,
+                0.2,
+                steep,
+                0.0,
+            )),
+        );
+        tilted_app.update();
+        press_button_frame(&mut tilted_app, MouseButton::Right);
+        send_motion(&mut tilted_app, Vec2::new(0.0, -10.0));
+        tilted_app.update();
+        let (still_steep, _) = camera_pose(&mut tilted_app);
+        let (_, pitch, _) = still_steep.rotation.to_euler(EulerRot::YXZ);
+        assert_close(pitch, steep, 1e-3, "steep pose should not snap");
+        // Dragging back down still returns and respects the opposite limit.
+        send_motion(&mut tilted_app, Vec2::new(0.0, 4000.0));
+        tilted_app.update();
+        let (back, _) = camera_pose(&mut tilted_app);
+        let (_, pitch, _) = back.rotation.to_euler(EulerRot::YXZ);
+        assert_close(pitch, -limit, 1e-4, "steep pose returns to limit");
     }
 }
