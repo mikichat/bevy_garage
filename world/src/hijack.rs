@@ -252,14 +252,15 @@ pub fn parked_vehicle_transform(x: f32, z: f32, yaw: f32, kind: Option<VehicleKi
     Transform::from_xyz(x, spec.ground_offset(), z).with_rotation(Quat::from_rotation_y(yaw))
 }
 
-/// Queues turning off contacts between a parked car's body and its own wheels.
+/// Queues switching the contacts between a car's body and its own wheels.
 ///
-/// The parked body uses the obstacle group `STATIC_GROUP` so other cars hit it,
-/// which also lets it touch its wheels (their filter includes `STATIC_GROUP`).
-/// Rapier joints allow contacts by default, and the wheels overlap the body at
-/// spawn, so the first physics step pushes the car up at about 130 m/s. The
+/// A parked car's body uses the obstacle group `STATIC_GROUP` so other cars hit
+/// it, which also lets it touch its wheels (their filter includes
+/// `STATIC_GROUP`). Rapier joints allow contacts by default, so the wheels
+/// overlapping the body would push the car up at about 130 m/s. Contacts stay
+/// off while the car is parked and come back on when it is driven again. The
 /// command runs after the car's `CarWheels` exists and before physics steps.
-fn queue_parked_wheel_contacts_off(commands: &mut Commands, car: Entity) {
+pub fn queue_wheel_body_contacts(commands: &mut Commands, car: Entity, enabled: bool) {
     commands.queue(move |world: &mut World| {
         let Some(wheels) = world.get::<CarWheels>(car).map(|wheels| wheels.entities) else {
             return;
@@ -267,7 +268,7 @@ fn queue_parked_wheel_contacts_off(commands: &mut Commands, car: Entity) {
         for wheel in wheels {
             if let Some(mut impulse) = world.get_mut::<ImpulseJoint>(wheel) {
                 if let TypedJoint::GenericJoint(joint) = &mut impulse.data {
-                    joint.set_contacts_enabled(false);
+                    joint.set_contacts_enabled(enabled);
                 }
             }
         }
@@ -303,7 +304,7 @@ pub fn spawn_parked_vehicle(
             CarSpec::default(),
             1000.0,
         );
-        queue_parked_wheel_contacts_off(commands, car);
+        queue_wheel_body_contacts(commands, car, false);
         return car;
     };
     let spec = vehicle_spec(kind);
@@ -327,7 +328,7 @@ pub fn spawn_parked_vehicle(
         spec,
         kind.mass(),
     );
-    queue_parked_wheel_contacts_off(commands, car);
+    queue_wheel_body_contacts(commands, car, false);
     commands.entity(car).insert((kind, VehicleColor(color_index)));
     match (real, models) {
         (Some(real), Some(_models)) => {
