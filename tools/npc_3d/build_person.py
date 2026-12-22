@@ -24,9 +24,12 @@ import trimesh
 import fast_simplification
 from PIL import Image
 from scipy import ndimage as ndi
+from scipy.sparse import csr_matrix, identity, diags
+from scipy.sparse.csgraph import dijkstra
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
+from person_fit import fit_proportions, fit_depth, long_edge_count, drop_slivers, drop_islands  # noqa: E402
 
 JOINT_ORDER = [
     "pelvis", "spine", "head",
@@ -202,15 +205,43 @@ def split_legs_geometry(v, f, cut_y, half_width=0.014):
     return v2, f2, side_hint, stats
 
 
-def compute_weights(v, J, arms, meta, side_hint=None):
+def mesh_graph(v, faces):
+    """정점 연결 그래프 (변 길이 가중치). 메시 위 측지 거리 계산용."""
+    n = len(v)
+    e = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    e = np.unique(np.sort(e, axis=1), axis=0)
+    w = np.linalg.norm(v[e[:, 0]] - v[e[:, 1]], axis=1)
+    rows = np.concatenate([e[:, 0], e[:, 1]])
+    cols = np.concatenate([e[:, 1], e[:, 0]])
+    return csr_matrix((np.concatenate([w, w]), (rows, cols)), shape=(n, n))
+
+
+def geodesic_from(G, seeds):
+    """씨앗 정점 집합까지 메시 위 최단 거리. 닿지 않는 정점은 10 m로 둔다."""
+    d = dijkstra(G, directed=False, indices=seeds, min_only=True)
+    return np.where(np.isfinite(d), d, 10.0)
+
+
+def compute_weights(v, faces, J, arms, meta, side_hint=None, geo_margin=0.03, sh_blend=(-0.04, 0.07), smooth_iters=0):
+    """관절 가중치. 팔은 A자 원본 자세에서 팔 축 선분 거리와 메시 측지 거리로 몸통과 나눈다.
+
+    팔 씨앗: 팔 축 선분에 가까운 정점. 몸통 씨앗: 가슴 중앙 정점.
+    정점이 팔 씨앗에 측지적으로 더 가까우면 팔이다. 경계는 측지 거리차 ±0.03 m에서 부드럽게 섞는다.
+    """
     n = len(v)
     x, y, z = v[:, 0], v[:, 1], v[:, 2]
     W = np.zeros((n, len(JOINT_ORDER)), dtype=np.float64)
     side = np.where(x >= 0, 1, -1)
     if side_hint is not None:
         side = np.where(side_hint != 0, side_hint, side)
-    # --- 팔 ---
-    arm_claimed = np.zeros(n, dtype=bool)
+    hip_y = meta["hip_y"]; waist_y = meta["waist_y"]; neck_y = meta["neck_y"]
+    k = hip_y / 0.93
+    G = mesh_graph(v, faces)
+    torso_seeds = np.where((np.abs(x) < 0.06 * k) & (y > 0.98 * k) & (y < 1.22 * k))[0]
+    tg = geodesic_from(G, torso_seeds)
+    # --- 팔: 측지 거리로 팔 씨앗과 몸통 씨앗을 비교 ---
+    wA_total = np.zeros(n)
+    arm_parts = []
     for s in (+1, -1):
         sfx = "L" if s > 0 else "R"
         sh = J[f"upper_arm_{sfx}"]
@@ -218,40 +249,53 @@ def compute_weights(v, J, arms, meta, side_hint=None):
         rel = v - sh
         t = rel @ d
         radial = np.linalg.norm(rel - t[:, None] * d[None, :], axis=1)
-        elig = (t > -0.05) & (radial < 0.125) & (x * s > 0.10) & (y > 0.55) & (y < 1.54) & (side == s)
-        arm_claimed |= elig
-        sb = smoothstep(-0.04, 0.07, t)              # 어깨 경계: 몸통 <-> 팔
+        seeds = np.where((radial < 0.06) & (t > 0.25 * L) & (t < 0.85 * L) & (x * s > 0.12))[0]
+        ag = geodesic_from(G, seeds) if len(seeds) else np.full(n, 10.0)
+        reach = (ag < 9.99).astype(np.float64)  # 팔 씨앗에 닿지 않는 정점(다리 등)은 팔이 아니다
+        wA = smoothstep(-geo_margin, geo_margin, tg - ag) * (side == s) * reach
+        wA_total += wA
+        arm_parts.append((sfx, wA, t, L))
+    wA_total = np.clip(wA_total, 0.0, 1.0)
+    for sfx, wA, t, L in arm_parts:
+        sb = smoothstep(sh_blend[0], sh_blend[1], t)  # 어깨 경계: 몸통 <-> 팔
         elbow_t = 0.42 * L
         up = 1.0 - smoothstep(elbow_t - 0.055, elbow_t + 0.055, t)  # 팔꿈치 경계
         low = 1.0 - up
-        W[elig, JOINT_INDEX[f"upper_arm_{sfx}"]] += sb[elig] * up[elig]
-        W[elig, JOINT_INDEX[f"lower_arm_{sfx}"]] += sb[elig] * low[elig]
-        W[elig, JOINT_INDEX["spine"]] += (1.0 - sb[elig])
-    # --- 다리 ---
-    hip_y = meta["hip_y"]; waist_y = meta["waist_y"]; neck_y = meta["neck_y"]
-    leg_region = (~arm_claimed) & (y < hip_y + 0.06)
+        W[:, JOINT_INDEX[f"upper_arm_{sfx}"]] += wA * sb * up
+        W[:, JOINT_INDEX[f"lower_arm_{sfx}"]] += wA * sb * low
+        W[:, JOINT_INDEX["spine"]] += wA * (1.0 - sb)
+    # --- 몸통·다리 가중치 (팔이 아닌 정도만큼 곱한다) ---
+    Wb = np.zeros_like(W)
+    leg_region = y < hip_y + 0.06
     a = smoothstep(hip_y + 0.02, hip_y - 0.15, y)  # 0 골반 -> 1 다리
     lat = smoothstep(0.005, 0.06, np.abs(x))
     a = np.where(y > hip_y - 0.15, a * lat, a)
     kb = smoothstep(0.50 - 0.07, 0.50 + 0.07, y)  # 1 허벅지, 0 아래다리
     for s, sfx in ((+1, "L"), (-1, "R")):
         m = leg_region & (side == s)
-        W[m, JOINT_INDEX[f"upper_leg_{sfx}"]] += (a * kb)[m]
-        W[m, JOINT_INDEX[f"lower_leg_{sfx}"]] += (a * (1 - kb))[m]
-        W[m, JOINT_INDEX["pelvis"]] += (1 - a)[m]
-    # --- 몸통/머리 (팔·다리 영역이 아닌 정점) ---
-    torso = (~arm_claimed) & (~leg_region)
+        Wb[m, JOINT_INDEX[f"upper_leg_{sfx}"]] += (a * kb)[m]
+        Wb[m, JOINT_INDEX[f"lower_leg_{sfx}"]] += (a * (1 - kb))[m]
+        Wb[m, JOINT_INDEX["pelvis"]] += (1 - a)[m]
+    torso = ~leg_region
     sb = smoothstep(waist_y - 0.09, waist_y + 0.09, y)
     hb = smoothstep(neck_y - 0.025, neck_y + 0.06, y)
-    W[torso, JOINT_INDEX["pelvis"]] += (1 - sb)[torso]
-    W[torso, JOINT_INDEX["spine"]] += (sb * (1 - hb))[torso]
-    W[torso, JOINT_INDEX["head"]] += (sb * hb)[torso]
+    Wb[torso, JOINT_INDEX["pelvis"]] += (1 - sb)[torso]
+    Wb[torso, JOINT_INDEX["spine"]] += (sb * (1 - hb))[torso]
+    Wb[torso, JOINT_INDEX["head"]] += (sb * hb)[torso]
+    W += (1.0 - wA_total)[:, None] * Wb
     s = W.sum(1)
     bad = s < 1e-9
     if bad.any():
         W[bad, JOINT_INDEX["pelvis"]] = 1.0
         s = W.sum(1)
     W /= s[:, None]
+    if smooth_iters > 0:
+        # 메시 위에서 가중치를 이웃과 섞어 경계의 기울기를 완만하게 한다 (관절 회전 시 삼각형 늘어짐 완화)
+        adj = (G != 0).astype(np.float64) + identity(n, format="csr")
+        P = diags(1.0 / np.asarray(adj.sum(1)).ravel()) @ adj
+        for _ in range(smooth_iters):
+            W = 0.5 * W + 0.5 * (P @ W)
+        W /= W.sum(1, keepdims=True)
     idx = np.argsort(-W, axis=1)[:, :4]
     vals = np.take_along_axis(W, idx, axis=1)
     vals /= vals.sum(1, keepdims=True)
@@ -400,8 +444,9 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
         head = smoothstep(neck_y - 0.05, neck_y, P[..., 1])
         wf_head = smoothstep(-0.75, -0.15, nz)
         wf = wf * (1 - head) + wf_head * head
-    vf = (fa > 0.25).astype(np.float64)
-    vb = (ba > 0.25).astype(np.float64)
+    # 사진 가장자리의 반투명 픽셀은 배경 회색이 섞여 흰 줄이 되므로 알파 0.9 이상만 쓴다
+    vf = (fa > 0.9).astype(np.float64)
+    vb = (ba > 0.9).astype(np.float64)
     wf_eff = wf * vf
     wb_eff = (1 - wf) * vb
     ssum = wf_eff + wb_eff
@@ -410,15 +455,21 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
     # 사진이 닿지 않는 텍셀(실루엣 밖, 차트 여백)은 가장 가까운 유효 텍셀의 옷 색으로 채운다.
     col = col_valid
     if (~valid).any() and valid.any():
-        ind = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
-        near = col_valid[ind[0], ind[1]]
-        # 가장자리 줄무늬를 줄이려고 채운 텍셀만 유효 텍셀의 가우시안 평균으로 부드럽게 바꾼다.
+        # 사진이 닿지 않는 텍셀(귀 바깥, 어깨 바깥)은 가까운 유효 텍셀의 가우시안 평균으로 채운다.
+        # 텍스처 공간의 가장 가까운 텍셀 색을 그대로 쓰면 밝은 줄무늬가 생기므로 넓은 평균을 쓴다.
         w = valid.astype(np.float64)
-        s = size / 256.0
-        den = ndi.gaussian_filter(w, s)
-        num = ndi.gaussian_filter(col_valid * w[..., None], sigma=(s, s, 0))
-        smooth = num / np.maximum(den, 1e-6)[..., None]
-        col = np.where(valid[..., None], col_valid, np.where((den > 1e-3)[..., None], smooth, near))
+        wc = col_valid * w[..., None]
+        fill = np.zeros_like(col_valid)
+        done = np.zeros(valid.shape, dtype=bool)
+        for sig in (size / 64.0, size / 16.0):
+            den = ndi.gaussian_filter(w, sig)
+            num = ndi.gaussian_filter(wc, sigma=(sig, sig, 0))
+            ok = (den > 1e-3) & ~done
+            fill[ok] = (num / np.maximum(den, 1e-6)[..., None])[ok]
+            done |= ok
+        mean_col = wc.sum((0, 1)) / max(float(w.sum()), 1.0)
+        fill[~done] = mean_col
+        col = np.where(valid[..., None], col_valid, fill)
     # 음영 완화는 머리 밖에만 적용한다 (얼굴은 앞 사진 색을 그대로 쓴다).
     toned = tone_down_shading(col, valid, strength=0.3, sigma=size / 20.0)
     col = np.where((head > 0.5)[..., None], col, toned)
@@ -428,6 +479,9 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
     if m.any():
         gain = float((col_valid @ lum_w)[m].mean()) / max(float((col @ lum_w)[m].mean()), 1e-6)
         col = col * gain
+    # 앞을 보는 텍셀은 앞 사진 색을 그대로 쓴다 (음영 완화·밝기 보정 제외)
+    front_only = valid & (wf > 0.98) & (vf > 0.5)
+    col = np.where(front_only[..., None], frgb, col)
     col = np.clip(col, 0, 1).astype(np.float32)
     bad_sample = cov & (~valid)
     return col, {"front_weight_mean": float(wf[cov].mean()), "covered_ratio": float(cov.mean()),
@@ -530,6 +584,12 @@ def main():
     ap.add_argument("--tex-size", type=int, default=1024)
     ap.add_argument("--far-tex-size", type=int, default=512)
     ap.add_argument("--tilt", type=float, default=0.17)
+    ap.add_argument("--arm-margin", type=float, default=0.03, help="팔/몸통 측지 거리 전이 폭 (m)")
+    ap.add_argument("--weight-smooth", type=int, default=30, help="관절 가중치 이웃 평균 반복 횟수")
+    ap.add_argument("--min-faces", type=int, default=30, help="이보다 면이 적은 떠 있는 조각 제거")
+    ap.add_argument("--min-edge", type=float, default=0.003, help="이보다 짧은 변을 가진 조각 삼각형 제거 (m)")
+    ap.add_argument("--sh-blend-lo", type=float, default=-0.04)
+    ap.add_argument("--sh-blend-hi", type=float, default=0.07)
     args = ap.parse_args()
     os.makedirs(args.work_dir, exist_ok=True)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
@@ -549,6 +609,12 @@ def main():
     back = load_cutout(args.back)
     report["front_bbox"] = front["bbox"]; report["back_bbox"] = back["bbox"]
 
+    # 사진 실루엣에 맞춰 어깨·허리·골반 폭을 맞추고, 몸통 두께가 얇으면 z를 늘린다
+    v_norm, fit_info = fit_proportions(v_norm, f, args.front)
+    v_norm, depth_info = fit_depth(v_norm, f)
+    report["proportion_fit"] = fit_info
+    report["depth_fit"] = depth_info
+
     J_A, arms_A, meta = detect_joints(v_norm, args.height)
     report["joints_apose"] = {k: [round(float(x), 4) for x in val] for k, val in J_A.items()}
     report["arm_info"] = {k: {"direction": [round(float(x), 4) for x in a["direction"]],
@@ -558,6 +624,8 @@ def main():
         v_s, f_s = simplify(v_norm, f, tris)
         # TripoSR가 붙여 놓은 다리 안쪽 막을 잘라 좌/우 다리를 분리한다(걷기 자세 늘어짐 방지).
         v_s, f_s, side_hint, leg_stats = split_legs_geometry(v_s, f_s, meta["hip_y"] - 0.10)
+        f_s, leg_stats["slivers_removed"] = drop_slivers(v_s, f_s, args.min_edge)
+        f_s, leg_stats["islands_removed"] = drop_islands(v_s, f_s, args.min_faces)
         m = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
         if m.volume < 0:
             f_s = f_s[:, ::-1].copy()
@@ -571,8 +639,11 @@ def main():
                                   neck_y=meta["neck_y"])
         jpeg, tw, th = encode_jpeg(col, jpeg_quality, tex_path)
         # 가중치 & 팔 내리기
-        jidx, jw = compute_weights(v_s, J_A, arms_A, meta, side_hint=side_hint)
+        jidx, jw = compute_weights(v_s, faces, J_A, arms_A, meta, side_hint=side_hint,
+                                   geo_margin=args.arm_margin, sh_blend=(args.sh_blend_lo, args.sh_blend_hi),
+                                   smooth_iters=args.weight_smooth)
         v_bind, J_bind, lower_info = lower_arms(v_s, jidx, jw, J_A, arms_A, tilt=args.tilt)
+        n_long, max_long = long_edge_count(v_s, v_bind, faces)
         mb = trimesh.Trimesh(vertices=v_bind, faces=faces, process=False)
         f_bind = faces.copy()
         if mb.volume < 0:
@@ -593,6 +664,7 @@ def main():
             "texture": {"size": [tw, th], "bytes": len(jpeg), "path": tex_path},
             "glb_bytes": len(glb_bytes),
             "lower": lower_info, "texture_info": tinfo,
+            "longedge_lowered": {"tris_over_2p5x": n_long, "max_ratio": round(max_long, 3)},
             "joints_bind": {k: [round(float(x), 4) for x in val] for k, val in J_bind.items()},
             "weight_stats": {"max_influences": int((jw2 > 0).sum(1).max()),
                              "min_weight_sum": round(float(jw2.sum(1).min()), 5),
