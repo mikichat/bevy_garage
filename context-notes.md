@@ -150,3 +150,7 @@
 - 이미지→3D 조사(워커 npc-research): Hunyuan3D 2.0·2.1은 라이선스가 한국을 제외해 쓰지 않는다. SAM 3D Body와 Stable Fast 3D는 계정 승인이 필요하고, SAM 3D Body는 산출물 재배포 조건이 불명확하다. TRELLIS·Step1X-3D는 8GB VRAM에 맞지 않는다. TripoSR은 MIT, 1.68GB이며 VRAM은 공식 수치를 확인하지 못했다.
 - 이 PC의 Blender 4.3은 폴더만 남아 있고 `blender.exe`가 없다. Blender 없이 Python으로 리깅·GLB 출력하는 쪽을 먼저 검토한다.
 - 사용자가 TripoSR 다운로드를 승인했다(2026-12-22). ComfyUI와 분리된 `target/npc_3d/` venv에 설치한다. 걷기는 애니메이션 클립 대신 동기화된 `swing` 값으로 관절을 직접 돌린다.
+- 통합 실행에서 NPC 차가 플레이어 차를 최대 110 m/s로 날리는 버그를 찾았다. 물리 `substeps: 20`에서 `KinematicPositionBased` 차체의 한 스텝 이동이 첫 substep에 끝나 접촉 속도가 20배로 계산된다(5 m/s 접촉에서 97.8 m/s 재현). `KinematicVelocityBased`로 바꾼다. `Fixed`는 NPC가 정지 차를 통과해 쓰지 않는다.
+- NPC가 장애물의 중심점만 보고 폭을 무시해, 차선 중심에서 약 1.2 m 벗어난 플레이어를 들이받았다. 장애물 반폭을 더해 판정한다.
+- 속도만 주는 방식은 차체가 논리 위치에서 벗어날 수 있어 위치 오차 보정을 추가하기로 했다. 확인 전에는 푸시하지 않는다.
+- MCode 5시간 한도가 소진되어(2026-12-22) 남은 9차 작업은 Haiku 워커가 이어받았다.
