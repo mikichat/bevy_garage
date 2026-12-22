@@ -30,14 +30,14 @@ sys.path.insert(0, HERE)
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
-# side_front: 옆 사진에서 앞쪽이 있는 쪽. thr: 실루엣 밝기 차이 기준 (대비가 낮은 사진은 낮춘다).
+# side_front: 옆 사진에서 앞쪽이 있는 쪽. 옆 사진 마스크는 load_side가 맡는다 (차종별 임계값 없음).
 KINDS = {
-    "sedan": {"dims": (4.6, 1.8, 1.45), "front_z": 1.40, "rear_zs": (-1.45,), "radius": 0.33, "width": 0.22, "side_front": "left", "thr": 0.14},
-    "hatchback": {"dims": (3.9, 1.75, 1.5), "front_z": 1.15, "rear_zs": (-1.25,), "radius": 0.31, "width": 0.20, "side_front": "left", "thr": 0.06},
-    "suv": {"dims": (4.8, 1.95, 1.8), "front_z": 1.45, "rear_zs": (-1.48,), "radius": 0.39, "width": 0.24, "side_front": "left", "thr": 0.14},
-    "van": {"dims": (5.2, 2.0, 2.3), "front_z": 1.65, "rear_zs": (-1.70,), "radius": 0.40, "width": 0.24, "side_front": "right", "thr": 0.14},
-    "bus": {"dims": (11.5, 2.5, 3.2), "front_z": 3.60, "rear_zs": (-3.40,), "radius": 0.50, "width": 0.30, "side_front": "right", "thr": 0.14},
-    "truck": {"dims": (7.5, 2.4, 3.0), "front_z": 2.35, "rear_zs": (-1.35, -2.55), "radius": 0.48, "width": 0.30, "side_front": "left", "thr": 0.14},
+    "sedan": {"dims": (4.6, 1.8, 1.45), "front_z": 1.40, "rear_zs": (-1.45,), "radius": 0.33, "width": 0.22, "side_front": "left"},
+    "hatchback": {"dims": (3.9, 1.75, 1.5), "front_z": 1.15, "rear_zs": (-1.25,), "radius": 0.31, "width": 0.20, "side_front": "left"},
+    "suv": {"dims": (4.8, 1.95, 1.8), "front_z": 1.45, "rear_zs": (-1.48,), "radius": 0.39, "width": 0.24, "side_front": "left"},
+    "van": {"dims": (5.2, 2.0, 2.3), "front_z": 1.65, "rear_zs": (-1.70,), "radius": 0.40, "width": 0.24, "side_front": "right"},
+    "bus": {"dims": (11.5, 2.5, 3.2), "front_z": 3.60, "rear_zs": (-3.40,), "radius": 0.50, "width": 0.30, "side_front": "right"},
+    "truck": {"dims": (7.5, 2.4, 3.0), "front_z": 2.35, "rear_zs": (-1.35, -2.55), "radius": 0.48, "width": 0.30, "side_front": "left"},
 }
 
 N_ST = 56
@@ -63,7 +63,7 @@ WHITE_TARGET = 225 / 255    # 차체 흰색 중앙값 목표 (sRGB 약 225)
 PHOTO_TABLE = {
     "front": {
         "hatchback": {"rows": [820, 790, 752, 470, 350, 328], "ys": [0.0, 0.13, 0.279, 1.05, 1.406, 1.5],
-                      "cols": (210, 815), "bottom": 820, "tyre_cols": [(210, 292), (730, 816)]},
+                      "cols": (210, 815), "bottom": 752, "tyre_cols": [(210, 292), (730, 816)]},
         "van": {"rows": [838, 778, 518, 362, 268], "ys": [0.0, 0.289, 1.339, 1.89, 2.3],
                 "cols": (275, 750), "bottom": 778, "tyre_cols": [(275, 335), (688, 750)]},
         "truck": {"rows": [888, 800, 548, 368, 225], "ys": [0.0, 0.42, 1.45, 2.3, 3.0],
@@ -77,6 +77,9 @@ PHOTO_TABLE = {
     },
 }
 
+
+# 앞 사진 마스크 임계값 (기본 0.14). 해치백 앞 범퍼는 흰색이 배경과 대비 0.14 아래라 0.07로 낮춘다 (빠지면 밝은 판으로 채워진다).
+FRONT_THR = {"hatchback": 0.07}
 
 # 뒤 사진 마스크 임계값 (기본 0.14). SUV 뒤 사진은 흰 차체와 배경 대비가 0.07이라 0.14이면 차체가 빠진다.
 REAR_THR = {"suv": 0.05}
@@ -132,6 +135,22 @@ def clean_mask(m, r=4):
         sizes = ndi.sum(m, lab, index=np.arange(1, n + 1))
         m = lab == (1 + int(np.argmax(sizes)))
     return ndi.binary_fill_holes(m)
+
+
+SIDE_LIGHT = 0.08   # 옆 사진: 배경보다 이만큼 밝은 픽셀은 흰 차체
+SIDE_DARK = 0.30    # 옆 사진: 이보다 어두운 픽셀은 타이어·유리·하부. 그 사이 중간 밝기(바닥 그림자)는 뺀다
+
+
+def load_side(path):
+    """옆 사진 실루엣: 흰 차체와 어두운 부분만 차로 본다. 바닥 그림자는 중간 밝기라 빠진다."""
+    arr = np.asarray(Image.open(path).convert("RGBA"))
+    rgb = arr[..., :3].astype(np.float64) / 255.0
+    if arr[..., 3].min() < 128:
+        return rgb, clean_mask(arr[..., 3] > 127)
+    lum = rgb @ np.array([0.299, 0.587, 0.114])
+    bg = float(np.median(np.concatenate([lum[:24].ravel(), lum[-24:].ravel()])))
+    m = ndi.binary_closing((lum > bg + SIDE_LIGHT) | (lum < SIDE_DARK), structure=disk(6))
+    return rgb, clean_mask(m)
 
 
 def load_photo(path, thr):
@@ -497,8 +516,8 @@ def build_car(args, report):
     L, W, H = cfg["dims"]
     os.makedirs(args.work_dir, exist_ok=True)
 
-    rgb_s, msk_s = load_photo(args.side, cfg["thr"])
-    rgb_f, msk_f = load_photo(args.front, 0.14)
+    rgb_s, msk_s = load_side(args.side)
+    rgb_f, msk_f = load_photo(args.front, FRONT_THR.get(kind, 0.14))   # 흰 범퍼가 배경과 대비 0.14 아래면 임계값을 낮춘다
     rgb_r, msk_r = load_photo(args.rear, REAR_THR.get(kind, 0.14))   # 흰 차체와 밝은 배경의 대비가 낮으면 임계값을 낮춘다
     if cfg["side_front"] == "right":
         rgb_s = rgb_s[:, ::-1].copy(); msk_s = msk_s[:, ::-1].copy()
@@ -521,6 +540,9 @@ def build_car(args, report):
         method = "table"
     amap = AxleMap(x0, x1, xf, xr, L, cfg["front_z"], rear_table if kind == "truck" else cfg["rear_zs"][0])
     r_px = cfg["radius"] / H * hpx
+    report["wheel_px"] = {"front": [round(float(xf), 1), round(float(ground - r_px), 1), round(float(r_px), 1)],
+                          "rear": [round(float(xr), 1), round(float(ground - r_px), 1), round(float(r_px), 1)],
+                          "ground_px": ground}
 
     zc, top_m, bot_m = side_profile(msk_s, amap, H, ground, y0, hpx, [xf, xr], r_px)
     yf, hf = front_width(msk_f, W, H, kind)
