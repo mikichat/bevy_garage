@@ -1194,7 +1194,7 @@ pub(crate) fn spawn_npc_car(
             CollisionGroups::new(STATIC_GROUP, Group::ALL),
         ))
         .id();
-    spawn_vehicle_visual(
+    let visual = spawn_vehicle_visual(
         commands,
         parent,
         models,
@@ -1203,6 +1203,17 @@ pub(crate) fn spawn_npc_car(
         dims.height * 0.5,
         true,
     );
+    if let Some(real) = &models.real {
+        crate::npc_models::attach_car_far(
+            commands,
+            parent,
+            visual,
+            real,
+            kind,
+            color_index,
+            dims.height * 0.5,
+        );
+    }
     parent
 }
 
