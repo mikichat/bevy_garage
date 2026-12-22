@@ -1206,6 +1206,149 @@ pub(crate) fn spawn_npc_car(
     parent
 }
 
+/// Time constant of the body loop, s. The velocity command is set so the body reaches
+/// the target after this frame's physics steps, plus a correction of the error divided
+/// by (physics time of this frame + this constant). Only the part of the error that a
+/// frame cannot remove is left over: about `FOLLOW_TIME_CONSTANT / (T + constant)` of it,
+/// with T one 1/60 s step. The gain itself is 1/constant (50/s) on frames without a
+/// step. Measured: a plain proportional loop at 10/s left 0.38 m (5 to 30 ms frames).
+const FOLLOW_TIME_CONSTANT: f32 = 0.02;
+/// Cap on the correction speed, m/s. A body that is far behind catches up at no more
+/// than this speed over the target's own, so a tracked car cannot hit harder than that.
+const FOLLOW_MAX_CORRECTION: f32 = 4.0;
+/// Cap on the heading correction, rad/s.
+const FOLLOW_MAX_YAW_CORRECTION: f32 = 3.0;
+/// Horizontal error beyond which the body is moved directly instead of steered:
+/// spawns, long stalls and server jumps.
+const FOLLOW_SNAP_DISTANCE: f32 = 2.0;
+/// Still-target deadband: a stopped car within this distance of its stop point holds
+/// zero velocity. Below about 0.07 m/s a body loses its motion to f32 rounding at
+/// 1400 m from the origin, so a smaller correction would only leave a stored velocity.
+const FOLLOW_STOP_DEADBAND: f32 = 0.02;
+/// Target speed below which the target counts as still, m/s.
+const FOLLOW_STOP_SPEED: f32 = 0.05;
+
+/// Motion a kinematic body should follow this frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FollowTarget {
+    /// Body centre, y included.
+    pub position: Vec3,
+    /// Heading as yaw around +Y; 0 faces +Z.
+    pub yaw: f32,
+    /// Horizontal velocity of the target over the last frame.
+    pub velocity: Vec3,
+    /// Yaw rate of the target over the last frame, rad/s.
+    pub yaw_rate: f32,
+}
+
+impl FollowTarget {
+    /// Target at `position`/`yaw` that moved there from `prev_position`/`prev_yaw`
+    /// over `dt` seconds.
+    pub(crate) fn moving(
+        position: Vec3,
+        yaw: f32,
+        prev_position: Vec3,
+        prev_yaw: f32,
+        dt: f32,
+    ) -> Self {
+        Self {
+            position,
+            yaw,
+            velocity: flat(position - prev_position) / dt,
+            yaw_rate: wrap_angle(yaw - prev_yaw) / dt,
+        }
+    }
+}
+
+/// Yaw of a horizontal heading; `Quat::from_rotation_y(yaw_of(f))` maps +Z to `f`.
+pub(crate) fn yaw_of(forward: Vec3) -> f32 {
+    forward.x.atan2(forward.z)
+}
+
+/// Wraps an angle to (-PI, PI].
+pub(crate) fn wrap_angle(angle: f32) -> f32 {
+    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+/// Physics time that the next physics run simulates for a frame of `frame_dt` seconds.
+/// Replays rapier's accumulator (`diff += delta`, then one step per `diff > 0`,
+/// `diff -= step`), so the prediction matches the steps the frame will run exactly.
+/// `diff` is `SimulationToRenderTime::diff` and `delta` the raw frame time.
+pub(crate) fn physics_time_this_frame(
+    timestep: Option<TimestepMode>,
+    diff: f32,
+    delta: f32,
+) -> f32 {
+    match timestep {
+        Some(TimestepMode::Interpolated { dt, .. }) if dt > 0.0 => {
+            let mut remaining = diff + delta;
+            let mut steps = 0usize;
+            while remaining > 0.0 {
+                remaining -= dt;
+                steps += 1;
+            }
+            steps as f32 * dt
+        }
+        _ => delta,
+    }
+}
+
+/// Velocity command that carries `body` to `target` at the end of this frame's physics,
+/// `step_time` seconds from now: the target's own velocity, plus the correction that
+/// removes the error left after that motion. Heading works the same way. The vertical
+/// velocity is always zero, so height never drifts.
+pub(crate) fn follow_velocity(
+    body: Transform,
+    target: &FollowTarget,
+    step_time: f32,
+) -> (Vec3, Vec3) {
+    if step_time <= 0.0 {
+        // No physics step runs this frame, so the body does not move: a correction
+        // now would only leave a stored velocity behind. The target's velocity is enough.
+        return (target.velocity, Vec3::Y * target.yaw_rate);
+    }
+    let feed = target.velocity * step_time;
+    let error = flat(target.position - body.translation) - feed;
+    // A settled stop keeps zero velocity: below this error a still target gets no correction.
+    let settled = target.velocity.length() < FOLLOW_STOP_SPEED
+        && flat(target.position - body.translation).length() < FOLLOW_STOP_DEADBAND;
+    let correction = if settled {
+        Vec3::ZERO
+    } else {
+        (error / (step_time + FOLLOW_TIME_CONSTANT)).clamp_length_max(FOLLOW_MAX_CORRECTION)
+    };
+    let yaw_error =
+        wrap_angle(target.yaw - yaw_of(body.rotation * Vec3::Z)) - target.yaw_rate * step_time;
+    let yaw_correction = (yaw_error / (step_time + FOLLOW_TIME_CONSTANT))
+        .clamp(-FOLLOW_MAX_YAW_CORRECTION, FOLLOW_MAX_YAW_CORRECTION);
+    (
+        target.velocity + correction,
+        Vec3::Y * (target.yaw_rate + yaw_correction),
+    )
+}
+
+/// Steers a physics body onto `target` for this frame. Returns the (position, rotation)
+/// to move the body to when it is too far off, or `None` while steering. Takes only the
+/// velocity: a `Transform` must not be borrowed mutably on the steering path, because a
+/// changed rendered transform is written back into rapier and teleports the body.
+pub(crate) fn follow_target(
+    target: &FollowTarget,
+    body: Transform,
+    step_time: f32,
+    velocity: &mut Velocity,
+) -> Option<(Vec3, Quat)> {
+    if flat(target.position - body.translation).length() > FOLLOW_SNAP_DISTANCE {
+        velocity.linear = target.velocity;
+        velocity.angular = Vec3::Y * target.yaw_rate;
+        Some((target.position, Quat::from_rotation_y(target.yaw)))
+    } else {
+        let (linear, angular) = follow_velocity(body, target, step_time);
+        velocity.linear = linear;
+        velocity.angular = angular;
+        None
+    }
+}
+
 /// Moves NPC cars along lanes, turns at intersections, obeys signals, keeps distance
 /// from the car ahead, and stops for the player or any physical car in front of it.
 /// Player cars, physical cars and pedestrians that NPC traffic must avoid.
@@ -1235,9 +1378,25 @@ type NpcDriveQuery<'w, 's> = Query<
         &'static mut Transform,
         Option<&'static VehicleKind>,
         Option<&'static mut Velocity>,
+        Option<&'static RapierRigidBodyHandle>,
     ),
     With<NpcCar>,
 >;
+
+/// Rapier body pose of a car, or `fallback` before its body exists.
+pub(crate) fn physics_body_pose(
+    physics: Option<&RapierContext>,
+    handle: Option<&RapierRigidBodyHandle>,
+    fallback: &Transform,
+) -> Transform {
+    let body = physics
+        .zip(handle)
+        .and_then(|(physics, handle)| physics.rigidbody_set.bodies.get(handle.0));
+    match body {
+        Some(body) => bevy_rapier3d::utils::iso_to_transform(body.position()),
+        None => *fallback,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn traffic_drive_system(
@@ -1246,6 +1405,9 @@ pub fn traffic_drive_system(
     graph: Res<RoadGraph>,
     corner_graph: Option<Res<CornerGraph>>,
     physics_contexts: Query<(), With<RapierConfiguration>>,
+    rapier: ReadRapierContext,
+    timestep: Option<Res<TimestepMode>>,
+    sim_time: Query<&SimulationToRenderTime>,
     mut npcs: NpcDriveQuery,
     obstacles: TrafficObstaclesQuery,
     mut rng: Local<Option<StdRng>>,
@@ -1312,7 +1474,7 @@ pub fn traffic_drive_system(
     snapshots.clear();
     let snapshot_index = &mut scratch.snapshot_index;
     snapshot_index.clear();
-    for (entity, car, _, kind, _) in npcs.iter() {
+    for (entity, car, _, kind, _, _) in npcs.iter() {
         let kind = kind.copied().unwrap_or(VehicleKind::Sedan);
         snapshot_index.insert(entity, snapshots.len());
         snapshots.push(NpcSnapshot::new(&graph, car, kind.dims().half_length()));
@@ -1320,7 +1482,17 @@ pub fn traffic_drive_system(
     scratch.lane_buckets.rebuild(snapshots);
     scratch.obstacle_buckets.rebuild(obstacle_list);
 
-    for (entity, mut car, mut transform, kind, velocity) in npcs.iter_mut() {
+    let physics = if physics_driven {
+        rapier.single().ok()
+    } else {
+        None
+    };
+    let step_time = physics_time_this_frame(
+        timestep.map(|timestep| *timestep),
+        sim_time.single().map_or(0.0, |sim| sim.diff),
+        time.delta_secs(),
+    );
+    for (entity, mut car, mut transform, kind, velocity, handle) in npcs.iter_mut() {
         let Some(&index) = scratch.snapshot_index.get(&entity) else {
             continue;
         };
@@ -1532,19 +1704,24 @@ pub fn traffic_drive_system(
 
         let (ground_pos, forward) = car_pose(&graph, &car);
         if physics_driven {
-            // Feed Rapier the real displacement of this frame. A kinematic velocity
-            // body integrates it across every substep and the solver sees the
-            // actual speed, while the continuous velocity keeps the car from being
-            // teleported 20x in the first substep.
-            let linear = (ground_pos - my_pos) / dt;
-            let old_yaw = my_forward.x.atan2(my_forward.z);
-            let new_yaw = forward.x.atan2(forward.z);
-            let yaw_delta = (new_yaw - old_yaw + std::f32::consts::PI)
-                .rem_euclid(std::f32::consts::TAU)
-                - std::f32::consts::PI;
+            // Closed loop on the physics body: feed-forward is this frame's logical
+            // motion, the correction pulls the body back onto the logical pose. Rapier
+            // writes the (interpolated) transform, so it is only set on a snap.
+            let target = FollowTarget::moving(
+                ground_pos + Vec3::Y * center_y,
+                yaw_of(forward),
+                my_pos + Vec3::Y * center_y,
+                yaw_of(my_forward),
+                dt,
+            );
+            let body = physics_body_pose(physics.as_ref(), handle, &transform);
             if let Some(mut velocity) = velocity {
-                velocity.linear = linear;
-                velocity.angular = Vec3::Y * (yaw_delta / dt);
+                if let Some((position, rotation)) =
+                    follow_target(&target, body, step_time, &mut velocity)
+                {
+                    transform.translation = position;
+                    transform.rotation = rotation;
+                }
             }
         } else {
             transform.translation = ground_pos + Vec3::Y * center_y;

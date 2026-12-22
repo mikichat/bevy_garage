@@ -345,6 +345,9 @@ impl Plugin for WorldPlugin {
 }
 
 #[cfg(test)]
+mod npc_follow_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
