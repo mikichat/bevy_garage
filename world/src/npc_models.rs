@@ -634,9 +634,9 @@ fn load_npc_models(mut commands: Commands, server: Option<Res<AssetServer>>) {
     }
 }
 
-/// Seconds after a hijacked car's wheel nodes are linked before their rest pose is taken.
-/// The car drops onto its suspension in that time; the pose is taken once it has settled.
-const WHEEL_SETTLE_SECS: f32 = 1.0;
+/// Largest suspension travel, in metres, that a wheel node follows up or down from its GLB
+/// rest height. Airborne or bouncing wheels are held inside the arch within this range.
+const WHEEL_TRAVEL: f32 = 0.2;
 
 /// Marks the visual root of a hijacked car. Its car GLB wheel nodes follow the physical
 /// wheels of `car` (the drivable body that owns `CarWheels`), so the wheels keep their
@@ -656,16 +656,20 @@ impl PhysicalWheelRig {
 
 /// Links one car GLB wheel node to the physical wheel it follows.
 #[derive(Component)]
-struct WheelNodeLink {
+pub struct WheelNodeLink {
     rig: Entity,
-    car: Entity,
+    pub car: Entity,
     physical: Entity,
-    /// The node's GLB transform, relative to its scene parent.
-    rest: Transform,
-    /// Physical wheel pose relative to the car when the car had settled.
-    calibration: Option<Affine3A>,
-    /// Time after which `calibration` is taken.
-    calibrate_at: f32,
+    /// GLB centre of the node in the car frame. Its X and Z stay here.
+    pub rest_center: Vec3,
+    /// Whether the physical wheel is on the car's left side.
+    pub left: bool,
+}
+
+/// Rotation of a physical wheel at rest, in the car frame. Its Y axis, the axle, lies along
+/// the car's X axis: +X for right wheels, -X for left ones.
+fn wheel_rest_rotation(left: bool) -> Quat {
+    Quat::from_rotation_z(if left { FRAC_PI_2 } else { -FRAC_PI_2 })
 }
 
 /// Physical wheel pose relative to the car body, scale ignored.
@@ -674,41 +678,49 @@ fn relative_wheel_pose(car: Transform, wheel: Transform) -> Affine3A {
         * Affine3A::from_rotation_translation(wheel.rotation, wheel.translation)
 }
 
-/// Local transform of a wheel node under its visual root. The node moves with the
-/// physical wheel by the change since calibration, so it keeps its GLB rest pose when
-/// the car has not moved relative to its wheels.
+/// Local transform of a wheel node under its visual root. X and Z stay at the GLB centre.
+/// Height follows the physical wheel within `WHEEL_TRAVEL`. Rotation is the physical wheel's
+/// car-frame rotation without the rest rotation, so only steer and spin remain. Both are
+/// applied about the node's own centre.
 fn wheel_node_local(
     car: Transform,
     wheel: Transform,
     rig: Transform,
-    calibration: Affine3A,
-    rest: Transform,
+    rest_center: Vec3,
+    left: bool,
 ) -> Transform {
-    let motion = relative_wheel_pose(car, wheel) * calibration.inverse();
+    let (_, physical_rotation, physical_centre) =
+        relative_wheel_pose(car, wheel).to_scale_rotation_translation();
+    let centre = Vec3::new(
+        rest_center.x,
+        physical_centre
+            .y
+            .clamp(rest_center.y - WHEEL_TRAVEL, rest_center.y + WHEEL_TRAVEL),
+        rest_center.z,
+    );
+    let rotation = physical_rotation * wheel_rest_rotation(left).inverse();
     let rig_pose = Affine3A::from_rotation_translation(rig.rotation, rig.translation);
-    let rest_pose = Affine3A::from_rotation_translation(rest.rotation, rest.translation);
-    let (_, rotation, translation) =
-        (rig_pose.inverse() * motion * rig_pose * rest_pose).to_scale_rotation_translation();
+    let node = rig_pose.inverse() * Affine3A::from_rotation_translation(rotation, centre);
+    let (_, rotation, translation) = node.to_scale_rotation_translation();
     Transform {
         translation,
         rotation,
-        scale: rest.scale,
+        scale: Vec3::ONE,
     }
 }
 
 /// Links every car GLB wheel node under a hijacked car's visual root to the physical
 /// wheel nearest to it in the car's X/Z plane. Runs once per visual, when the scene is in.
+/// Only the named wheel nodes are linked, not their mesh children.
 fn link_physical_wheel_nodes(
     mut commands: Commands,
-    time: Res<Time>,
-    mut rigs: Query<(Entity, &mut PhysicalWheelRig)>,
+    mut rigs: Query<(Entity, &mut PhysicalWheelRig, &Transform)>,
     cars: Query<(&bevy_garage_car::CarWheels, &bevy_garage_car::CarSpec)>,
     children: Query<&Children>,
     names: Query<&Name>,
     transforms: Query<&Transform>,
 ) {
-    let now = time.elapsed_secs();
-    for (rig_entity, mut rig) in &mut rigs {
+    for (rig_entity, mut rig, rig_transform) in &mut rigs {
         if rig.linked {
             continue;
         }
@@ -719,7 +731,7 @@ fn link_physical_wheel_nodes(
         for entity in subtree(rig_entity, &children) {
             if names
                 .get(entity)
-                .is_ok_and(|name| name.as_str().starts_with("wheel_"))
+                .is_ok_and(|name| WHEEL_NODES.contains(&name.as_str()))
             {
                 nodes.push(entity);
             }
@@ -731,10 +743,11 @@ fn link_physical_wheel_nodes(
             let Ok(&rest) = transforms.get(entity) else {
                 continue;
             };
+            let rest_center = rig_transform.transform_point(rest.translation);
             let nearest = (0..spec.wheel_mount.len())
                 .min_by(|&a, &b| {
-                    let da = xz_distance_sq(spec.wheel_mount[a].anchor, rest.translation);
-                    let db = xz_distance_sq(spec.wheel_mount[b].anchor, rest.translation);
+                    let da = xz_distance_sq(spec.wheel_mount[a].anchor, rest_center);
+                    let db = xz_distance_sq(spec.wheel_mount[b].anchor, rest_center);
                     da.total_cmp(&db)
                 })
                 .unwrap_or(0);
@@ -742,9 +755,8 @@ fn link_physical_wheel_nodes(
                 rig: rig_entity,
                 car: rig.car,
                 physical: wheels.entities[nearest],
-                rest,
-                calibration: None,
-                calibrate_at: now + WHEEL_SETTLE_SECS,
+                rest_center,
+                left: spec.wheel_mount[nearest].left,
             });
         }
         rig.linked = true;
@@ -757,14 +769,12 @@ fn xz_distance_sq(a: Vec3, b: Vec3) -> f32 {
 }
 
 /// Moves linked wheel nodes after physics writeback and before transform propagation, so
-/// they show this frame's wheel poses. The rest pose is taken once the car has settled.
+/// they show this frame's wheel poses.
 fn sync_physical_wheel_nodes(
-    time: Res<Time>,
     poses: Query<&Transform, Without<WheelNodeLink>>,
-    mut nodes: Query<(&mut Transform, &mut WheelNodeLink)>,
+    mut nodes: Query<(&mut Transform, &WheelNodeLink)>,
 ) {
-    let now = time.elapsed_secs();
-    for (mut transform, mut link) in &mut nodes {
+    for (mut transform, link) in &mut nodes {
         let (Ok(&car), Ok(&wheel), Ok(&rig)) = (
             poses.get(link.car),
             poses.get(link.physical),
@@ -772,16 +782,7 @@ fn sync_physical_wheel_nodes(
         ) else {
             continue;
         };
-        let calibration = match link.calibration {
-            Some(pose) => pose,
-            None if now >= link.calibrate_at => {
-                let pose = relative_wheel_pose(car, wheel);
-                link.calibration = Some(pose);
-                pose
-            }
-            None => continue,
-        };
-        *transform = wheel_node_local(car, wheel, rig, calibration, link.rest);
+        *transform = wheel_node_local(car, wheel, rig, link.rest_center, link.left);
     }
 }
 
@@ -789,6 +790,7 @@ fn sync_physical_wheel_nodes(
 mod tests {
     use super::*;
     use crate::pedestrian::STRIDE_LENGTH;
+    use bevy::transform::TransformPlugin;
 
     #[test]
     fn every_npc_glb_file_exists() {
@@ -854,12 +856,12 @@ mod tests {
     }
 
     #[test]
-    fn wheel_node_keeps_rest_pose_when_car_and_wheel_move_together() {
-        let rest = Transform::from_xyz(0.79, 0.39, 1.45);
+    fn wheel_node_keeps_rest_centre_when_car_and_wheel_move_together() {
         let rig = Transform::from_xyz(0.0, -0.3, 0.0);
+        let rest_center = Vec3::new(0.79, 0.39, 1.45);
         let car = Transform::from_xyz(0.0, 0.5, 0.0);
-        let wheel = Transform::from_xyz(0.73, 0.2, 1.4);
-        let calibration = relative_wheel_pose(car, wheel);
+        // Wheel 0.39 m above the car's origin, as the rest height in the car frame.
+        let wheel = Transform::from_xyz(0.73, 0.89, 1.4);
 
         // Drive the car and its wheel through the same yaw and translation.
         let moved_car =
@@ -870,25 +872,230 @@ mod tests {
             rotation: moved_car.rotation * (car.rotation.inverse() * wheel.rotation),
             scale: wheel.scale,
         };
-        let local = wheel_node_local(moved_car, moved_wheel, rig, calibration, rest);
-        assert!(
-            local.translation.distance(rest.translation) < 1e-4,
-            "{local:?}"
-        );
-        assert!(local.rotation.angle_between(rest.rotation) < 1e-4);
+        let local = wheel_node_local(moved_car, moved_wheel, rig, rest_center, false);
+        let centre = rig.transform_point(local.translation);
+        assert!(centre.distance(rest_center) < 1e-4, "{centre:?}");
     }
 
     #[test]
-    fn suspension_compression_moves_wheel_node_down_by_the_same_amount() {
-        let rest = Transform::from_xyz(0.79, 0.39, 1.45);
+    fn suspension_moves_wheel_node_height_by_the_same_amount_within_travel() {
         let rig = Transform::from_xyz(0.0, -0.3, 0.0);
+        let rest_center = Vec3::new(0.79, 0.39, 1.45);
         let car = Transform::IDENTITY;
-        let wheel = Transform::from_xyz(0.73, 0.2, 1.4);
-        let calibration = relative_wheel_pose(car, wheel);
 
-        let compressed = Transform::from_xyz(0.73, 0.15, 1.4);
-        let local = wheel_node_local(car, compressed, rig, calibration, rest);
-        let expected = rest.translation - Vec3::Y * 0.05;
-        assert!(local.translation.distance(expected) < 1e-4, "{local:?}");
+        // 5 cm compression moves the node down by 5 cm.
+        let compressed = Transform::from_xyz(0.73, 0.34, 1.4);
+        let local = wheel_node_local(car, compressed, rig, rest_center, false);
+        let centre = rig.transform_point(local.translation);
+        let expected = rest_center - Vec3::Y * 0.05;
+        assert!(centre.distance(expected) < 1e-4, "{centre:?}");
+
+        // Airborne, the node stays at the top of the travel, X and Z unchanged.
+        let airborne = Transform::from_xyz(0.73, 2.0, 1.4);
+        let local = wheel_node_local(car, airborne, rig, rest_center, false);
+        let centre = rig.transform_point(local.translation);
+        let expected = Vec3::new(0.79, 0.39 + WHEEL_TRAVEL, 1.45);
+        assert!(centre.distance(expected) < 1e-4, "{centre:?}");
+    }
+
+    /// Spins and steers a physical right wheel. The node centre in the car frame must stay
+    /// on its GLB rest centre: X and Z within 1 cm for every spin and steer angle.
+    #[test]
+    fn wheel_node_stays_over_its_rest_centre_when_spinning_and_steering() {
+        let rig = Transform::from_xyz(0.0, -0.494, 0.0);
+        let car = Transform::from_xyz(10.0, 0.5, 5.0).with_rotation(Quat::from_rotation_y(0.9));
+        let anchor = Vec3::new(0.835, -0.104, 1.45);
+        let rest_center = anchor + Vec3::X * 0.06;
+        let rest_rotation = Quat::from_rotation_z(-FRAC_PI_2);
+        let wheel_at = |steer: f32, spin: f32| {
+            car.mul_transform(Transform {
+                translation: anchor,
+                rotation: Quat::from_rotation_y(steer)
+                    * rest_rotation
+                    * Quat::from_rotation_y(spin),
+                scale: Vec3::ONE,
+            })
+        };
+        for step in 0..=24 {
+            let spin = step as f32 * std::f32::consts::PI / 12.;
+            for steer in [-0.5_f32, 0.0, 0.5] {
+                let local = wheel_node_local(car, wheel_at(steer, spin), rig, rest_center, false);
+                let centre = rig.transform_point(local.translation);
+                let xz = Vec2::new(centre.x - rest_center.x, centre.z - rest_center.z).length();
+                assert!(
+                    xz < 0.01,
+                    "spin {spin} steer {steer}: {xz} m off the rest centre"
+                );
+            }
+        }
+    }
+
+    /// Physical car with the wheel rig of a hijacked car, stepped by rapier. The GLB rest
+    /// centres sit 6 cm outboard of the physical anchors, as the real models do, and each
+    /// wheel node has a mesh child named like the GLB's (`wheel_L_mesh`).
+    /// Returns the app, the car and the expected car-frame rest centre of each wheel node.
+    fn physical_wheel_app(
+        spawn_height: f32,
+        roll: f32,
+        speed: f32,
+    ) -> (App, Entity, Vec<(&'static str, Vec3)>) {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use bevy_rapier3d::prelude::{
+            Collider, Friction, NoUserData, RapierPhysicsPlugin, RigidBody, TimestepMode, Velocity,
+        };
+
+        let spec = bevy_garage_car::CarSpec::default();
+        let ground_offset = spec.ground_offset();
+        let mut app = App::new();
+        app.add_plugins((
+            TransformPlugin,
+            TimePlugin,
+            RapierPhysicsPlugin::<NoUserData>::default(),
+        ));
+        app.insert_resource(TimestepMode::Fixed {
+            dt: 1.0 / 60.0,
+            substeps: 4,
+        });
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f32(1.0 / 60.0),
+        ));
+        app.add_systems(Update, link_physical_wheel_nodes)
+            .add_systems(
+                PostUpdate,
+                sync_physical_wheel_nodes
+                    .after(PhysicsSet::Writeback)
+                    .before(TransformSystems::Propagate),
+            );
+        app.world_mut().spawn((
+            Transform::from_xyz(0., -0.5, 0.),
+            RigidBody::Fixed,
+            Collider::cuboid(20., 0.5, 20.),
+            Friction::coefficient(1.0),
+        ));
+        let wheel_scene = Handle::<WorldAsset>::default();
+        let car = {
+            let mut commands = app.world_mut().commands();
+            bevy_garage_car::spawn_car_with_spec(
+                &mut commands,
+                None,
+                &wheel_scene,
+                true,
+                Transform::from_xyz(0., ground_offset + spawn_height, 0.)
+                    .with_rotation(Quat::from_rotation_z(roll) * Quat::from_rotation_y(1.0)),
+                bevy_garage_car::CarSpec::default(),
+                1000.,
+            )
+        };
+        app.world_mut().flush();
+        app.finish();
+        app.world_mut()
+            .entity_mut(car)
+            .insert(Velocity::linear(Vec3::Z * speed));
+        let rig = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0., -ground_offset, 0.),
+                PhysicalWheelRig::new(car),
+                ChildOf(car),
+            ))
+            .id();
+        let names = ["wheel_FR", "wheel_FL", "wheel_RR", "wheel_RL"];
+        let mut expected = Vec::new();
+        for (mount, name) in spec.wheel_mount.iter().zip(names) {
+            let glb_offset = Vec3::X * 0.06 * mount.anchor.x.signum();
+            let node = app
+                .world_mut()
+                .spawn((
+                    Name::new(name),
+                    Transform::from_translation(
+                        mount.anchor + glb_offset + Vec3::Y * ground_offset,
+                    ),
+                    ChildOf(rig),
+                ))
+                .id();
+            app.world_mut().spawn((
+                Name::new("wheel_L_mesh"),
+                Transform::IDENTITY,
+                ChildOf(node),
+            ));
+            expected.push((name, mount.anchor + glb_offset));
+        }
+        (app, car, expected)
+    }
+
+    /// Car-frame centre and axle (node X) of every wheel node, read from its global transform.
+    fn wheel_node_poses(app: &mut App, car: Entity) -> Vec<(String, Vec3, Vec3)> {
+        let world = app.world_mut();
+        let car_affine = world
+            .get::<GlobalTransform>(car)
+            .expect("car GlobalTransform")
+            .affine();
+        let mut query = world.query::<(&Name, &GlobalTransform, &WheelNodeLink)>();
+        query
+            .iter(world)
+            .map(|(name, global, _)| {
+                let inverse = car_affine.inverse();
+                let centre = inverse.transform_point3(global.translation());
+                let axle = inverse.transform_vector3(global.rotation() * Vec3::X);
+                (name.as_str().to_string(), centre, axle)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn physical_wheel_nodes_stay_in_the_arch_through_landing_and_driving() {
+        // Spawned 1.5 m up, rolled 0.3 rad and moving: the links are made in the air.
+        let (mut app, car, expected) = physical_wheel_app(1.5, 0.3, 8.0);
+        let mut worst_xz: f32 = 0.0;
+        let mut worst_y: f32 = 0.0;
+        for frame in 0..600 {
+            app.update();
+            if frame < 2 {
+                continue;
+            }
+            let poses = wheel_node_poses(&mut app, car);
+            assert_eq!(poses.len(), 4, "linked wheel nodes {poses:?}");
+            for (name, centre, _) in &poses {
+                let (_, rest) = expected
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .expect("known wheel");
+                let dx = (centre.x - rest.x).abs();
+                let dz = (centre.z - rest.z).abs();
+                worst_xz = worst_xz.max(dx).max(dz);
+                worst_y = worst_y.max((centre.y - rest.y).abs());
+                assert!(
+                    dx < 0.01 && dz < 0.01,
+                    "frame {frame}: {name} at {centre:?}, rest {rest:?} (xz {dx}, {dz})"
+                );
+                assert!(
+                    (centre.y - rest.y).abs() <= 0.2 + 0.01,
+                    "frame {frame}: {name} height {centre:?}, rest {rest:?}"
+                );
+            }
+        }
+        for (name, centre, axle) in wheel_node_poses(&mut app, car) {
+            let (_, rest) = expected
+                .iter()
+                .find(|(n, _)| *n == name)
+                .expect("known wheel");
+            assert!(
+                (centre.y - rest.y).abs() < 0.05,
+                "{name} settled at {centre:?}, rest {rest:?} (worst xz {worst_xz}, y {worst_y})"
+            );
+            // The rest rotation maps the node onto the car's axle direction.
+            assert!(
+                axle.x.abs() > 0.99,
+                "{name} axle {axle:?} is not along the car X axis"
+            );
+        }
+        // The GLB mesh child is never written; only the wheel node moves.
+        let world = app.world_mut();
+        let mut meshes = world.query::<(&Name, &Transform)>();
+        for (name, tf) in meshes.iter(world) {
+            if name.as_str() == "wheel_L_mesh" {
+                assert_eq!(*tf, Transform::IDENTITY, "mesh child was moved");
+            }
+        }
     }
 }
