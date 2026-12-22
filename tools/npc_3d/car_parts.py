@@ -121,7 +121,7 @@ def arch_liner_prim(glb, x_sign, wall_x, yc, zc, r_arch, uv, material, seg=24, d
     return _prim(glb, tris, uvs, material)
 
 
-def wheel_prims(glb, radius, width, material, rim_frac=0.62, seg=24):
+def wheel_prims(glb, radius, width, material, rim_frac=0.62, seg=16):
     """입체 바퀴 두 개 (L, R 메시). 각 메시는 바퀴 전체를 담고, UV만 좌우 대칭으로 바꾼다.
     반환: {"L": prim, "R": prim} (같은 재질 'wheel')."""
     hw = width / 2
@@ -186,3 +186,207 @@ def wheel_prims(glb, radius, width, material, rim_frac=0.62, seg=24):
                 tris += box_t; uvs += box_u
         out[name] = _prim(glb, tris, uvs, material)
     return out
+
+
+def ellipsoid_grid(center, radii, seg=12, rings=6):
+    """타원체 격자: 정점 V, 법선 N, 삼각형 인덱스 idx (바깥을 보게 감았다)."""
+    c = np.asarray(center, dtype=np.float64)
+    r = np.asarray(radii, dtype=np.float64)
+    verts, norms = [], []
+    for i in range(rings + 1):
+        th = math.pi * i / rings
+        for j in range(seg + 1):
+            ph = 2 * math.pi * j / seg
+            d = np.array([math.sin(th) * math.cos(ph), math.cos(th), math.sin(th) * math.sin(ph)])
+            verts.append(c + r * d)
+            n = d / r
+            norms.append(n / np.linalg.norm(n))
+    idx = []
+    for i in range(rings):
+        for j in range(seg):
+            a = i * (seg + 1) + j
+            b, cc, dd = a + 1, a + seg + 1, a + seg + 2
+            idx += [a, cc, b, b, cc, dd]
+    V = np.asarray(verts)
+    N = np.asarray(norms)
+    idx = np.asarray(idx).reshape(-1, 3)
+    p = V[idx]
+    fn = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    bad = np.einsum("ij,ij->i", fn, N[idx].sum(axis=1)) < 0
+    idx[bad] = idx[bad][:, [0, 2, 1]]
+    return V, N, idx
+
+
+def ellipsoid_prim(glb, center, radii, uv, material, seg=12, rings=6):
+    """타원체 (축은 X, Y, Z 방향). 법선은 매끈하다."""
+    V, N, idx = ellipsoid_grid(center, radii, seg, rings)
+    uvs = np.tile(np.asarray(uv, dtype=np.float64), (len(V), 1))
+    return make_primitive(glb, V, N, uvs, idx.reshape(-1), material)
+
+
+def box_corners(center, half):
+    """축에 맞춘 상자의 모서리 8점 (거리 검사용)."""
+    c = np.asarray(center, dtype=np.float64)
+    h = np.asarray(half, dtype=np.float64)
+    return np.array([c + np.array([sx, sy, sz]) * h for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+
+
+def mirror_parts(glb, sign, P, uv, material, radii=(0.05, 0.04, 0.075), stalk=0.012, seg=10, rings=5):
+    """사이드미러: 차체 표면 점 P에서 짧은 받침대를 뻗고 그 끝에 타원체 하우징을 단다. 반환: (prim 목록, 검사용 점)."""
+    P = np.asarray(P, dtype=np.float64)
+    rx = radii[0]
+    C = P + np.array([sign * rx, 0.0, 0.0])
+    axes = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])]
+    stalk_c = P + np.array([sign * rx / 2, 0.0, 0.0])
+    prims = [ellipsoid_prim(glb, C, radii, uv, material, seg=seg, rings=rings),
+             box_prim(glb, stalk_c, axes, [rx / 2, stalk, stalk], uv, material)]
+    V, _, _ = ellipsoid_grid(C, radii, seg=seg, rings=rings)
+    pts = np.vstack([V, P[None, :], box_corners(stalk_c, [rx / 2, stalk, stalk])])
+    return prims, pts
+
+
+def _clip_halfplane(poly, a, b, keep_left):
+    """볼록 다각형을 직선 a->b의 왼쪽 (keep_left) 또는 오른쪽으로 자른다 (Sutherland-Hodgman)."""
+    def side(p):
+        s = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        return s if keep_left else -s
+    out = []
+    n = len(poly)
+    for i in range(n):
+        p, q = poly[i], poly[(i + 1) % n]
+        sp, sq = side(p), side(q)
+        if sp >= 0:
+            out.append(p)
+        if (sp >= 0) != (sq >= 0):
+            t = sp / (sp - sq)
+            out.append(p + (q - p) * t)
+    return out
+
+
+def _bary(t2, p2):
+    """삼각형 2D 좌표 t2 (3,2)에서 점 p2의 무게중심 좌표 (3,)."""
+    m = np.array([t2[1] - t2[0], t2[2] - t2[0]]).T
+    l12 = np.linalg.solve(m, p2 - t2[0])
+    return np.array([1 - l12[0] - l12[1], l12[0], l12[1]])
+
+
+def carve_arches(pos, nrm, uv, mat, side, arches, scale, M=64):
+    """측면 삼각형을 아치 원 (반지름 scale * r, 64각형)으로 자른다. 원 안은 버리고, 걸친 삼각형은 원 밖 조각으로 바꾼다.
+    pos (T,3,3), nrm (T,3,3), uv (T,3,2), mat (T,), side (T,) bool. 반환: 같은 형식의 새 배열 4개와 side."""
+    pos, nrm, uv, mat, side = list(pos), list(nrm), list(uv), list(mat), list(side)
+    for zc, yc, r in arches:
+        R = scale * r
+        ang = np.linspace(0, 2 * math.pi, M, endpoint=False)
+        disc = np.stack([zc + R * np.cos(ang), yc + R * np.sin(ang)], axis=1)   # (z, y) 평면, 반시계
+        nP, nN, nU, nM, nS = [], [], [], [], []
+        for k in range(len(pos)):
+            if not side[k]:
+                nP.append(pos[k]); nN.append(nrm[k]); nU.append(uv[k]); nM.append(mat[k]); nS.append(False)
+                continue
+            t2 = pos[k][:, [2, 1]]
+            d = np.linalg.norm(t2 - np.array([zc, yc]), axis=1)
+            ins = d < R
+            if ins.all():
+                continue
+            if not ins.any():
+                nP.append(pos[k]); nN.append(nrm[k]); nU.append(uv[k]); nM.append(mat[k]); nS.append(True)
+                continue
+            cur = [t2[i] for i in range(3)]
+            pieces = []
+            for j in range(M):
+                a, b = disc[j], disc[(j + 1) % M]
+                outp = _clip_halfplane(cur, a, b, keep_left=False)
+                if len(outp) >= 3:
+                    pieces.append(outp)
+                cur = _clip_halfplane(cur, a, b, keep_left=True)
+                if len(cur) < 3:
+                    break
+            for poly in pieces:
+                w = [_bary(t2, p) for p in poly]
+                P = [np.array(wi) @ pos[k] for wi in w]
+                N_ = [np.array(wi) @ nrm[k] for wi in w]
+                U_ = [np.array(wi) @ uv[k] for wi in w]
+                for i in range(1, len(poly) - 1):
+                    tri = [P[0], P[i], P[i + 1]]
+                    tn = [N_[0], N_[i], N_[i + 1]]
+                    tu = [U_[0], U_[i], U_[i + 1]]
+                    nP.append(np.array(tri)); nN.append(np.array(tn)); nU.append(np.array(tu))
+                    nM.append(mat[k]); nS.append(True)
+        pos, nrm, uv, mat, side = nP, nN, nU, nM, nS
+    return np.asarray(pos), np.asarray(nrm), np.asarray(uv), np.asarray(mat), np.asarray(side)
+
+
+def closest_on_mesh(P, tris, chunk=24):
+    """점 P (Q,3)에서 삼각형 목록 tris (T,3,3)까지 가장 가까운 점을 찾는다 (Ericson 방식, 벡터화).
+    반환: 거리 (Q,), 가장 가까운 점 (Q,3), 삼각형 번호 (Q,). 외부 패키지 없이 numpy만 쓴다."""
+    P = np.asarray(P, dtype=np.float64)
+    tris = np.asarray(tris, dtype=np.float64)
+    A, B, C = tris[None, :, 0], tris[None, :, 1], tris[None, :, 2]
+    dists, pts, tids = [], [], []
+    for q0 in range(0, len(P), chunk):
+        Pq = P[q0:q0 + chunk, None, :]
+        ab, ac = B - A, C - A
+        ap, bp, cp = Pq - A, Pq - B, Pq - C
+        d1, d2 = (ab * ap).sum(-1), (ac * ap).sum(-1)
+        d3, d4 = (ab * bp).sum(-1), (ac * bp).sum(-1)
+        d5, d6 = (ab * cp).sum(-1), (ac * cp).sum(-1)
+        va, vb, vc = d3 * d6 - d5 * d4, d5 * d2 - d1 * d6, d1 * d4 - d3 * d2
+        den = va + vb + vc
+        den = np.where(np.abs(den) < 1e-18, 1e-18, den)
+        inside = A + ab * (vb / den)[..., None] + ac * (vc / den)[..., None]
+
+        def seg(p0, p1):
+            d = p1 - p0
+            t = np.clip(((Pq - p0) * d).sum(-1) / np.maximum((d * d).sum(-1), 1e-18), 0, 1)
+            return p0 + d * t[..., None]
+
+        out = inside.copy()
+        reg_ab = (vc <= 0) & (d1 >= 0) & (d3 <= 0)
+        reg_ac = (vb <= 0) & (d2 >= 0) & (d6 <= 0)
+        reg_bc = (va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0)
+        out = np.where(reg_ab[..., None], seg(A, B), out)
+        out = np.where(reg_ac[..., None], seg(A, C), out)
+        out = np.where(reg_bc[..., None], seg(B, C), out)
+        reg_c = (d6 >= 0) & (d5 <= d6)
+        reg_b = (d3 >= 0) & (d4 <= d3)
+        reg_a = (d1 <= 0) & (d2 <= 0)
+        out = np.where(reg_c[..., None], np.broadcast_to(C, out.shape), out)
+        out = np.where(reg_b[..., None], np.broadcast_to(B, out.shape), out)
+        out = np.where(reg_a[..., None], np.broadcast_to(A, out.shape), out)
+        dd = np.linalg.norm(out - Pq, axis=-1)
+        best = dd.argmin(axis=1)
+        rows = np.arange(len(best))
+        dists.append(dd[rows, best])
+        pts.append(out[rows, best])
+        tids.append(best)
+    return np.concatenate(dists), np.concatenate(pts), np.concatenate(tids)
+
+
+def _split_poly(verts, inside):
+    """정점 (위치, 법선, UV, 장 값) 목록을 장 값 >= 0 쪽 (inside) 또는 < 0 쪽으로 자른다. 교점은 선형 보간."""
+    out = []
+    n = len(verts)
+    for i in range(n):
+        a, b = verts[i], verts[(i + 1) % n]
+        ia = (a[3] >= 0) == inside
+        ib = (b[3] >= 0) == inside
+        if ia:
+            out.append(a)
+        if ia != ib:
+            t = a[3] / (a[3] - b[3])
+            out.append(tuple(np.asarray(a[k]) + (np.asarray(b[k]) - np.asarray(a[k])) * t for k in range(4)))
+    return out
+
+
+def split_by_field(pos, nrm, uv, fld):
+    """삼각형 하나를 장 값 fld (3,)의 0 등고선으로 나눈다. 반환: (안쪽 조각 목록, 바깥 조각 목록), 조각은 (pos, nrm, uv) 삼각형."""
+    verts = [(pos[i], nrm[i], uv[i], float(fld[i])) for i in range(3)]
+    res = []
+    for inside in (True, False):
+        pieces = []
+        poly = _split_poly(verts, inside)
+        for k in range(1, len(poly) - 1):
+            tri = [poly[0], poly[k], poly[k + 1]]
+            pieces.append((np.array([t[0] for t in tri]), np.array([t[1] for t in tri]), np.array([t[2] for t in tri])))
+        res.append(pieces)
+    return res[0], res[1]
