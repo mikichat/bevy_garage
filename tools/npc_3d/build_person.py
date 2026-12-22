@@ -29,7 +29,7 @@ from scipy.sparse.csgraph import dijkstra
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
-from person_fit import fit_proportions, fit_depth, long_edge_count, drop_slivers, drop_islands, drop_foot_outliers  # noqa: E402
+from person_fit import fit_proportions, fit_depth, smooth_head, fill_crotch_holes, relax_long_edges, long_edge_count, drop_slivers, drop_islands, drop_foot_outliers  # noqa: E402
 
 JOINT_ORDER = [
     "pelvis", "spine", "head",
@@ -485,6 +485,14 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
     # 앞을 보는 텍셀은 앞 사진 색을 그대로 쓴다 (음영 완화·밝기 보정 제외)
     front_only = valid & (wf > 0.98) & (vf > 0.5)
     col = np.where(front_only[..., None], frgb, col)
+    # 머리 옆면(법선이 옆을 향함)은 사진 가장자리가 늘어져 줄무늬로 번지므로 넓은 평균색으로 바꾼다
+    side = smoothstep(0.55, 0.15, np.abs(nz)) * head * valid
+    if side.any():
+        sig = size / 24.0
+        wv = valid.astype(np.float64)
+        blur = ndi.gaussian_filter(col * wv[..., None], sigma=(sig, sig, 0)) / np.maximum(
+            ndi.gaussian_filter(wv, sig), 1e-6)[..., None]
+        col = col * (1 - side[..., None]) + blur * side[..., None]
     col = np.clip(col, 0, 1).astype(np.float32)
     bad_sample = cov & (~valid)
     return col, {"front_weight_mean": float(wf[cov].mean()), "covered_ratio": float(cov.mean()),
@@ -588,9 +596,10 @@ def main():
     ap.add_argument("--far-tex-size", type=int, default=512)
     ap.add_argument("--tilt", type=float, default=0.17)
     ap.add_argument("--arm-margin", type=float, default=0.03, help="팔/몸통 측지 거리 전이 폭 (m)")
-    ap.add_argument("--weight-smooth", type=int, default=30, help="관절 가중치 이웃 평균 반복 횟수")
+    ap.add_argument("--weight-smooth", type=int, default=60, help="관절 가중치 이웃 평균 반복 횟수")
     ap.add_argument("--min-faces", type=int, default=30, help="이보다 면이 적은 떠 있는 조각 제거")
     ap.add_argument("--min-edge", type=float, default=0.003, help="이보다 짧은 변을 가진 조각 삼각형 제거 (m)")
+    ap.add_argument("--crotch-max-loop", type=int, default=40, help="사타구니·골반 높이에서 메울 열린 경계 루프의 최대 정점 수")
     ap.add_argument("--sh-blend-lo", type=float, default=-0.04)
     ap.add_argument("--sh-blend-hi", type=float, default=0.07)
     args = ap.parse_args()
@@ -619,6 +628,9 @@ def main():
     report["depth_fit"] = depth_info
 
     J_A, arms_A, meta = detect_joints(v_norm, args.height)
+    # 목 위 머리를 매끈한 타원체 표면으로 옮긴다 (얼굴 찢어짐과 귀 조각 제거)
+    v_norm, head_info = smooth_head(v_norm, f, meta["neck_y"])
+    report["head_smooth"] = head_info
     report["joints_apose"] = {k: [round(float(x), 4) for x in val] for k, val in J_A.items()}
     report["arm_info"] = {k: {"direction": [round(float(x), 4) for x in a["direction"]],
                               "length": round(a["length"], 4)} for k, a in arms_A.items()}
@@ -630,6 +642,12 @@ def main():
         f_s, leg_stats["slivers_removed"] = drop_slivers(v_s, f_s, args.min_edge)
         f_s, leg_stats["islands_removed"] = drop_islands(v_s, f_s, args.min_faces)
         f_s, leg_stats["foot_outliers_removed"] = drop_foot_outliers(v_s, f_s, 0.10 * meta["hip_y"] / 0.93 + 0.02)
+        n_before = len(v_s)
+        v_s, f_s, n_fill = fill_crotch_holes(v_s, f_s, meta["hip_y"], meta["hip_y"] - 0.10, max_n=args.crotch_max_loop)
+        leg_stats["crotch_loops_filled"] = n_fill
+        if len(v_s) > n_before:
+            # 추가된 중심점은 몸통 쪽(0)으로 표시한다
+            side_hint = np.concatenate([side_hint, np.zeros(len(v_s) - n_before, dtype=side_hint.dtype)])
         m = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
         if m.volume < 0:
             f_s = f_s[:, ::-1].copy()
@@ -647,6 +665,7 @@ def main():
                                    geo_margin=args.arm_margin, sh_blend=(args.sh_blend_lo, args.sh_blend_hi),
                                    smooth_iters=args.weight_smooth)
         v_bind, J_bind, lower_info = lower_arms(v_s, jidx, jw, J_A, arms_A, tilt=args.tilt)
+        v_bind = relax_long_edges(v_s, v_bind, faces)
         n_long, max_long = long_edge_count(v_s, v_bind, faces)
         mb = trimesh.Trimesh(vertices=v_bind, faces=faces, process=False)
         f_bind = faces.copy()
