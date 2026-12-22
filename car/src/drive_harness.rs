@@ -1,0 +1,350 @@
+// 차 한 대를 도로 위에서 입력별로 굴려 정지 이동과 구동 지표를 재는 물리 시험 하네스
+use crate::{aero_system, esp_system, spawn_car_with_spec, Car, CarRes, CarSpec};
+use bevy::asset::AssetPlugin;
+use bevy::prelude::*;
+use bevy::time::{TimePlugin, TimeUpdateStrategy};
+use bevy::transform::TransformPlugin;
+use bevy::world_serialization::WorldAsset;
+use bevy_rapier3d::plugin::{NoUserData, RapierPhysicsPlugin, WriteRapierContext};
+use bevy_rapier3d::prelude::{Collider, Friction, RigidBody, TimestepMode, Velocity};
+use std::time::Duration;
+
+pub const DT: f32 = 1.0 / 60.0;
+/// 도로 바닥 마찰(world/src/roads.rs와 같은 값).
+pub const ROAD_FRICTION: f32 = 3.0;
+/// 지면 반폭(m). 150 s 주행이 가장자리에서 떨어지지 않도록 넓게 잡는다.
+pub const GROUND_HALF: f32 = 20000.0;
+
+/// 게임 설정(world의 configure_game_rapier)과 같은 솔버 값.
+fn configure_game_rapier(mut context: WriteRapierContext) {
+    let Ok(mut context) = context.single_mut() else {
+        return;
+    };
+    let params = &mut context.simulation.integration_parameters;
+    params.num_solver_iterations = 6;
+    params.warmstart_coefficient = 0.0;
+    params.contact_softness.natural_frequency = 50.0;
+    params.contact_softness.damping_ratio = 50.0;
+}
+
+pub struct Rig {
+    pub app: App,
+    pub car: Entity,
+}
+
+impl Rig {
+    /// 도로 위에 `spec`/`mass` 차를 open world와 같은 높이로 놓는다.
+    pub fn new(spec: CarSpec, mass: f32) -> Self {
+        Self::with_ground(spec, mass, GROUND_HALF)
+    }
+
+    /// 지면 반폭을 정해서 놓는다. 지면 크기가 결과에 영향을 주므로 비교할 때는 같은 값을 쓴다.
+    pub fn with_ground(spec: CarSpec, mass: f32, ground_half: f32) -> Self {
+        let mut app = App::new();
+        app.add_plugins((
+            AssetPlugin::default(),
+            TransformPlugin,
+            TimePlugin,
+            RapierPhysicsPlugin::<NoUserData>::default(),
+        ));
+        app.insert_resource(TimestepMode::Interpolated {
+            dt: DT,
+            time_scale: 1.0,
+            substeps: 20,
+        });
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+            DT,
+        )));
+        app.init_asset::<WorldAsset>();
+        app.init_resource::<CarRes>();
+        app.add_systems(Startup, configure_game_rapier);
+        app.add_systems(Update, (aero_system, esp_system));
+        app.world_mut().spawn((
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            RigidBody::Fixed,
+            Collider::cuboid(ground_half, 0.5, ground_half),
+            Friction::coefficient(ROAD_FRICTION),
+        ));
+        let height = spec.ground_offset() + 0.06;
+        let car = {
+            let mut commands = app.world_mut().commands();
+            spawn_car_with_spec(
+                &mut commands,
+                None,
+                &Handle::<WorldAsset>::default(),
+                true,
+                Transform::from_xyz(0.0, height, 0.0),
+                spec,
+                mass,
+            )
+        };
+        app.world_mut().flush();
+        app.finish();
+        Self { app, car }
+    }
+
+    pub fn step(&mut self) {
+        self.app.update();
+    }
+
+    pub fn run(&mut self, seconds: f32) {
+        for _ in 0..(seconds / DT).round() as usize {
+            self.step();
+        }
+    }
+
+    pub fn set_input(&mut self, gas: f32, brake: f32, steering: f32) {
+        let mut entity = self.app.world_mut().entity_mut(self.car);
+        let mut car = entity.get_mut::<Car>().unwrap();
+        car.gas = gas;
+        car.brake = brake;
+        car.steering = steering;
+    }
+
+    pub fn set_velocity(&mut self, linear: Vec3) {
+        let mut entity = self.app.world_mut().entity_mut(self.car);
+        entity.get_mut::<Velocity>().unwrap().linear = linear;
+    }
+
+    pub fn velocity(&self) -> Velocity {
+        *self.app.world().entity(self.car).get::<Velocity>().unwrap()
+    }
+
+    pub fn transform(&self) -> Transform {
+        *self
+            .app
+            .world()
+            .entity(self.car)
+            .get::<Transform>()
+            .unwrap()
+    }
+
+    /// 수평 속도(m/s). 서스펜션의 수직 떨림은 제외한다.
+    pub fn speed(&self) -> f32 {
+        let v = self.velocity().linear;
+        Vec2::new(v.x, v.z).length()
+    }
+
+    /// 차 전방 방향 속도(m/s). 음수면 후진이다.
+    pub fn forward_speed(&self) -> f32 {
+        let v = self.velocity().linear;
+        let f = self.forward_xz();
+        v.x * f.x + v.z * f.y
+    }
+
+    pub fn pos_xz(&self) -> Vec2 {
+        let t = self.transform().translation;
+        Vec2::new(t.x, t.z)
+    }
+
+    /// 차 전방(로컬 +Z)을 XZ 평면에 투영한 방향.
+    pub fn forward_xz(&self) -> Vec2 {
+        let f = self.transform().rotation * Vec3::Z;
+        Vec2::new(f.x, f.z).normalize()
+    }
+}
+
+/// 한 차종의 구동 지표. 각도는 도, 거리는 m, 속도는 m/s, 시간은 s.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriveMetrics {
+    /// 가스 전개 후 0→20 m/s 도달 시간.
+    pub accel_0_20: f32,
+    /// 가스 150 s 후 마지막 10 s 최고 수평 속도.
+    pub top_speed: f32,
+    /// 20 m/s에서 브레이크를 밟은 뒤 전진 속도가 0 이하가 될 때까지 거리.
+    pub brake_20: f32,
+    /// 5 m/s 정속에서 최대 조향 시 회전 반경.
+    pub turn_radius: f32,
+    /// 10 m/s에서 입력을 뗀 뒤 5 s 동안 전방이 돈 각(+는 차 로컬 +X쪽).
+    pub release_yaw_deg: f32,
+    /// 같은 5 s 동안 횡이동(+는 차 로컬 +X쪽).
+    pub release_lateral: f32,
+}
+
+impl DriveMetrics {
+    pub fn summary(&self) -> String {
+        format!(
+            "accel_0_20={:.4} top={:.3} brake_20={:.3} radius={:.3} yaw_deg={:.4} lateral={:.4}",
+            self.accel_0_20,
+            self.top_speed,
+            self.brake_20,
+            self.turn_radius,
+            self.release_yaw_deg,
+            self.release_lateral
+        )
+    }
+}
+
+/// 여러 시작 조건의 결과를 항목별 중앙값으로 묶는다.
+pub fn median_metrics(runs: &[DriveMetrics]) -> DriveMetrics {
+    fn median(mut v: Vec<f32>) -> f32 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+    let col = |f: fn(&DriveMetrics) -> f32| median(runs.iter().map(f).collect());
+    DriveMetrics {
+        accel_0_20: col(|m| m.accel_0_20),
+        top_speed: col(|m| m.top_speed),
+        brake_20: col(|m| m.brake_20),
+        turn_radius: col(|m| m.turn_radius),
+        release_yaw_deg: col(|m| m.release_yaw_deg),
+        release_lateral: col(|m| m.release_lateral),
+    }
+}
+
+/// 입력 없는 정지 시험 결과.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IdleDrift {
+    /// 측정 구간 시작부터 끝까지 순이동(m).
+    pub displacement: f32,
+    /// 1 s 창 안 수평 속도 크기의 평균들 중 최대(m/s).
+    pub max_avg_speed_1s: f32,
+}
+
+fn signed_angle(from: Vec2, to: Vec2) -> f32 {
+    // 전방 벡터의 (x, z) 각도 차. Z에서 X 방향으로 도는 쪽이 양수.
+    to.x.atan2(to.y) - from.x.atan2(from.y)
+}
+
+fn wrap_angle(a: f32) -> f32 {
+    let two_pi = std::f32::consts::TAU;
+    (a + std::f32::consts::PI).rem_euclid(two_pi) - std::f32::consts::PI
+}
+
+fn accel_and_top(rig: &mut Rig, settle_s: f32) -> (f32, f32) {
+    rig.run(settle_s);
+    rig.set_input(1.0, 0.0, 0.0);
+    let mut t20 = None;
+    let mut top = 0.0f32;
+    for i in 0..(150.0 / DT) as usize {
+        rig.step();
+        let t = (i + 1) as f32 * DT;
+        let v = rig.speed();
+        if t20.is_none() && v >= 20.0 {
+            t20 = Some(t);
+        }
+        if t >= 140.0 {
+            top = top.max(v);
+        }
+    }
+    (t20.unwrap_or(f32::INFINITY), top)
+}
+
+fn brake_distance(rig: &mut Rig, settle_s: f32) -> f32 {
+    rig.run(settle_s);
+    rig.set_input(1.0, 0.0, 0.0);
+    while rig.speed() < 20.0 {
+        rig.step();
+    }
+    rig.set_input(0.0, 1.0, 0.0);
+    let mut dist = 0.0f32;
+    let mut last = rig.pos_xz();
+    for _ in 0..(60.0 / DT) as usize {
+        rig.step();
+        let p = rig.pos_xz();
+        dist += (p - last).length();
+        last = p;
+        // 정지 뒤에는 브레이크가 후진 페달이 되므로, 전진 속도가 처음 0 이하인 순간에 끝낸다.
+        if rig.forward_speed() <= 0.0 {
+            break;
+        }
+    }
+    dist
+}
+
+fn turn_radius(rig: &mut Rig, settle_s: f32) -> f32 {
+    rig.run(settle_s);
+    let hold = 8.0 / DT;
+    let window = 2.0 / DT;
+    let (mut yaw, mut speed_sum) = (0.0f32, 0.0f32);
+    for i in 0..hold as usize {
+        let gas = ((5.0 - rig.speed()) * 0.5).clamp(0.0, 1.0);
+        rig.set_input(gas, 0.0, 1.0);
+        let before = rig.forward_xz();
+        rig.step();
+        if (i as f32) >= hold - window {
+            yaw += wrap_angle(signed_angle(before, rig.forward_xz()));
+            speed_sum += rig.speed();
+        }
+    }
+    let yaw_rate = (yaw / 2.0).abs();
+    let mean_speed = speed_sum / window;
+    mean_speed / yaw_rate
+}
+
+fn release_drift(rig: &mut Rig, settle_s: f32) -> (f32, f32) {
+    rig.run(settle_s);
+    rig.set_input(1.0, 0.0, 0.0);
+    while rig.speed() < 10.0 {
+        rig.step();
+    }
+    rig.set_input(0.0, 0.0, 0.0);
+    let f0 = rig.forward_xz();
+    let right0 = {
+        let r = rig.transform().rotation * Vec3::X;
+        Vec2::new(r.x, r.z)
+    };
+    let p0 = rig.pos_xz();
+    rig.run(5.0);
+    let yaw = signed_angle(f0, rig.forward_xz()).to_degrees();
+    let lateral = (rig.pos_xz() - p0).dot(right0);
+    (yaw, lateral)
+}
+
+/// 착지 뒤 `settle_s` 초 기다린 다음 가스를 밟아 0→20 m/s에 걸리는 시간(s).
+pub fn accel_0_20(spec: CarSpec, mass: f32, settle_s: f32) -> f32 {
+    let mut rig = Rig::new(spec, mass);
+    rig.run(settle_s);
+    rig.set_input(1.0, 0.0, 0.0);
+    let mut t = 0.0f32;
+    let mut prev = rig.speed();
+    while t < 60.0 {
+        rig.step();
+        t += DT;
+        let v = rig.speed();
+        if v >= 20.0 {
+            // 프레임 사이를 선형 보간해서 1/60 s 눈금에 묶이지 않게 한다.
+            return t - DT + DT * (20.0 - prev) / (v - prev).max(1e-6);
+        }
+        prev = v;
+    }
+    f32::INFINITY
+}
+
+/// 한 차종의 구동 지표 전체를 잰다. 착지 뒤 `settle_s` 초를 기다린 뒤 각 시험을 시작한다.
+pub fn measure(make_spec: impl Fn() -> CarSpec, mass: f32, settle_s: f32) -> DriveMetrics {
+    let (accel, top) = accel_and_top(&mut Rig::new(make_spec(), mass), settle_s);
+    let brake = brake_distance(&mut Rig::new(make_spec(), mass), settle_s);
+    let radius = turn_radius(&mut Rig::new(make_spec(), mass), settle_s);
+    let (yaw, lateral) = release_drift(&mut Rig::new(make_spec(), mass), settle_s);
+    DriveMetrics {
+        accel_0_20: accel,
+        top_speed: top,
+        brake_20: brake,
+        turn_radius: radius,
+        release_yaw_deg: yaw,
+        release_lateral: lateral,
+    }
+}
+
+/// 입력 없이 `settle_s` 초 착지시킨 뒤 60 s 정지 이동을 잰다.
+/// 1 s 평균은 창 안 수평 속도 크기의 평균으로 잡는다(떨림이 상쇄되지 않게 보수적으로).
+pub fn idle_drift(spec: CarSpec, mass: f32, settle_s: f32) -> IdleDrift {
+    let mut rig = Rig::new(spec, mass);
+    rig.run(settle_s);
+    let start = rig.pos_xz();
+    let steps_per_s = (1.0 / DT).round() as usize;
+    let mut max_avg = 0.0f32;
+    for _ in 0..60 {
+        let mut sum = 0.0f32;
+        for _ in 0..steps_per_s {
+            rig.step();
+            sum += rig.speed();
+        }
+        max_avg = max_avg.max(sum / steps_per_s as f32);
+    }
+    IdleDrift {
+        displacement: (rig.pos_xz() - start).length(),
+        max_avg_speed_1s: max_avg,
+    }
+}
