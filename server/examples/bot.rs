@@ -1,5 +1,6 @@
 // 멀티플레이 서버를 GUI 없이 시험하는 봇 클라이언트 예제
 use std::{
+    collections::HashSet,
     error::Error,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     process::ExitCode,
@@ -151,6 +152,10 @@ struct Bot {
     seq: u32,
     snapshots: u64,
     last_players: usize,
+    npc_cars: HashSet<u32>,
+    npc_peds: HashSet<u32>,
+    npcs_max_bytes: usize,
+    received_bytes: u64,
     first_snapshot: Option<(f64, Instant)>,
     last_snapshot: Option<(f64, Instant)>,
     error_reported: bool,
@@ -181,6 +186,10 @@ impl Bot {
             seq: 0,
             snapshots: 0,
             last_players: 0,
+            npc_cars: HashSet::new(),
+            npc_peds: HashSet::new(),
+            npcs_max_bytes: 0,
+            received_bytes: 0,
             first_snapshot: None,
             last_snapshot: None,
             error_reported: false,
@@ -231,8 +240,18 @@ impl Bot {
         let channels: [u8; 2] = [RELIABLE.into(), UNRELIABLE.into()];
         for channel in channels {
             while let Some(bytes) = self.renet.receive_message(channel) {
+                self.received_bytes += bytes.len() as u64;
                 match decode::<ServerMessage>(&bytes) {
                     Some(ServerMessage::Welcome { .. }) => self.ready = true,
+                    Some(ServerMessage::Npcs { cars, peds, .. }) => {
+                        self.npcs_max_bytes = self.npcs_max_bytes.max(bytes.len());
+                        for car in cars {
+                            self.npc_cars.insert(car.id);
+                        }
+                        for ped in peds {
+                            self.npc_peds.insert(ped.id);
+                        }
+                    }
                     Some(ServerMessage::Snapshot {
                         world_time,
                         players,
@@ -308,9 +327,22 @@ fn run(config: Config) -> ExitCode {
         } else {
             0.0
         };
+        let rx_seconds = start.elapsed().as_secs_f64();
+        let rx_rate = if rx_seconds > 0.0 {
+            bot.received_bytes as f64 / rx_seconds
+        } else {
+            0.0
+        };
         println!(
-            "bot {index}: snapshots={} players={} world_time={:.3}s elapsed={:.3}s rate={:.2}Hz",
-            bot.snapshots, bot.last_players, world_time_progress, elapsed, rate
+            "bot {index}: snapshots={} players={} world_time={:.3}s elapsed={:.3}s rate={:.2}Hz npc_cars={} npc_peds={} npcs_max_bytes={} rx_bytes_per_sec={rx_rate:.0}",
+            bot.snapshots,
+            bot.last_players,
+            world_time_progress,
+            elapsed,
+            rate,
+            bot.npc_cars.len(),
+            bot.npc_peds.len(),
+            bot.npcs_max_bytes,
         );
     }
     ExitCode::SUCCESS
