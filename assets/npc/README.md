@@ -1,9 +1,9 @@
 # NPC 3D 에셋
 
-## 사람 (person_0.glb, person_0_far.glb)
+## 사람 (person_0 ~ person_7, 각 근거리 `_far` 포함)
 
-- 근거리 `person_0.glb`: 약 3,850 삼각형, 텍스처 1024 JPEG, 약 0.32 MB.
-- 원거리 `person_0_far.glb`: 약 740 삼각형, 텍스처 512 JPEG, 약 0.08 MB.
+- 근거리 `person_N.glb`: 약 3,840~3,975 삼각형, 텍스처 1024 JPEG, 약 0.30~0.34 MB.
+- 원거리 `person_N_far.glb`: 약 740~790 삼각형, 텍스처 512 JPEG, 약 0.08 MB.
 - 좌표계: Y-up, 정면 +Z, 발바닥 y=0, 키 약 1.70 m, 발 중심은 원점 근처.
 - 관절 11개 (12개 이하). 스킨 메시이며 관절 노드 이름이 그대로 쓰인다.
 - 원본 생성: TripoSR (MIT 라이선스, 코드와 모델 모두 확인). 이미지 인코더 DINO ViT-B/16 (Apache-2.0).
@@ -42,17 +42,24 @@ python tools/npc_3d/build_person.py --raw <raw.npz> --front <front 컷아웃> --
 
 컷아웃은 `tools/npc_3d/refine_cutout.py`로 먼저 정리한다 (알파 3px 깎기, 배경 halo 제거).
 
-## 차량 (car_sedan.glb)
+## 차량 (car_{kind}.glb, 6종)
 
-- 치수 4.6 x 1.8 x 1.45 m (길이 Z, 폭 X, 높이 Y). 바닥 y=0, 정면 +Z, 좌우 대칭. 원점은 차 중심 바닥이다.
-- 삼각형 약 2,100개 (6,000 이하), 파일 약 0.41 MB.
-- 노드: `car_sedan` (루트) > `car_body` (차체 메시) + `wheel_FL`, `wheel_FR`, `wheel_RL`, `wheel_RR` (바퀴 4개).
-  바퀴 노드의 translation은 (±0.77, 0.33, 앞 1.40 / 뒤 -1.45)이고, 원점이 축 중심이다. 바퀴 반지름 0.33, 폭 0.22 (vehicle.rs Sedan).
-- 재질 (차체 메시 프리미티브 5개):
-  - `body_paint`: 옆·지붕·보닛·앞뒤 도색. 텍스처는 회색조 휘도이고, 색은 `baseColorFactor`(선형 RGB, 기본 0.82 0.82 0.84)다.
-    **도색 색은 이 재질의 `baseColorFactor`만 바꾸면 된다.**
-  - `glass`: 옆 창과 앞·뒤 유리.
-  - `underbody_trim`: 밑면, 휠 아치(바퀴 자리), 범퍼 하단, 앞 그릴.
-  - `light_head`, `light_tail`: 앞·뒤 등화 quad.
-- 바퀴 재질은 `tyre`(타이어), `rim`(휠 디스크)이다.
-- 재생성: `tools/npc_3d/build_car.py --kind sedan --side <옆> --front <앞> --rear <뒤> --out assets/npc/car_sedan.glb --work-dir <작업 폴더>`.
+- 종류: sedan, hatchback, suv, van, bus, truck. 치수는 world/src/vehicle.rs의 `VehicleKind::dims`와 같다.
+- 좌표: 바닥 y=0, 정면 +Z, 좌우 대칭, 원점은 차 중심 바닥이다.
+- 노드: `car_{kind}` (루트) > `car_body` (메시 1개) + 바퀴 노드 4개 (`wheel_FL`, `wheel_FR`, `wheel_RL`, `wheel_RR`).
+  트럭은 뒤축이 둘이라 `wheel_R2L`, `wheel_R2R`가 더 있다. 바퀴 노드 원점은 축 중심이고 y는 반지름이다.
+- 재질: `car_paint` 하나. 색은 텍스처 x `baseColorFactor`다. 흰 차체는 `baseColorFactor` 색이 되고,
+  유리·타이어·등화는 사진 색 그대로 어둡게 남는다. **도색 색은 `car_paint.baseColorFactor`만 바꾸면 된다.**
+- 바퀴 재질 `wheel`: 옆 사진의 바퀴 원판을 잘라 쓰고, 트레드는 텍스처의 검은 구석을 쓴다.
+- 바퀴 위치: 사진 바퀴 검출이 vehicle.rs 표와 0.3 m 넘게 어긋나서 표의 축 위치를 썼다 (`wheel_method`=table).
+  바퀴는 차체 벽에서 2.5 cm 바깥에 있다. 차체 텍스처의 바퀴 자리는 검은 원으로 칠했다.
+- 삼각형: 파일 기준 1,760개 (바퀴 노드 4개를 펼치면 1,952개). 파일 크기 0.22~0.27 MB.
+- 알려진 한계: 옆 사진 아래의 그림자가 차체 하단을 검게 만든다. 해치백·SUV 바퀴가 크고 바깥으로 치우친다.
+  버스·트럭은 상자형이라 면이 단조롭고 뒤 모습이 흐리다.
+- 옆 사진의 앞 방향: sedan, hatchback, suv, truck은 왼쪽, van과 bus는 오른쪽 (`build_car.py`의 `side_front`).
+- 재생성: `tools/npc_3d/build_car.py --kind <종류> --side <옆> --front <앞> --rear <뒤> --out assets/npc/car_<종류>.glb --work-dir <작업 폴더>`.
+
+## 대조 이미지
+
+- `compare_people.py`: 원본 앞 컷아웃, 모델 앞, 3/4, 걷기 A.
+- `compare_cars.py`: 원본 3/4 사진, 모델 3/4, 옆, 뒤, 빨간 도색 3/4.
