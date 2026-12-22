@@ -53,7 +53,7 @@ PERSON_TEMPLATE = (
 PEOPLE = [
     (1, 45, "Black man with average build and broad shoulders, short cropped black hair",
      "plain dark green short-sleeve crew-neck T-shirt with no logo", "khaki chino trousers",
-     "white low-top canvas sneakers", 20270141),
+     "black canvas sneakers", 20270141),
     (2, 62, "white man of European descent with a stocky build and thinning short gray hair",
      "plain light blue short-sleeve button-up shirt worn untucked", "beige cotton chino trousers",
      "brown leather loafers", 20270102),
@@ -125,13 +125,23 @@ VEHICLES = [
 #   bus tried 20270314 (front), 20270321 (front), 20270331 (side), 20270341 (3/4), 20270351 (3/4),
 #   20270361 (straight rear, accepted), 20270371 (front), 20270381 (3/4).
 #   hatchback 20270311 gave a straight rear view in round 4 (accepted).
-REAR_SEED_OVERRIDE = {"sedan": 20261251, "hatchback": 20270311, "bus": 20270361}
+REAR_SEED_OVERRIDE = {"sedan": 20261251, "hatchback": 20270311, "bus": 20270361, "suv": 20270402}
+# Front seed override: bus front came out at 3/4 with round-1 seeds. Round 6 trials use new seeds.
+FRONT_SEED_OVERRIDE = {"bus": 20270401}
+# Round 6 detail for the bus front view (straight-on, sides not visible), same style as REAR_DETAIL.
+FRONT_DETAIL = {
+    "bus": " Front view of the bus: the camera is directly in front of the bus at its middle height, looking "
+           "head-on at the windshield, the front grille, the headlights and the front bumper; the sides of the bus "
+           "and the side windows are NOT visible at all.",
+}
 # Round 4: extra rear-only detail for the three kinds that still failed (wording from the approved test_sedan_rear_blue).
 REAR_DETAIL = {
     "sedan": " Short trunk lid, red horizontal taillights on both sides, large rear windshield, blank rear bumper "
              "with a clean empty surface.",
     "hatchback": " Short rear hatch door with a large rear window, red taillights on both sides, blank rear bumper "
                  "with a clean empty surface.",
+    "suv": " Rear view of the SUV: the camera is directly behind the vehicle, looking head-on at the tailgate, "
+           "the rear window, both taillights and the rear bumper; the side panels are NOT visible at all.",
     "bus": " Flat rear panel with an emergency exit door in the middle, a small rear window, two red rectangular "
            "rear lights, blank rear panel with no text.",
 }
@@ -161,11 +171,14 @@ def build_jobs() -> list[dict]:
     for kind, desc, seed in VEHICLES:
         for view, (view_text, w, h) in VIEWS.items():
             view_seed = REAR_SEED_OVERRIDE.get(kind, seed) if view == "rear" else seed
+            if view == "front":
+                view_seed = FRONT_SEED_OVERRIDE.get(kind, seed)
             jobs.append({
                 "id": f"vehicle_{kind}_{view}", "workflow": "txt2img", "group": "prod_vehicle",
                 "width": w, "height": h, "seed": view_seed,
                 "prompt": VEHICLE_TEMPLATE.format(
-                    desc=desc, view=view_text + (REAR_DETAIL.get(kind, "") if view == "rear" else "")),
+                    desc=desc, view=view_text + (REAR_DETAIL.get(kind, "") if view == "rear" else "")
+                    + (FRONT_DETAIL.get(kind, "") if view == "front" else "")),
                 "output": f"vehicles/{kind}_{view}.png",
                 "notes": f"{kind} {view}; seed shared by the four views unless the rear view is overridden.",
             })
