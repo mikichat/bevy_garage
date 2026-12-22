@@ -1,9 +1,12 @@
-// 오픈월드 앱을 워밍업 후 일정 시간 측정해 평균 fps·프레임타임 p95·엔티티 수를 출력하고 종료하는 성능 예제
+// 오픈월드 앱을 워밍업 후 일정 시간 측정해 평균 fps·프레임당 실제 작업 시간·엔티티 수를 출력하고 종료하는 성능 예제
 use bevy::{
     prelude::*,
     window::{PresentMode, WindowResolution},
 };
-use bevy_garage::open_world_app;
+use bevy_garage::{
+    fps_limit::{limit_fps_system, FpsLimit, FpsLimitPlugin, TEST_FPS},
+    open_world_app,
+};
 use bevy_garage_camera::CarCameraPlugin;
 
 const WARMUP_SECS: f32 = 5.0;
@@ -15,6 +18,8 @@ struct PerfState {
     measure_end: Option<f32>,
     started: bool,
     deltas: Vec<f32>,
+    /// Frame times without the limiter's sleep.
+    work: Vec<f32>,
     done: bool,
 }
 
@@ -29,7 +34,7 @@ fn main() {
             primary_window: Some(Window {
                 title: "Bevy Garage — Open World Perf".to_string(),
                 resolution: res,
-                // Vsync would cap the measurement at the monitor refresh rate.
+                // Waiting for vsync would count as work; FpsLimitPlugin caps the frame rate.
                 present_mode: PresentMode::AutoNoVsync,
                 ..default()
             }),
@@ -37,12 +42,14 @@ fn main() {
         }),
         CarCameraPlugin,
     ));
-    open_world_app(&mut app).add_systems(Last, measure_perf);
+    app.add_plugins(FpsLimitPlugin(TEST_FPS));
+    open_world_app(&mut app).add_systems(Last, measure_perf.before(limit_fps_system));
     app.run();
 }
 
 fn measure_perf(
     time: Res<Time>,
+    limit: Res<FpsLimit>,
     entities: Query<Entity>,
     mesh_entities: Query<Entity, With<Mesh3d>>,
     mut state: Local<PerfState>,
@@ -53,6 +60,7 @@ fn measure_perf(
     }
     let now = time.elapsed_secs();
     let delta = time.delta_secs();
+    let slept = limit.slept.as_secs_f32();
     if !state.started {
         state.started = true;
         state.warmup_end = Some(now + WARMUP_SECS);
@@ -67,6 +75,7 @@ fn measure_perf(
         // Skip the boundary frame itself so the first sample is fully inside the window.
         if delta > 0.0 && delta < 1.0 {
             state.deltas.push(delta);
+            state.work.push((delta - slept).max(0.0));
         }
     }
     let Some(measure_end) = state.measure_end else {
@@ -84,7 +93,7 @@ fn measure_perf(
     } else {
         0.0
     };
-    let mut sorted = deltas.clone();
+    let mut sorted = state.work.clone();
     sorted.sort_by(f32::total_cmp);
     let p95_ms = if sorted.is_empty() {
         0.0
@@ -95,12 +104,12 @@ fn measure_perf(
         sorted[idx] * 1000.0
     };
     let mean_ms = if frames > 0 {
-        total / frames as f32 * 1000.0
+        state.work.iter().sum::<f32>() / frames as f32 * 1000.0
     } else {
         0.0
     };
     println!(
-        "OPEN_WORLD_PERF frames={} elapsed={:.2} avg_fps={:.2} mean_ms={:.2} p95_ms={:.2} entities={} mesh3d_entities={}",
+        "OPEN_WORLD_PERF frames={} elapsed={:.2} avg_fps={:.2} work_mean_ms={:.2} work_p95_ms={:.2} entities={} mesh3d_entities={}",
         frames,
         total,
         avg_fps,

@@ -1,6 +1,6 @@
 // 오픈월드 모드(격자 도시·교통·도보 플레이어)로 게임을 실행하는 예제
 use bevy::{prelude::*, window::WindowResolution};
-use bevy_garage::open_world_app;
+use bevy_garage::{fps_limit::FpsLimitPlugin, open_world_app};
 use bevy_garage_camera::CarCameraPlugin;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy_garage_net_client::NetClientPlugin;
@@ -82,6 +82,14 @@ fn main() {
         CarCameraPlugin,
     ));
 
+    // Tests set this to cap the frame rate; normal play follows vsync.
+    if let Some(fps) = std::env::var("BEVY_GARAGE_FPS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|fps| *fps >= 1.0)
+    {
+        app.add_plugins(FpsLimitPlugin(fps));
+    }
     open_world_app(&mut app);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(plugin) = net {

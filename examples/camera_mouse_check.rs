@@ -26,7 +26,10 @@ use bevy::{
         CursorGrabMode, CursorOptions, PrimaryWindow, Window, WindowPlugin, WindowResolution,
     },
 };
-use bevy_garage::open_world_app;
+use bevy_garage::{
+    fps_limit::{FpsLimitPlugin, TEST_FPS},
+    open_world_app,
+};
 use bevy_garage_camera::CarCameraPlugin;
 use bevy_garage_car::Player;
 use bevy_garage_world::ActiveChunks;
@@ -112,6 +115,7 @@ fn main() -> AppExit {
         }),
         CarCameraPlugin,
     ));
+    app.add_plugins(FpsLimitPlugin(TEST_FPS));
     open_world_app(&mut app)
         .init_resource::<PendingInput>()
         .init_resource::<CheckState>()

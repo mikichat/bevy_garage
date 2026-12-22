@@ -1,6 +1,7 @@
 mod config;
 mod dash;
 pub mod font;
+pub mod fps_limit;
 mod input;
 #[cfg(feature = "virtual_joystick")]
 pub mod joystick;
