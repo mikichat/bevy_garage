@@ -30,14 +30,14 @@ sys.path.insert(0, HERE)
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
-# side_front: 옆 사진에서 앞쪽이 있는 쪽. thr: 실루엣 밝기 차이 기준 (대비가 낮은 사진은 낮춘다).
+# side_front: 옆 사진에서 앞쪽이 있는 쪽. 옆 사진 마스크는 load_side가 맡는다 (차종별 임계값 없음).
 KINDS = {
-    "sedan": {"dims": (4.6, 1.8, 1.45), "front_z": 1.40, "rear_zs": (-1.45,), "radius": 0.33, "width": 0.22, "side_front": "left", "thr": 0.14},
-    "hatchback": {"dims": (3.9, 1.75, 1.5), "front_z": 1.15, "rear_zs": (-1.25,), "radius": 0.31, "width": 0.20, "side_front": "left", "thr": 0.06},
-    "suv": {"dims": (4.8, 1.95, 1.8), "front_z": 1.45, "rear_zs": (-1.48,), "radius": 0.39, "width": 0.24, "side_front": "left", "thr": 0.14},
-    "van": {"dims": (5.2, 2.0, 2.3), "front_z": 1.65, "rear_zs": (-1.70,), "radius": 0.40, "width": 0.24, "side_front": "right", "thr": 0.14},
-    "bus": {"dims": (11.5, 2.5, 3.2), "front_z": 3.60, "rear_zs": (-3.40,), "radius": 0.50, "width": 0.30, "side_front": "right", "thr": 0.14},
-    "truck": {"dims": (7.5, 2.4, 3.0), "front_z": 2.35, "rear_zs": (-1.35, -2.55), "radius": 0.48, "width": 0.30, "side_front": "left", "thr": 0.14},
+    "sedan": {"dims": (4.6, 1.8, 1.45), "front_z": 1.40, "rear_zs": (-1.45,), "radius": 0.33, "width": 0.22, "side_front": "left"},
+    "hatchback": {"dims": (3.9, 1.75, 1.5), "front_z": 1.15, "rear_zs": (-1.25,), "radius": 0.31, "width": 0.20, "side_front": "left"},
+    "suv": {"dims": (4.8, 1.95, 1.8), "front_z": 1.45, "rear_zs": (-1.48,), "radius": 0.39, "width": 0.24, "side_front": "left"},
+    "van": {"dims": (5.2, 2.0, 2.3), "front_z": 1.65, "rear_zs": (-1.70,), "radius": 0.40, "width": 0.24, "side_front": "right"},
+    "bus": {"dims": (11.5, 2.5, 3.2), "front_z": 3.60, "rear_zs": (-3.40,), "radius": 0.50, "width": 0.30, "side_front": "right"},
+    "truck": {"dims": (7.5, 2.4, 3.0), "front_z": 2.35, "rear_zs": (-1.35, -2.55), "radius": 0.48, "width": 0.30, "side_front": "left"},
 }
 
 N_ST = 56
@@ -63,7 +63,7 @@ WHITE_TARGET = 225 / 255    # 차체 흰색 중앙값 목표 (sRGB 약 225)
 PHOTO_TABLE = {
     "front": {
         "hatchback": {"rows": [820, 790, 752, 470, 350, 328], "ys": [0.0, 0.13, 0.279, 1.05, 1.406, 1.5],
-                      "cols": (210, 815), "bottom": 820, "tyre_cols": [(210, 292), (730, 816)]},
+                      "cols": (210, 815), "bottom": 752, "tyre_cols": [(210, 292), (730, 816)]},
         "van": {"rows": [838, 778, 518, 362, 268], "ys": [0.0, 0.289, 1.339, 1.89, 2.3],
                 "cols": (275, 750), "bottom": 778, "tyre_cols": [(275, 335), (688, 750)]},
         "truck": {"rows": [888, 800, 548, 368, 225], "ys": [0.0, 0.42, 1.45, 2.3, 3.0],
@@ -77,6 +77,18 @@ PHOTO_TABLE = {
     },
 }
 
+
+# 앞 사진 마스크 임계값 (기본 0.14). 해치백 앞 범퍼는 흰색이 배경과 대비 0.14 아래라 0.07로 낮춘다 (빠지면 밝은 판으로 채워진다).
+FRONT_THR = {"hatchback": 0.07}
+
+# 뒤 사진 마스크 임계값 (기본 0.14). SUV 뒤 사진은 흰 차체와 배경 대비가 0.07이라 0.14이면 차체가 빠진다.
+REAR_THR = {"suv": 0.05}
+
+# 뒤 사진에서 읽은 뒤쪽 반폭 표 (y m, 반폭 m). 앞 사진 폭과 다르면 뒤쪽 단면을 이 표로 맞춘다 (SUV 뒤 덮개 모양).
+# 거울은 뺀다: 뒤 사진 행 380~430의 거울 폭을 쓰지 않고 몸통 가장자리만 읽었다.
+REAR_HALF_W = {
+    "suv": ([0.0, 0.2, 0.7, 1.15, 1.38, 1.75, 1.8], [0.97, 0.98, 0.97, 0.95, 0.68, 0.63, 0.59]),
+}
 
 # 앞 사진의 앞 등 상자 (x0, y0, x1, y1), 1024 px 기준. 헤드라이트 자리를 회색으로 낮춘다.
 HEAD_BOX = {
@@ -123,6 +135,34 @@ def clean_mask(m, r=4):
         sizes = ndi.sum(m, lab, index=np.arange(1, n + 1))
         m = lab == (1 + int(np.argmax(sizes)))
     return ndi.binary_fill_holes(m)
+
+
+SIDE_LIGHT = 0.08   # 옆 사진: 배경보다 이만큼 밝은 픽셀은 흰 차체
+SIDE_DARK = 0.30    # 옆 사진: 이보다 어두운 픽셀은 타이어·유리·하부. 그 사이 중간 밝기(바닥 그림자)는 뺀다
+
+
+def load_side(path, H):
+    """옆 사진 실루엣. 흰 차체와 어두운 부분은 차다. 음영 있는 중간 밝기 차체는 문 아래·펜더처럼
+    바닥(SILL 높이)보다 위에 있는 것만 차로 본다. 바닥 그림자는 바닥 높이 아래라 빠진다."""
+    arr = np.asarray(Image.open(path).convert("RGBA"))
+    rgb = arr[..., :3].astype(np.float64) / 255.0
+    if arr[..., 3].min() < 128:
+        return rgb, clean_mask(arr[..., 3] > 127)
+    lum = rgb @ np.array([0.299, 0.587, 0.114])
+    bg = float(np.median(np.concatenate([lum[:24].ravel(), lum[-24:].ravel()])))
+    white = lum > bg + SIDE_LIGHT
+    dark = lum < SIDE_DARK
+    ys, xs = np.where(white | dark)
+    top, ground0 = int(ys.min()), int(ys.max())
+    sill_row = int(round(ground0 - SILL * (ground0 - top) / H))
+    # 바퀴 열: 휠 아치의 어두운 띠가 있는 열만 바닥 높이 아래의 어두운 픽셀을 남긴다 (접지 그림자 제거)
+    arch = dark[max(top, sill_row - 70):max(top, sill_row - 5)].mean(axis=0) > 0.3
+    rows = np.arange(lum.shape[0])[:, None]
+    below = rows > sill_row
+    shaded = (np.abs(lum - bg) > 0.05) & (lum < bg + SIDE_LIGHT) & (rows >= top) & (rows <= sill_row)
+    raw = white | (dark & (~below | arch[None, :]))
+    m = ndi.binary_closing(raw | shaded, structure=disk(6))
+    return rgb, clean_mask(m)
 
 
 def load_photo(path, thr):
@@ -291,12 +331,19 @@ def halfwidth(hh, z, wfun, L):
     return max(0.02, w - CORNER_I * (1.0 - math.sqrt(max(0.0, 1.0 - t * t))))
 
 
-def build_rings(zs, tops, bots, wfun, L):
+def build_rings(zs, tops, bots, wfun, L, wfun_r=None, clamps=()):
     rings = np.zeros((len(zs), LOOP, 3))
     for i, (z, top, bot) in enumerate(zip(zs, tops, bots)):
+        wz = wfun
+        if wfun_r is not None and z < 0:
+            s = min(-z / (L / 2), 1.0)                 # 앞에서 뒤 끝까지 선형으로 뒤쪽 폭으로 옮긴다
+            wz = (lambda hh, s=s: (1 - s) * wfun(hh) + s * wfun_r(hh))
         hs = bot + (top - bot) * np.asarray(S_LEVELS)
-        ws = [halfwidth(h, z, wfun, L) for h in hs]
-        wt = halfwidth(top, z, wfun, L)
+        ws = [halfwidth(h, z, wz, L) for h in hs]
+        for zc, outer, rad in clamps:                  # 바퀴 구간: 차체 벽이 바퀴 바깥 면보다 안쪽이 되게 자른다
+            if abs(z - zc) <= rad:
+                ws = [min(w, outer) if h <= 2 * rad + 0.05 else w for w, h in zip(ws, hs)]
+        wt = halfwidth(top, z, wz, L)
         pts = [(ws[k], hs[k], z) for k in range(5)]
         for t in (0.5, 0.0, -0.5):
             pts.append((t * wt, top + 0.02 * (1 - 4 * t * t), z))
@@ -426,8 +473,12 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
     Pr = np.stack([W - ((u[rr] - 0.25) / 0.25) * 2 * W, yr_, np.full(rr.sum(), zs[-1])], axis=1)
     cf_, okf = shade(Pf, np.tile([0.0, 0.0, 1.0], (len(Pf), 1)), photos, L, W, H, cap=True)
     cr_, okr = shade(Pr, np.tile([0.0, 0.0, -1.0], (len(Pr), 1)), photos, L, W, H, cap=True)
-    out[fr] = cf_; valid[fr] = okf
-    out[rr] = cr_; valid[rr] = okr
+    # 사진 밖 앞·뒤 덮개 텍셀: 가까운 색을 번지게 하지 않고 고정색으로 채운다 (아래는 어두운 하부, 위는 차체 흰색)
+    # 번진 밝은 색이 해치백 앞 판과 SUV 뒤 쐐기가 된 원인이었다
+    cf_ = np.where(okf[:, None], cf_, np.where((yf_ < 0.3)[:, None], 0.12, 0.88))
+    cr_ = np.where(okr[:, None], cr_, np.where((yr_ < 0.3)[:, None], 0.12, 0.88))
+    out[fr] = cf_; valid[fr] = True
+    out[rr] = cr_; valid[rr] = True
 
     if (~valid).any() and valid.any():
         ind = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
@@ -480,9 +531,9 @@ def build_car(args, report):
     L, W, H = cfg["dims"]
     os.makedirs(args.work_dir, exist_ok=True)
 
-    rgb_s, msk_s = load_photo(args.side, cfg["thr"])
-    rgb_f, msk_f = load_photo(args.front, 0.14)
-    rgb_r, msk_r = load_photo(args.rear, 0.14)
+    rgb_s, msk_s = load_side(args.side, H)
+    rgb_f, msk_f = load_photo(args.front, FRONT_THR.get(kind, 0.14))   # 흰 범퍼가 배경과 대비 0.14 아래면 임계값을 낮춘다
+    rgb_r, msk_r = load_photo(args.rear, REAR_THR.get(kind, 0.14))   # 흰 차체와 밝은 배경의 대비가 낮으면 임계값을 낮춘다
     if cfg["side_front"] == "right":
         rgb_s = rgb_s[:, ::-1].copy(); msk_s = msk_s[:, ::-1].copy()
     msk_f = cut_below(msk_f, photo_table(msk_f, "front", kind, H))   # 앞 사진 바닥 그림자 제거
@@ -504,17 +555,29 @@ def build_car(args, report):
         method = "table"
     amap = AxleMap(x0, x1, xf, xr, L, cfg["front_z"], rear_table if kind == "truck" else cfg["rear_zs"][0])
     r_px = cfg["radius"] / H * hpx
+    report["wheel_px"] = {"front": [round(float(xf), 1), round(float(ground - r_px), 1), round(float(r_px), 1)],
+                          "rear": [round(float(xr), 1), round(float(ground - r_px), 1), round(float(r_px), 1)],
+                          "ground_px": ground}
 
     zc, top_m, bot_m = side_profile(msk_s, amap, H, ground, y0, hpx, [xf, xr], r_px)
     yf, hf = front_width(msk_f, W, H, kind)
     wfun = lambda hh: np.interp(hh, yf, hf)
+    wfun_r = None
+    if kind in REAR_HALF_W:
+        yr_t, hr_t = REAR_HALF_W[kind]
+        wfun_r = lambda hh: np.interp(hh, yr_t, hr_t)
 
     zs = np.linspace(L / 2, -L / 2, N_ST)
     # 지붕 윤곽: 중앙값 필터로 튀는 정점을 없앤 뒤 완만하게 한다 (뒤 모서리의 뾰족한 조각 원인)
     tops = np.clip(ndi.gaussian_filter1d(ndi.median_filter(np.interp(zs, zc, top_m), size=7, mode="nearest"), 2.0, mode="nearest"), SILL + 0.3, H)
     bots = np.clip(np.interp(zs, zc, bot_m), SILL * 0.6, SILL + 0.1)
+    e_rear = np.clip((-zs - (L / 2 - 0.35)) / 0.35, 0, 1)      # 뒤 끝 아래 모서리를 올려 상자 바닥을 둥글린다 (뒤쪽만)
+    bots = bots + 0.10 * e_rear ** 2
 
-    rings = build_rings(zs, tops, bots, wfun, L)
+    # 바퀴 노드의 바깥 면 x = 차체 벽(앞 폭) + WHEEL_OUT. 바퀴 구간의 차체 벽은 이 값을 넘지 않는다.
+    wheel_outer = float(wfun(cfg["radius"])) + WHEEL_OUT - 0.01   # 차체 벽은 바퀴 바깥 면보다 1 cm 안쪽
+    clamps = [(z_ax, wheel_outer, cfg["radius"]) for z_ax in [cfg["front_z"]] + list(cfg["rear_zs"])]
+    rings = build_rings(zs, tops, bots, wfun, L, wfun_r, clamps)
     rings = ndi.median_filter(rings, size=(5, 1, 1), mode="nearest")   # 단면 사이 한 칸짜리 튐 제거 (정점 방향)
     grid = grid_with_seam(rings)
     center = np.array([0.0, 0.6, 0.0])
