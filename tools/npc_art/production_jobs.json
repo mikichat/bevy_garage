@@ -1,0 +1,368 @@
+{
+  "meta": {
+    "purpose": "Production originals: 7 adult people (look1..7) as front/back sheets and 6 vehicle kinds x 4 views.",
+    "model": "z-image-turbo-fp8-e5m2.safetensors",
+    "defaults": {
+      "steps": 8,
+      "cfg": 1,
+      "sampler": "res_multistep",
+      "scheduler": "simple",
+      "shift": 3
+    },
+    "pipeline": "generate.py -> postprocess.py split (people) -> postprocess.py cutout -> postprocess.py contact"
+  },
+  "jobs": [
+    {
+      "id": "person_look0_sheet",
+      "workflow": "txt2img",
+      "group": "prod_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20261222,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary person standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of her head, the back of her sweater, the back pockets of her jeans, and the heels of her shoes. The person is a fictional ordinary 27-year-old Korean woman with an average build, chin-length straight black hair in a neat bob ending at the jawline, calm neutral expression, natural minimal makeup, wearing a mustard-yellow long-sleeve crewneck sweater, straight-leg navy blue jeans, and dark brown lace-up sneakers. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms straight and held diagonally outward at about 40 degrees from the torso, elbows locked and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; hands open and relaxed, fingers slightly separated. Same face, same bob haircut, same sweater, same jeans, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. No props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/pilot_look0_sheet_noshadow.png",
+      "notes": "Confirmed pilot result (pilot_jobs.json pilot_look0_sheet_noshadow), kept as-is."
+    },
+    {
+      "id": "person_look1_sheet",
+      "workflow": "txt2img",
+      "group": "prod_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20270141,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary 45-year-old Black man with average build and broad shoulders, short cropped black hair, wearing a plain dark green short-sleeve crew-neck T-shirt with no logo, khaki chino trousers, and white low-top canvas sneakers standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of the head, the back of the top, the back pockets of the trousers, and the heels of the shoes. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms raised and spread away from the body like the letter A, upper arms about 35 degrees from the sides of the torso, forearms angled outward so the hands are far from the hips, a wide background gap between each arm and the torso; both hands open and empty, fingers slightly separated, no objects held. Same face, same hairstyle, same top, same trousers, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. Plain everyday clothes with no exposed skin beyond the face, hands and lower legs; no bag, no coat, no skirt, no props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/look1_sheet.png",
+      "notes": "Look1: fictional adult, front and back on one sheet."
+    },
+    {
+      "id": "person_look2_sheet",
+      "workflow": "txt2img",
+      "group": "prod_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20270102,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary 62-year-old white man of European descent with a stocky build and thinning short gray hair, wearing a plain light blue short-sleeve button-up shirt worn untucked, beige cotton chino trousers, and brown leather loafers standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of the head, the back of the top, the back pockets of the trousers, and the heels of the shoes. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms straight and held diagonally outward at about 35 degrees from the torso, elbows straight and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; both hands open and empty, fingers slightly separated, no objects held. Same face, same hairstyle, same top, same trousers, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. Plain everyday clothes with no exposed skin beyond the face, hands and lower legs; no bag, no coat, no skirt, no props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/look2_sheet.png",
+      "notes": "Look2: fictional adult, front and back on one sheet."
+    },
+    {
+      "id": "person_look3_sheet",
+      "workflow": "txt2img",
+      "group": "prod_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20270103,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary 23-year-old Filipino woman with a slim build and long dark wavy hair tied back in a low ponytail, wearing a plain white cotton T-shirt, black straight-leg cotton trousers, and black canvas slip-on shoes standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of the head, the back of the top, the back pockets of the trousers, and the heels of the shoes. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms straight and held diagonally outward at about 35 degrees from the torso, elbows straight and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; both hands open and empty, fingers slightly separated, no objects held. Same face, same hairstyle, same top, same trousers, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. Plain everyday clothes with no exposed skin beyond the face, hands and lower legs; no bag, no coat, no skirt, no props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/look3_sheet.png",
+      "notes": "Look3: fictional adult, front and back on one sheet."
+    },
+    {
+      "id": "person_look4_sheet",
+      "workflow": "txt2img",
+      "group": "prod_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20270144,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary 38-year-old South Asian man with an average build and short neatly combed black hair, wearing a plain beige long-sleeve collared shirt, dark gray straight-leg trousers, and black leather lace-up shoes standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of the head, the back of the top, the back pockets of the trousers, and the heels of the shoes. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms raised and spread away from the body like the letter A, upper arms about 35 degrees from the sides of the torso, forearms angled outward so the hands are far from the hips, a wide background gap between each arm and the torso; both hands open and empty, fingers slightly separated, no objects held. Same face, same hairstyle, same top, same trousers, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. Plain everyday clothes with no exposed skin beyond the face, hands and lower legs; no bag, no coat, no skirt, no props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/look4_sheet.png",
+      "notes": "Look4: fictional adult, front and back on one sheet."
+    },
+    {
+      "id": "person_look5_sheet",
+      "workflow": "txt2img",
+      "group": "prod_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20270105,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary 56-year-old East Asian woman with a sturdy build and short permed gray-brown hair, wearing a pale green cardigan with buttons over a plain white blouse, dark gray slacks, and black flat leather shoes standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of the head, the back of the top, the back pockets of the trousers, and the heels of the shoes. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms straight and held diagonally outward at about 35 degrees from the torso, elbows straight and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; both hands open and empty, fingers slightly separated, no objects held. Same face, same hairstyle, same top, same trousers, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. Plain everyday clothes with no exposed skin beyond the face, hands and lower legs; no bag, no coat, no skirt, no props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/look5_sheet.png",
+      "notes": "Look5: fictional adult, front and back on one sheet."
+    },
+    {
+      "id": "person_look6_sheet",
+      "workflow": "txt2img",
+      "group": "prod_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20270126,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary 29-year-old Latino man with a muscular build, short black hair and a neatly trimmed short beard, wearing a plain black short-sleeve polo shirt, olive chino trousers, and gray running shoes standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of the head, the back of the top, the back pockets of the trousers, and the heels of the shoes. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms straight and held diagonally outward at about 35 degrees from the torso, elbows straight and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; both hands open and empty, fingers slightly separated, no objects held. Same face, same hairstyle, same top, same trousers, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. Plain everyday clothes with no exposed skin beyond the face, hands and lower legs; no bag, no coat, no skirt, no props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/look6_sheet.png",
+      "notes": "Look6: fictional adult, front and back on one sheet."
+    },
+    {
+      "id": "person_look7_sheet",
+      "workflow": "txt2img",
+      "group": "prod_person",
+      "width": 1536,
+      "height": 1024,
+      "seed": 20270117,
+      "prompt": "Studio character turnaround product photograph: two full-body views of the exact same fictional ordinary 64-year-old white woman of European descent with a tall slim build and straight shoulder-length silver-gray hair, wearing a plain navy zip-up lightweight jacket over a white top, gray straight-leg trousers, and tan suede loafers standing side by side at identical scale, the LEFT figure is a FRONT view facing the camera directly, the RIGHT figure is a BACK view facing directly away from the camera showing the back of the head, the back of the top, the back pockets of the trousers, and the heels of the shoes. Both figures stand upright in a relaxed A-pose: legs straight with feet slightly apart about 20 cm, a small clear gap between the legs, both arms straight and held diagonally outward at about 35 degrees from the torso, elbows straight and hands clearly away from the hips, large clear triangular gaps between the arms and the torso; both hands open and empty, fingers slightly separated, no objects held. Same face, same hairstyle, same top, same trousers, same shoes in both views. Entire body from top of head to soles of shoes completely inside frame in both views, generous empty space above the heads and below the shoes, the two figures do not overlap and neither is cropped. The figures are completely isolated on a perfectly flat uniform light neutral gray background that fills the entire frame edge to edge, with absolutely no floor, no ground plane, no horizon line, no wall-floor seam, no cast shadow, no contact shadow, no drop shadow, no gradient, no vignette. Completely shadowless flat even studio lighting from all directions. 85mm telephoto studio camera, minimal perspective distortion, photorealistic, natural skin and fabric texture. Plain everyday clothes with no exposed skin beyond the face, hands and lower legs; no bag, no coat, no skirt, no props, no text, no labels, no watermark, no logos.",
+      "output": "raw/people/look7_sheet.png",
+      "notes": "Look7: fictional adult, front and back on one sheet."
+    },
+    {
+      "id": "vehicle_sedan_side",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20261230,
+      "prompt": "Photorealistic game asset render of a generic modern four-door family sedan, compact executive proportions, long low hood, gently sloping roofline into a short trunk, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right, perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/sedan_side.png",
+      "notes": "sedan side; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_sedan_front",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20261230,
+      "prompt": "Photorealistic game asset render of a generic modern four-door family sedan, compact executive proportions, long low hood, gently sloping roofline into a short trunk, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on front view, facing the camera directly, perfectly symmetrical, camera level with the middle of the car, no perspective, windshield and front bumper facing the camera. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/sedan_front.png",
+      "notes": "sedan front; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_sedan_rear",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20261251,
+      "prompt": "Photorealistic game asset render of a generic modern four-door family sedan, compact executive proportions, long low hood, gently sloping roofline into a short trunk, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion Short trunk lid, red horizontal taillights on both sides, large rear windshield, blank rear bumper with a clean empty surface.. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/sedan_rear.png",
+      "notes": "sedan rear; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_sedan_34",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20261230,
+      "prompt": "Photorealistic game asset render of a generic modern four-door family sedan, compact executive proportions, long low hood, gently sloping roofline into a short trunk, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a front three-quarter angle from the front-left corner, camera slightly above hood height, showing the front fascia and the left side of the vehicle at the same time, front bumper and left headlight closer to the camera, rear of the vehicle receding to the right. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/sedan_34.png",
+      "notes": "sedan 34; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_hatchback_side",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270301,
+      "prompt": "Photorealistic game asset render of a generic modern five-door hatchback, compact city car proportions, short front overhang, steeply raked rear window ending in a short rear hatch door, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right, perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/hatchback_side.png",
+      "notes": "hatchback side; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_hatchback_front",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270301,
+      "prompt": "Photorealistic game asset render of a generic modern five-door hatchback, compact city car proportions, short front overhang, steeply raked rear window ending in a short rear hatch door, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on front view, facing the camera directly, perfectly symmetrical, camera level with the middle of the car, no perspective, windshield and front bumper facing the camera. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/hatchback_front.png",
+      "notes": "hatchback front; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_hatchback_rear",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270311,
+      "prompt": "Photorealistic game asset render of a generic modern five-door hatchback, compact city car proportions, short front overhang, steeply raked rear window ending in a short rear hatch door, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion Short rear hatch door with a large rear window, red taillights on both sides, blank rear bumper with a clean empty surface.. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/hatchback_rear.png",
+      "notes": "hatchback rear; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_hatchback_34",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270301,
+      "prompt": "Photorealistic game asset render of a generic modern five-door hatchback, compact city car proportions, short front overhang, steeply raked rear window ending in a short rear hatch door, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a front three-quarter angle from the front-left corner, camera slightly above hood height, showing the front fascia and the left side of the vehicle at the same time, front bumper and left headlight closer to the camera, rear of the vehicle receding to the right. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/hatchback_34.png",
+      "notes": "hatchback 34; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_suv_side",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270302,
+      "prompt": "Photorealistic game asset render of a generic modern mid-size four-door SUV, tall boxy proportions with a high flat roof and upright windows, short overhangs, raised ground clearance, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right, perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/suv_side.png",
+      "notes": "suv side; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_suv_front",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270302,
+      "prompt": "Photorealistic game asset render of a generic modern mid-size four-door SUV, tall boxy proportions with a high flat roof and upright windows, short overhangs, raised ground clearance, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on front view, facing the camera directly, perfectly symmetrical, camera level with the middle of the car, no perspective, windshield and front bumper facing the camera. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/suv_front.png",
+      "notes": "suv front; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_suv_rear",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270302,
+      "prompt": "Photorealistic game asset render of a generic modern mid-size four-door SUV, tall boxy proportions with a high flat roof and upright windows, short overhangs, raised ground clearance, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/suv_rear.png",
+      "notes": "suv rear; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_suv_34",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270302,
+      "prompt": "Photorealistic game asset render of a generic modern mid-size four-door SUV, tall boxy proportions with a high flat roof and upright windows, short overhangs, raised ground clearance, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a front three-quarter angle from the front-left corner, camera slightly above hood height, showing the front fascia and the left side of the vehicle at the same time, front bumper and left headlight closer to the camera, rear of the vehicle receding to the right. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/suv_34.png",
+      "notes": "suv 34; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_van_side",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270303,
+      "prompt": "Photorealistic game asset render of a generic modern people-carrier minivan, tall boxy body with a flat front, large windshield and a sliding side door, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right, perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/van_side.png",
+      "notes": "van side; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_van_front",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270303,
+      "prompt": "Photorealistic game asset render of a generic modern people-carrier minivan, tall boxy body with a flat front, large windshield and a sliding side door, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on front view, facing the camera directly, perfectly symmetrical, camera level with the middle of the car, no perspective, windshield and front bumper facing the camera. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/van_front.png",
+      "notes": "van front; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_van_rear",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270303,
+      "prompt": "Photorealistic game asset render of a generic modern people-carrier minivan, tall boxy body with a flat front, large windshield and a sliding side door, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/van_rear.png",
+      "notes": "van rear; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_van_34",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270303,
+      "prompt": "Photorealistic game asset render of a generic modern people-carrier minivan, tall boxy body with a flat front, large windshield and a sliding side door, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a front three-quarter angle from the front-left corner, camera slightly above hood height, showing the front fascia and the left side of the vehicle at the same time, front bumper and left headlight closer to the camera, rear of the vehicle receding to the right. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/van_34.png",
+      "notes": "van 34; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_bus_side",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270304,
+      "prompt": "Photorealistic game asset render of a generic modern single-deck city bus, long boxy body with a large front windshield, a row of side windows, and a blank dark destination panel above the windshield with no text, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right, perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/bus_side.png",
+      "notes": "bus side; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_bus_front",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270304,
+      "prompt": "Photorealistic game asset render of a generic modern single-deck city bus, long boxy body with a large front windshield, a row of side windows, and a blank dark destination panel above the windshield with no text, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on front view, facing the camera directly, perfectly symmetrical, camera level with the middle of the car, no perspective, windshield and front bumper facing the camera. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/bus_front.png",
+      "notes": "bus front; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_bus_rear",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270361,
+      "prompt": "Photorealistic game asset render of a generic modern single-deck city bus, long boxy body with a large front windshield, a row of side windows, and a blank dark destination panel above the windshield with no text, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion Flat rear panel with an emergency exit door in the middle, a small rear window, two red rectangular rear lights, blank rear panel with no text.. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/bus_rear.png",
+      "notes": "bus rear; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_bus_34",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270304,
+      "prompt": "Photorealistic game asset render of a generic modern single-deck city bus, long boxy body with a large front windshield, a row of side windows, and a blank dark destination panel above the windshield with no text, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a front three-quarter angle from the front-left corner, camera slightly above hood height, showing the front fascia and the left side of the vehicle at the same time, front bumper and left headlight closer to the camera, rear of the vehicle receding to the right. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/bus_34.png",
+      "notes": "bus 34; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_truck_side",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270305,
+      "prompt": "Photorealistic game asset render of a generic modern medium box truck with a separate cab and a plain rectangular cargo box behind it, clean empty white box body with no lettering, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on left side profile, facing to the right, perfectly perpendicular orthographic-like side view, camera level with the middle of the car, no perspective. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/truck_side.png",
+      "notes": "truck side; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_truck_front",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270305,
+      "prompt": "Photorealistic game asset render of a generic modern medium box truck with a separate cab and a plain rectangular cargo box behind it, clean empty white box body with no lettering, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on front view, facing the camera directly, perfectly symmetrical, camera level with the middle of the car, no perspective, windshield and front bumper facing the camera. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/truck_front.png",
+      "notes": "truck front; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_truck_rear",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270305,
+      "prompt": "Photorealistic game asset render of a generic modern medium box truck with a separate cab and a plain rectangular cargo box behind it, clean empty white box body with no lettering, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/truck_rear.png",
+      "notes": "truck rear; seed shared by the four views unless the rear view is overridden."
+    },
+    {
+      "id": "vehicle_truck_34",
+      "workflow": "txt2img",
+      "group": "prod_vehicle",
+      "width": 1344,
+      "height": 768,
+      "seed": 20270305,
+      "prompt": "Photorealistic game asset render of a generic modern medium box truck with a separate cab and a plain rectangular cargo box behind it, clean empty white box body with no lettering, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a front three-quarter angle from the front-left corner, camera slightly above hood height, showing the front fascia and the left side of the vehicle at the same time, front bumper and left headlight closer to the camera, rear of the vehicle receding to the right. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "vehicles/truck_34.png",
+      "notes": "truck 34; seed shared by the four views unless the rear view is overridden."
+    }
+  ]
+}

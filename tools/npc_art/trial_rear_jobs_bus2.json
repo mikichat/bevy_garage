@@ -1,0 +1,49 @@
+{
+  "meta": {
+    "purpose": "Production originals: 7 adult people (look1..7) as front/back sheets and 6 vehicle kinds x 4 views.",
+    "model": "z-image-turbo-fp8-e5m2.safetensors",
+    "defaults": {
+      "steps": 8,
+      "cfg": 1,
+      "sampler": "res_multistep",
+      "scheduler": "simple",
+      "shift": 3
+    },
+    "pipeline": "generate.py -> postprocess.py split (people) -> postprocess.py cutout -> postprocess.py contact"
+  },
+  "jobs": [
+    {
+      "id": "trial_bus_rear_20270361",
+      "workflow": "txt2img",
+      "group": "trial_rear",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270361,
+      "prompt": "Photorealistic game asset render of a generic modern single-deck city bus, long boxy body with a large front windshield, a row of side windows, and a blank dark destination panel above the windshield with no text, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion Flat rear panel with an emergency exit door in the middle, a small rear window, two red rectangular rear lights, blank rear panel with no text.. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "trials/bus_rear_20270361.png",
+      "notes": "Rear trial for bus, seed 20270361. Not yet accepted."
+    },
+    {
+      "id": "trial_bus_rear_20270371",
+      "workflow": "txt2img",
+      "group": "trial_rear",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270371,
+      "prompt": "Photorealistic game asset render of a generic modern single-deck city bus, long boxy body with a large front windshield, a row of side windows, and a blank dark destination panel above the windshield with no text, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion Flat rear panel with an emergency exit door in the middle, a small rear window, two red rectangular rear lights, blank rear panel with no text.. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "trials/bus_rear_20270371.png",
+      "notes": "Rear trial for bus, seed 20270371. Not yet accepted."
+    },
+    {
+      "id": "trial_bus_rear_20270381",
+      "workflow": "txt2img",
+      "group": "trial_rear",
+      "width": 1024,
+      "height": 1024,
+      "seed": 20270381,
+      "prompt": "Photorealistic game asset render of a generic modern single-deck city bus, long boxy body with a large front windshield, a row of side windows, and a blank dark destination panel above the windshield with no text, smooth matte light pearl-white achromatic body paint, four silver alloy wheels with completely blank smooth featureless center caps, black window trim, clear headlights, red taillights, viewed from a perfectly straight-on REAR view: the camera is directly behind the vehicle at its middle height, looking head-on at the back of the vehicle, the rear bumper, rear window, trunk or cargo door and both taillights all face the camera, the vehicle is seen end-on, its side panels and doors are NOT visible at all, perfectly symmetrical, no perspective distortion Flat rear panel with an emergency exit door in the middle, a small rear window, two red rectangular rear lights, blank rear panel with no text.. The entire vehicle is centered and fully inside the frame with generous margins, all corners and tires visible, no cropping. Only one vehicle in the image. The vehicle is isolated as a clean cutout floating in mid-air on a solid completely flat uniform medium gray background (#7a7a7a) that fills the entire frame edge to edge: no floor, no ground, no road, no horizon, no wall, no cast shadow, no contact shadow, no drop shadow, no reflection, no gradient, no vignette. The tires do not touch any surface. Flat shadowless even studio lighting from all directions. 85mm telephoto lens, sharp focus, photorealistic. Completely debadged and brand-free: no brand logo, no emblem, no badges, no lettering, no text, no license plate, no watermark, plain blank wheel center caps and clean empty body panels.",
+      "output": "trials/bus_rear_20270381.png",
+      "notes": "Rear trial for bus, seed 20270381. Not yet accepted."
+    }
+  ]
+}
