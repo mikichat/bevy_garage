@@ -101,11 +101,13 @@ def stylize(rgb, head_boxes=None):
     red_w = np.clip((red - 0.15) / 0.15, 0, 1)
     out = out * (1 - red_w[..., None]) + REAR_LIGHT_SRGB * red_w[..., None]
     if head_boxes:
+        # 앞 등: 사진의 전조등 명암을 그대로 쓰되 어두운 렌즈 범위로 낮춰 도색이 물들지 않게 한다
         box = np.zeros(lum.shape)
         for x0, y0, x1, y1 in head_boxes:
             box[y0:y1, x0:x1] = 1.0
         w = np.clip(ndi.gaussian_filter(box, 4.0) * 1.8, 0, 1)
-        out = out * (1 - w[..., None]) + FRONT_LIGHT_SRGB * w[..., None]
+        lens = 0.08 + 0.25 * np.clip(lum / 0.9, 0, 1)
+        out = out * (1 - w[..., None]) + lens[..., None] * w[..., None]
     return out
 
 
@@ -232,9 +234,9 @@ def front_width(mask, W, H, kind):
     y_m = np.interp(rows, np.asarray(tab["rows"], float)[::-1], np.asarray(tab["ys"], float)[::-1])
     o = np.argsort(y_m)
     # 중앙값 후 완만하게: 벨트 높이 근처의 좁은 폭 튐이 뒤 모서리에 뾰족한 정점을 만든다
-    ys, hs = y_m[o], ndi.gaussian_filter1d(ndi.median_filter(hm[o], size=31, mode="nearest"), 8.0, mode="nearest")
+    ys, hs = y_m[o], ndi.gaussian_filter1d(hm[o], 6.0, mode="nearest")
     wmax = float(hs.max())
-    floor = np.where(ys < 0.35, 0.90 * wmax, 0.95 * wmax * np.clip((1.25 - ys) / 0.25, 0, 1))
+    floor = np.where(ys < 0.35, 0.90 * wmax, np.where(ys <= 1.0, 0.95 * wmax, 0.0))
     hs = np.maximum(hs, floor)
     if kind in ("bus", "truck"):
         hs = np.full_like(hs, 0.97 * wmax)           # 상자형: 거의 일정한 폭
@@ -280,8 +282,12 @@ def halfwidth(hh, z, wfun, L):
     d = abs(z) - (L / 2 - CORNER_R)
     if d <= 0:
         return w
+    if z > 0:
+        # 앞 모서리: e6f8abc와 같은 원형 모서리 (폭을 CORNER_R만큼 줄인다)
+        corner = (w - CORNER_R) + math.sqrt(max(0.0, CORNER_R ** 2 - d ** 2))
+        return max(0.02, min(w, corner))
     t = min(d / CORNER_R, 1.0)
-    # 타원 모서리: 앞뒤 끝에서 폭을 CORNER_I만큼만 줄인다 (끝 정점이 뾰족하게 튀지 않게)
+    # 뒤 모서리: 타원 (폭을 CORNER_I만큼만 줄여 끝 정점이 뾰족하게 튀지 않게)
     return max(0.02, w - CORNER_I * (1.0 - math.sqrt(max(0.0, 1.0 - t * t))))
 
 
@@ -506,9 +512,7 @@ def build_car(args, report):
     zs = np.linspace(L / 2, -L / 2, N_ST)
     # 지붕 윤곽: 중앙값 필터로 튀는 정점을 없앤 뒤 완만하게 한다 (뒤 모서리의 뾰족한 조각 원인)
     tops = np.clip(ndi.gaussian_filter1d(ndi.median_filter(np.interp(zs, zc, top_m), size=7, mode="nearest"), 2.0, mode="nearest"), SILL + 0.3, H)
-    bots = np.clip(ndi.gaussian_filter1d(ndi.median_filter(np.interp(zs, zc, bot_m), size=7, mode="nearest"), 2.0, mode="nearest"), SILL * 0.6, SILL + 0.1)
-    e = np.clip((np.abs(zs) - (L / 2 - 0.35)) / 0.35, 0, 1)   # 앞·뒤 끝 아래 모서리를 올려 상자 바닥을 없앤다
-    bots = bots + 0.10 * e ** 2
+    bots = np.clip(np.interp(zs, zc, bot_m), SILL * 0.6, SILL + 0.1)
 
     rings = build_rings(zs, tops, bots, wfun, L)
     rings = ndi.median_filter(rings, size=(5, 1, 1), mode="nearest")   # 단면 사이 한 칸짜리 튐 제거 (정점 방향)
