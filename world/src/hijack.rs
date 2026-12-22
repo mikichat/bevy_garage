@@ -1,6 +1,7 @@
 // 도보 플레이어가 NPC 차를 탈취하면 NPC를 운전 가능한 물리 차량으로 교체하는 시스템
 use bevy::prelude::*;
 use bevy_garage_car::{spawn_car_with_spec, CarRes, CarSpec, CarWheels};
+use bevy_rapier3d::dynamics::{ImpulseJoint, TypedJoint};
 use bevy_rapier3d::prelude::Velocity;
 
 use crate::npc_models::{spawn_car_model, PhysicalWheelRig};
@@ -251,6 +252,28 @@ pub fn parked_vehicle_transform(x: f32, z: f32, yaw: f32, kind: Option<VehicleKi
     Transform::from_xyz(x, spec.ground_offset(), z).with_rotation(Quat::from_rotation_y(yaw))
 }
 
+/// Queues turning off contacts between a parked car's body and its own wheels.
+///
+/// The parked body uses the obstacle group `STATIC_GROUP` so other cars hit it,
+/// which also lets it touch its wheels (their filter includes `STATIC_GROUP`).
+/// Rapier joints allow contacts by default, and the wheels overlap the body at
+/// spawn, so the first physics step pushes the car up at about 130 m/s. The
+/// command runs after the car's `CarWheels` exists and before physics steps.
+fn queue_parked_wheel_contacts_off(commands: &mut Commands, car: Entity) {
+    commands.queue(move |world: &mut World| {
+        let Some(wheels) = world.get::<CarWheels>(car).map(|wheels| wheels.entities) else {
+            return;
+        };
+        for wheel in wheels {
+            if let Some(mut impulse) = world.get_mut::<ImpulseJoint>(wheel) {
+                if let TypedJoint::GenericJoint(joint) = &mut impulse.data {
+                    joint.set_contacts_enabled(false);
+                }
+            }
+        }
+    });
+}
+
 /// Spawns a drivable physical car for a server-parked car of `kind`:
 /// `None` builds the default race car with its race scene, while a
 /// `VehicleKind` builds the same per-kind physics body and visual the hijack
@@ -271,7 +294,7 @@ pub fn spawn_parked_vehicle(
             .and_then(|res| res.wheel_scene.clone())
             .unwrap_or_default();
         // The default race car mass is 1000 kg in bevy_garage_car.
-        return spawn_car_with_spec(
+        let car = spawn_car_with_spec(
             commands,
             car_scene,
             &wheel_scene,
@@ -280,6 +303,8 @@ pub fn spawn_parked_vehicle(
             CarSpec::default(),
             1000.0,
         );
+        queue_parked_wheel_contacts_off(commands, car);
+        return car;
     };
     let spec = vehicle_spec(kind);
     let ground_offset = spec.ground_offset();
@@ -302,6 +327,7 @@ pub fn spawn_parked_vehicle(
         spec,
         kind.mass(),
     );
+    queue_parked_wheel_contacts_off(commands, car);
     commands.entity(car).insert((kind, VehicleColor(color_index)));
     match (real, models) {
         (Some(real), Some(_models)) => {

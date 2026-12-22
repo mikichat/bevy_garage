@@ -926,3 +926,206 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod physics_tests {
+    use super::*;
+    use bevy::asset::AssetPlugin;
+    use bevy::time::{TimePlugin, TimeUpdateStrategy};
+    use bevy::transform::TransformPlugin;
+    use bevy::world_serialization::WorldAsset;
+    use bevy_garage_car::{aero_system, esp_system};
+    use bevy_garage_net::PARKED_CAR_KINDS;
+    use bevy_garage_world::{enter_exit_car_system, HijackRequest};
+    use bevy_rapier3d::plugin::{NoUserData, RapierPhysicsPlugin, WriteRapierContext};
+    use bevy_rapier3d::prelude::{Collider, Friction, RigidBody, TimestepMode};
+    use std::time::Duration;
+
+    const DT: f32 = 1.0 / 60.0;
+    /// Frames to leave the parked car alone before boarding (3.5 s).
+    const PARK_FRAMES: usize = 210;
+    /// Measured window after boarding or rejection (2 s).
+    const WINDOW_FRAMES: usize = 120;
+    /// Acceptance with no input: peak speed (m/s) and height change (m).
+    const MAX_SPEED: f32 = 1.0;
+    const MAX_RISE: f32 = 0.3;
+    const CAR_ID: ParkedCarId = 5;
+
+    fn configure_test_rapier(mut context: WriteRapierContext) {
+        let Ok(mut context) = context.single_mut() else {
+            return;
+        };
+        let params = &mut context.simulation.integration_parameters;
+        params.num_solver_iterations = 6;
+        params.warmstart_coefficient = 0.;
+        params.contact_softness.natural_frequency = 50.;
+        params.contact_softness.damping_ratio = 50.;
+    }
+
+    /// Rapier world with the game's car systems, a road ground, and the real
+    /// parked-car client and enter systems.
+    fn physics_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            AssetPlugin::default(),
+            TransformPlugin,
+            TimePlugin,
+            RapierPhysicsPlugin::<NoUserData>::default(),
+        ))
+        .insert_resource(TimestepMode::Interpolated {
+            dt: DT,
+            time_scale: 1.0,
+            substeps: 20,
+        })
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(DT)))
+        .init_asset::<WorldAsset>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_message::<HijackRequest>()
+        .init_resource::<NetInbox>()
+        .init_resource::<ParkedCars>()
+        .insert_resource(NetSession {
+            connected: true,
+            hello_sent: true,
+            ..Default::default()
+        })
+        .insert_resource(
+            NetConnection::connect("127.0.0.1:5066".parse().unwrap()).expect("udp socket"),
+        )
+        .add_systems(Startup, configure_test_rapier)
+        .add_systems(
+            Update,
+            (
+                parked_message_system,
+                spawn_remote_parked_system,
+                enter_exit_car_system,
+                sync_local_parked_system,
+                aero_system,
+                esp_system,
+            )
+                .chain(),
+        );
+        app.world_mut().spawn((
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            RigidBody::Fixed,
+            Collider::cuboid(1000.0, 0.5, 1000.0),
+            Friction::coefficient(3.0),
+        ));
+        app.finish();
+        app
+    }
+
+    fn parked_state(kind: u8) -> ParkedCarState {
+        ParkedCarState {
+            id: CAR_ID,
+            kind,
+            color: 1,
+            xz_cm: [0, 0],
+            yaw: 0,
+        }
+    }
+
+    /// Spawns the remote parked car through the real message and spawn systems.
+    fn spawn_parked(app: &mut App, kind: u8) -> Entity {
+        app.world_mut().resource_mut::<NetInbox>().0 = vec![ServerMessage::ParkedCars {
+            cars: vec![parked_state(kind)],
+        }];
+        app.update();
+        app.world()
+            .resource::<ParkedCars>()
+            .remote[&CAR_ID]
+            .entity
+            .expect("parked car spawned")
+    }
+
+    /// Puts an on-foot player beside the car and presses F for one frame.
+    fn board(app: &mut App, car: Entity) {
+        let car_tf = *app.world().entity(car).get::<Transform>().unwrap();
+        let assets = app
+            .world_mut()
+            .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+                build_foot_assets(&mut meshes, &mut materials)
+            });
+        {
+            let mut commands = app.world_mut().commands();
+            spawn_foot_player(&mut commands, &assets, foot_exit_transform(&car_tf));
+        }
+        app.world_mut().flush();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+    }
+
+    /// Peak planar and vertical motion over `frames` frames, measured against the
+    /// car height at the start of the window.
+    fn measure(app: &mut App, car: Entity, frames: usize) -> (f32, f32) {
+        let base_y = app.world().entity(car).get::<Transform>().unwrap().translation.y;
+        let mut peak_speed = 0f32;
+        let mut peak_rise = 0f32;
+        for _ in 0..frames {
+            app.update();
+            let entity = app.world().entity(car);
+            let velocity = *entity.get::<Velocity>().unwrap();
+            let y = entity.get::<Transform>().unwrap().translation.y;
+            peak_speed = peak_speed.max(velocity.linear.length());
+            peak_rise = peak_rise.max((y - base_y).abs());
+        }
+        (peak_speed, peak_rise)
+    }
+
+    fn assert_still(label: &str, speed: f32, rise: f32) {
+        assert!(
+            speed <= MAX_SPEED && rise <= MAX_RISE,
+            "{label}: peak speed {speed:.2} m/s (max {MAX_SPEED}), height change {rise:.3} m (max {MAX_RISE})"
+        );
+    }
+
+    /// Every parked kind index: the six `VehicleKind`s and the race car.
+    fn all_kinds() -> std::ops::Range<u8> {
+        0..PARKED_CAR_KINDS
+    }
+
+    #[test]
+    fn remote_parked_car_stays_still_after_boarding_for_every_kind() {
+        for kind in all_kinds() {
+            let mut app = physics_app();
+            let car = spawn_parked(&mut app, kind);
+            app.update();
+            run(&mut app, PARK_FRAMES);
+            board(&mut app, car);
+            let (speed, rise) = measure(&mut app, car, WINDOW_FRAMES);
+            assert_still(&format!("boarded kind {kind}"), speed, rise);
+        }
+    }
+
+    #[test]
+    fn remote_parked_car_stays_still_after_rejected_boarding_for_every_kind() {
+        for kind in all_kinds() {
+            let mut app = physics_app();
+            let car = spawn_parked(&mut app, kind);
+            run(&mut app, PARK_FRAMES);
+            board(&mut app, car);
+            app.world_mut().resource_mut::<NetInbox>().0.push(
+                ServerMessage::ParkedCarEnterResult {
+                    id: CAR_ID,
+                    accepted: false,
+                },
+            );
+            run(&mut app, PARK_FRAMES);
+            let (speed, rise) = measure(&mut app, car, WINDOW_FRAMES);
+            assert_still(&format!("rejected kind {kind}"), speed, rise);
+        }
+    }
+
+    fn run(app: &mut App, frames: usize) {
+        for _ in 0..frames {
+            app.update();
+        }
+    }
+}
