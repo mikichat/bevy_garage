@@ -1,0 +1,590 @@
+"""TripoSR 원시 메시 -> 게임용 사람 GLB (person_0.glb, person_0_far.glb).
+
+파이프라인
+ 1. TripoSR 원시 메시(Y-up, +Z 정면) 정리: 최대 연결 요소만 유지(부유 조각 제거),
+    법선 정리, 양손 높이로 좌우 자세(요) 보정, 발목 중심 원점, 키 1.75 m로 정규화.
+ 2. fast_simplification(쿼드릭 축약)으로 ~4000 삼각형(먼 LOD는 ~800).
+ 3. 앞/뒤 잘라낸 사진을 정사영 투영해 2차트 평면 UV 아틀라스(1024x1024)에 텍스처 베이킹.
+    앞면 차트(|n_z|>0 삼각형)는 왼쪽 절반, 뒷면 차트는 오른쪽 절반.
+    옆면 경계(정점 노멀 n_z~0)는 앞/뒤 두 사진을 부드럽게 섞어 늘어짐 아티팩트를 완화한다.
+ 4. 관절 11개(골반, 척추, 머리, 양팔 위/아래, 양다리 위/아래) 위치를 메시에서 추정하고
+    구간 거리 기반 가중치를 직접 계산.
+ 5. A자 팔을 옆으로 자연스럽게 내린 자세를 기본(bind) 자세로 베이크(약 30도 회전).
+ 6. 스킨드 GLB 작성(JOINTS_0, WEIGHTS_0, inverseBindMatrices, JPEG 텍스처 내장).
+"""
+import argparse
+import io
+import json
+import math
+import os
+import sys
+
+import numpy as np
+import trimesh
+import fast_simplification
+from PIL import Image
+from scipy import ndimage as ndi
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from glb_writer import GlbBuilder, make_primitive  # noqa: E402
+
+JOINT_ORDER = [
+    "pelvis", "spine", "head",
+    "upper_arm_L", "lower_arm_L", "upper_arm_R", "lower_arm_R",
+    "upper_leg_L", "lower_leg_L", "upper_leg_R", "lower_leg_R",
+]
+JOINT_INDEX = {n: i for i, n in enumerate(JOINT_ORDER)}
+
+
+def smoothstep(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def rot_between(u, v):
+    """u를 v로 돌리는 회전행렬 (Rodrigues)."""
+    u = np.asarray(u, dtype=np.float64); v = np.asarray(v, dtype=np.float64)
+    u /= np.linalg.norm(u); v /= np.linalg.norm(v)
+    c = float(np.dot(u, v))
+    ax = np.cross(u, v)
+    s = float(np.linalg.norm(ax))
+    if s < 1e-9:
+        return np.eye(3), math.degrees(math.acos(np.clip(c, -1, 1)))
+    ax /= s
+    ang = math.atan2(s, c)
+    K = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]])
+    R = np.eye(3) + math.sin(ang) * K + (1 - math.cos(ang)) * (K @ K)
+    return R, math.degrees(ang)
+
+
+def load_largest_component(raw_npz):
+    d = np.load(raw_npz)
+    v = d["vertices"].astype(np.float64)
+    f = d["faces"].astype(np.int64)
+    m = trimesh.Trimesh(vertices=v, faces=f, process=True)  # 정점 병합/퇴화 면 제거
+    parts = m.split(only_watertight=False)
+    stats = sorted([(len(p.faces), round(float(p.area), 4)) for p in parts], reverse=True)
+    big = max(parts, key=lambda p: (p.area, len(p.faces)))
+    big = trimesh.Trimesh(vertices=np.asarray(big.vertices), faces=np.asarray(big.faces), process=True)
+    if big.volume < 0:
+        big.invert()
+    trimesh.repair.fix_normals(big)
+    return big, stats
+
+
+def normalize_person(v, height):
+    v = v.copy()
+    # --- 좌우 자세 보정: 양손 끝의 z(깊이) 차이를 없애도록 Y축 회전 ---
+    order = np.argsort(v[:, 0])
+    li = order[-25:]; ri = order[:25]
+    dz = float(v[li, 2].mean() - v[ri, 2].mean())
+    dx = float(v[li, 0].mean() - v[ri, 0].mean())
+    yaw = math.atan2(dz, dx)
+    c, s = math.cos(yaw), math.sin(yaw)
+    Ry = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+    v = v @ Ry.T
+    hand_z_after = [float(v[li, 2].mean()), float(v[ri, 2].mean())]
+
+    # --- 원점: 발 사이(발목 띠의 중심), 바닥 y=0 ---
+    ymin, ymax = float(v[:, 1].min()), float(v[:, 1].max())
+    H0 = ymax - ymin
+    ank = v[(v[:, 1] > ymin + 0.06 * H0) & (v[:, 1] < ymin + 0.14 * H0)]
+    x0 = float(ank[:, 0].mean()); z0 = float(ank[:, 2].mean())
+    v[:, 0] -= x0; v[:, 2] -= z0; v[:, 1] -= ymin
+    sc = height / H0
+    v *= sc
+    info = {
+        "yaw_correction_deg": round(math.degrees(yaw), 3),
+        "hand_z_after_yaw": [round(x, 4) for x in hand_z_after],
+        "ankle_center_xz_pre_norm": [round(x0, 4), round(z0, 4)],
+        "uniform_scale": round(sc, 4),
+        "height": height,
+    }
+    return v, info
+
+
+def simplify(v, f, target_count):
+    vs, fs = fast_simplification.simplify(
+        np.ascontiguousarray(v, dtype=np.float32), np.ascontiguousarray(f, dtype=np.int64),
+        target_count=int(target_count), agg=7,
+    )
+    return np.asarray(vs, dtype=np.float64), np.asarray(fs, dtype=np.int64)
+
+
+def detect_joints(v, height):
+    def torso_z(y, half=0.025, xlim=0.2):
+        b = v[(np.abs(v[:, 1] - y) < half) & (np.abs(v[:, 0]) < xlim)]
+        return float(b[:, 2].mean()) if len(b) else 0.0
+
+    def leg_c(y, side, half=0.03, xlim=0.22):
+        b = v[(np.abs(v[:, 1] - y) < half) & (v[:, 0] * side > 0.005) & (np.abs(v[:, 0]) < xlim)]
+        return float(b[:, 0].mean()), float(b[:, 2].mean())
+
+    k = height / 1.75
+    hip_y = 0.93 * k
+    waist_y = 1.06 * k
+    neck_y = 1.49 * k
+    sh_y = 1.40 * k
+    sh_x = 0.18 * k
+
+    J = {}
+    hipzs = []
+    arms = {}
+    for side, sfx in ((+1, "L"), (-1, "R")):
+        hx, hz = leg_c(0.88 * k, side)
+        kx, kz = leg_c(0.50 * k, side)
+        ax, az = leg_c(0.11 * k, side)
+        J[f"upper_leg_{sfx}"] = np.array([side * max(abs(hx), 0.085 * k), hip_y, hz])
+        J[f"lower_leg_{sfx}"] = np.array([kx, 0.50 * k, kz])
+        J[f"ankle_{sfx}"] = np.array([ax, 0.10 * k, az])
+        hipzs.append(hz)
+
+        # 팔 띠 PCA -> 어깨에서 손끝까지 방향과 길이
+        a = v[(v[:, 0] * side > 0.22 * k) & (v[:, 1] > 0.55 * k) & (v[:, 1] < 1.55 * k)]
+        cen = a.mean(0)
+        _, _, vt = np.linalg.svd(a - cen, full_matrices=False)
+        axis = vt[0]
+        if axis[0] * side < 0:
+            axis = -axis
+        axis /= np.linalg.norm(axis)
+        shoulder = np.array([side * sh_x, sh_y, torso_z(sh_y, xlim=0.22)])
+        t = (a - shoulder) @ axis
+        arm_len = float(np.percentile(t, 99.5))
+        elbow = shoulder + axis * (0.42 * arm_len)
+        wrist = shoulder + axis * (0.74 * arm_len)
+        J[f"upper_arm_{sfx}"] = shoulder
+        J[f"lower_arm_{sfx}"] = elbow
+        arms[sfx] = {"direction": axis, "length": arm_len, "wrist": wrist,
+                     "tip": shoulder + axis * arm_len}
+    J["pelvis"] = np.array([0.0, hip_y, float(np.mean(hipzs))])
+    J["spine"] = np.array([0.0, waist_y, torso_z(waist_y)])
+    J["head"] = np.array([0.0, neck_y, torso_z(neck_y - 0.02)])
+    return J, arms, {"hip_y": hip_y, "waist_y": waist_y, "neck_y": neck_y, "sh_y": sh_y, "sh_x": sh_x}
+
+
+def split_legs_geometry(v, f, cut_y, half_width=0.014):
+    """TripoSR가 맞붙여 놓은 다리 안쪽 막(내벽)을 잘라내고 아래쪽 면을 좌/우 다리로 분리한다.
+
+    아래쪽(y<cut_y)에서 x=0을 가로지르는 면이나 중심 띠(|x|<half_width) 면을 제거하고,
+    남은 아래쪽 면은 무게중심 x 부호로 좌(+1)/우(-1)를 부여해 정점을 (정점, 쪽) 키로 복제한다.
+    이렇게 하면 걷기 자세에서 두 다리 사이가 거미줄처럼 늘어나지 않는다.
+    """
+    trip = v[f]
+    mean_y = trip[:, :, 1].mean(1)
+    cx = trip[:, :, 0].mean(1)
+    lower = mean_y < cut_y
+    xmin = trip[:, :, 0].min(1); xmax = trip[:, :, 0].max(1)
+    absmax = np.abs(trip[:, :, 0]).max(1)
+    membrane = lower & (((xmin < 0.0) & (xmax > 0.0)) | (absmax < half_width))
+    f_keep = f[~membrane]
+    lower_keep = lower[~membrane]
+    cx_keep = cx[~membrane]
+    keys = {}
+    src = []
+    f2 = np.zeros_like(f_keep)
+
+    def get_idx(vi, s):
+        key = (int(vi), int(s))
+        if key not in keys:
+            keys[key] = len(src)
+            src.append(key)
+        return keys[key]
+
+    for fi in range(len(f_keep)):
+        s = (1 if cx_keep[fi] >= 0 else -1) if lower_keep[fi] else 0
+        for c in range(3):
+            f2[fi, c] = get_idx(f_keep[fi, c], s)
+    src = np.array(src, dtype=np.int64)
+    v2 = v[src[:, 0]]
+    side_hint = src[:, 1].astype(np.int8)
+    stats = {"removed_membrane_faces": int(membrane.sum()), "split_vertices": int(len(v2) - len(v)),
+             "faces_before": int(len(f)), "faces_after": int(len(f2))}
+    return v2, f2, side_hint, stats
+
+
+def compute_weights(v, J, arms, meta, side_hint=None):
+    n = len(v)
+    x, y, z = v[:, 0], v[:, 1], v[:, 2]
+    W = np.zeros((n, len(JOINT_ORDER)), dtype=np.float64)
+    side = np.where(x >= 0, 1, -1)
+    if side_hint is not None:
+        side = np.where(side_hint != 0, side_hint, side)
+    # --- 팔 ---
+    arm_claimed = np.zeros(n, dtype=bool)
+    for s in (+1, -1):
+        sfx = "L" if s > 0 else "R"
+        sh = J[f"upper_arm_{sfx}"]
+        d = arms[sfx]["direction"]; L = arms[sfx]["length"]
+        rel = v - sh
+        t = rel @ d
+        radial = np.linalg.norm(rel - t[:, None] * d[None, :], axis=1)
+        elig = (t > -0.05) & (radial < 0.125) & (x * s > 0.10) & (y > 0.55) & (y < 1.54) & (side == s)
+        arm_claimed |= elig
+        sb = smoothstep(-0.04, 0.07, t)              # 어깨 경계: 몸통 <-> 팔
+        elbow_t = 0.42 * L
+        up = 1.0 - smoothstep(elbow_t - 0.055, elbow_t + 0.055, t)  # 팔꿈치 경계
+        low = 1.0 - up
+        W[elig, JOINT_INDEX[f"upper_arm_{sfx}"]] += sb[elig] * up[elig]
+        W[elig, JOINT_INDEX[f"lower_arm_{sfx}"]] += sb[elig] * low[elig]
+        W[elig, JOINT_INDEX["spine"]] += (1.0 - sb[elig])
+    # --- 다리 ---
+    hip_y = meta["hip_y"]; waist_y = meta["waist_y"]; neck_y = meta["neck_y"]
+    leg_region = (~arm_claimed) & (y < hip_y + 0.06)
+    a = smoothstep(hip_y + 0.02, hip_y - 0.15, y)  # 0 골반 -> 1 다리
+    lat = smoothstep(0.005, 0.06, np.abs(x))
+    a = np.where(y > hip_y - 0.15, a * lat, a)
+    kb = smoothstep(0.50 - 0.07, 0.50 + 0.07, y)  # 1 허벅지, 0 아래다리
+    for s, sfx in ((+1, "L"), (-1, "R")):
+        m = leg_region & (side == s)
+        W[m, JOINT_INDEX[f"upper_leg_{sfx}"]] += (a * kb)[m]
+        W[m, JOINT_INDEX[f"lower_leg_{sfx}"]] += (a * (1 - kb))[m]
+        W[m, JOINT_INDEX["pelvis"]] += (1 - a)[m]
+    # --- 몸통/머리 (팔·다리 영역이 아닌 정점) ---
+    torso = (~arm_claimed) & (~leg_region)
+    sb = smoothstep(waist_y - 0.09, waist_y + 0.09, y)
+    hb = smoothstep(neck_y - 0.025, neck_y + 0.06, y)
+    W[torso, JOINT_INDEX["pelvis"]] += (1 - sb)[torso]
+    W[torso, JOINT_INDEX["spine"]] += (sb * (1 - hb))[torso]
+    W[torso, JOINT_INDEX["head"]] += (sb * hb)[torso]
+    s = W.sum(1)
+    bad = s < 1e-9
+    if bad.any():
+        W[bad, JOINT_INDEX["pelvis"]] = 1.0
+        s = W.sum(1)
+    W /= s[:, None]
+    idx = np.argsort(-W, axis=1)[:, :4]
+    vals = np.take_along_axis(W, idx, axis=1)
+    vals /= vals.sum(1, keepdims=True)
+    return idx.astype(np.uint16), vals.astype(np.float32)
+
+
+def lower_arms(v, jidx, jw, J, arms, tilt=0.17):
+    """A자 팔을 아래로 내린 기본 자세로 정점을 베이크하고 관절 위치/회전각을 갱신."""
+    v = v.copy()
+    J2 = {k: np.array(val, dtype=np.float64) for k, val in J.items()}
+    info = {}
+    for s, sfx in ((+1, "L"), (-1, "R")):
+        sh = J[f"upper_arm_{sfx}"]
+        target = np.array([tilt * s, -1.0, 0.0])
+        R, ang = rot_between(arms[sfx]["direction"], target)
+        w_arm = np.zeros(len(v))
+        for nm in (f"upper_arm_{sfx}", f"lower_arm_{sfx}"):
+            j = JOINT_INDEX[nm]
+            w_arm += np.where(jidx == j, jw, 0.0).sum(1)
+        p_rot = (v - sh) @ R.T + sh
+        v = v + w_arm[:, None] * (p_rot - v)
+        J2[f"lower_arm_{sfx}"] = sh + R @ (J[f"lower_arm_{sfx}"] - sh)
+        info[sfx] = {"lower_angle_deg": round(ang, 2),
+                     "rest_direction": [round(float(x), 4) for x in arms[sfx]["direction"]]}
+    return v, J2, info
+
+
+def assign_planar_charts(vA, nrmA, faces, height, tex_size):
+    """2차트 평면 UV: 앞면 차트=왼쪽 절반, 뒷면 차트=오른쪽 절반. 차트 경계 정점은 복제."""
+    xmin, xmax = float(vA[:, 0].min()), float(vA[:, 0].max())
+    # 면 법선 z 부호로 차트 결정 (앞 = 0, 뒤 = 1)
+    p0, p1, p2 = vA[faces[:, 0]], vA[faces[:, 1]], vA[faces[:, 2]]
+    fn = np.cross(p1 - p0, p2 - p0)
+    chart = np.where(fn[:, 2] >= 0, 0, 1)
+    fx = np.clip((vA[:, 0] - xmin) / (xmax - xmin), 0.0, 1.0)
+    pad = 0.01
+    vv = pad + (1.0 - vA[:, 1] / height) * (1.0 - 2 * pad)
+    # 앞면 차트를 조금 더 넓게(얼굴 해상도 우선): 앞 [0.006, 0.578], 뒤 [0.588, 0.994]
+    u_front = 0.006 + fx * 0.572
+    u_back = 0.588 + fx * 0.406
+    n = len(vA)
+    # 차트별 정점 키 (원정점, 차트) -> 새 인덱스. 원정점의 차트 0/1 모두 쓰이면 복제.
+    new_index = {}
+    src = []
+    f_new = np.zeros_like(faces)
+
+    def get_idx(vi, ch):
+        key = (int(vi), int(ch))
+        if key not in new_index:
+            new_index[key] = len(src)
+            src.append(key)
+        return new_index[key]
+
+    for fi in range(len(faces)):
+        ch = int(chart[fi])
+        for c in range(3):
+            f_new[fi, c] = get_idx(faces[fi, c], ch)
+    src = np.array(src, dtype=np.int64)
+    orig = src[:, 0]
+    chs = src[:, 1]
+    uv = np.stack([np.where(chs == 0, u_front[orig], u_back[orig]), vv[orig]], axis=1).astype(np.float32)
+    return orig, uv, f_new
+
+
+def load_cutout(path):
+    im = Image.open(path).convert("RGBA")
+    a = np.asarray(im).astype(np.float32) / 255.0
+    rgb = a[..., :3]; alpha = a[..., 3]
+    ys, xs = np.where(alpha > 0.5)
+    bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+    return {"rgb": rgb, "alpha": alpha, "bbox": bbox, "size": im.size, "path": path}
+
+
+def bilinear_sample(img, alpha, col, row):
+    h, w = alpha.shape
+    col = np.clip(col, 0, w - 1.001); row = np.clip(row, 0, h - 1.001)
+    x0 = np.floor(col).astype(np.int64); y0 = np.floor(row).astype(np.int64)
+    fx = (col - x0)[..., None]; fy = (row - y0)[..., None]
+    c00 = img[y0, x0]; c10 = img[y0, x0 + 1]; c01 = img[y0 + 1, x0]; c11 = img[y0 + 1, x0 + 1]
+    rgb = (c00 * (1 - fx) + c10 * fx) * (1 - fy) + (c01 * (1 - fx) + c11 * fx) * fy
+    a00 = alpha[y0, x0]; a10 = alpha[y0, x0 + 1]; a01 = alpha[y0 + 1, x0]; a11 = alpha[y0 + 1, x0 + 1]
+    al = ((a00 * (1 - fx[..., 0]) + a10 * fx[..., 0]) * (1 - fy[..., 0])
+          + (a01 * (1 - fx[..., 0]) + a11 * fx[..., 0]) * fy[..., 0])
+    return rgb, al
+
+
+def bake_texture(vA, nrmA, uv, faces, front, back, size):
+    """uv(정점별, 차트 분리됨)로 텍셀별 3D 위치/노멀을 래스터라이즈해 사진을 투영한다."""
+    pos_buf = np.zeros((size, size, 3), dtype=np.float32)
+    nrm_buf = np.zeros((size, size, 3), dtype=np.float32)
+    cov = np.zeros((size, size), dtype=bool)
+    px = uv[:, 0].astype(np.float64) * size - 0.5
+    py = uv[:, 1].astype(np.float64) * size - 0.5
+    for fi in range(len(faces)):
+        a, b, c = faces[fi]
+        x0, y0_, x1, y1, x2, y2 = px[a], py[a], px[b], py[b], px[c], py[c]
+        minx = max(int(math.floor(min(x0, x1, x2))), 0)
+        maxx = min(int(math.ceil(max(x0, x1, x2))), size - 1)
+        miny = max(int(math.floor(min(y0_, y1, y2))), 0)
+        maxy = min(int(math.ceil(max(y0_, y1, y2))), size - 1)
+        if minx > maxx or miny > maxy:
+            continue
+        den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0_ - y2)
+        if abs(den) < 1e-9:
+            continue
+        xs = np.arange(minx, maxx + 1, dtype=np.float64)
+        ys = np.arange(miny, maxy + 1, dtype=np.float64)
+        gx, gy = np.meshgrid(xs, ys)
+        b0 = ((y1 - y2) * (gx - x2) + (x2 - x1) * (gy - y2)) / den
+        b1 = ((y2 - y0_) * (gx - x2) + (x0 - x2) * (gy - y2)) / den
+        b2 = 1.0 - b0 - b1
+        m = (b0 >= -1e-4) & (b1 >= -1e-4) & (b2 >= -1e-4)
+        if not m.any():
+            continue
+        rows = gy[m].astype(np.int64); cols = gx[m].astype(np.int64)
+        bb = np.stack([b0[m], b1[m], b2[m]], axis=1).astype(np.float32)
+        pos_buf[rows, cols] = bb[:, 0:1] * vA[a] + bb[:, 1:2] * vA[b] + bb[:, 2:3] * vA[c]
+        nrm_buf[rows, cols] = bb[:, 0:1] * nrmA[a] + bb[:, 1:2] * nrmA[b] + bb[:, 2:3] * nrmA[c]
+        cov[rows, cols] = True
+    P = pos_buf
+    N = nrm_buf
+    Nn = N / (np.linalg.norm(N, axis=-1, keepdims=True) + 1e-9)
+
+    xmin, xmax = float(vA[:, 0].min()), float(vA[:, 0].max())
+    ymax = float(vA[:, 1].max()); ymin = float(vA[:, 1].min())
+
+    def sample_photo(photo, mirror, rgb_src=None):
+        x0b, y0b, x1b, y1b = photo["bbox"]
+        fx = (P[..., 0] - xmin) / (xmax - xmin)
+        fy = (ymax - P[..., 1]) / (ymax - ymin)
+        if mirror:
+            col = x1b - fx * (x1b - x0b)
+        else:
+            col = x0b + fx * (x1b - x0b)
+        row = y0b + fy * (y1b - y0b)
+        return bilinear_sample(photo["rgb"] if rgb_src is None else rgb_src, photo["alpha"], col, row)
+
+    # 투명 영역(실루엣 밖, 다리 사이 틈)은 가장 가까운 불투명 픽셀 색으로 채워 둔다.
+    def fill_opaque(photo):
+        opaque = photo["alpha"] > 0.5
+        if opaque.all():
+            return photo["rgb"]
+        ind = ndi.distance_transform_edt(~opaque, return_distances=False, return_indices=True)
+        return photo["rgb"][ind[0], ind[1]]
+
+    frgb, fa = sample_photo(front, mirror=False)
+    brgb, ba = sample_photo(back, mirror=True)
+    ffill, _ = sample_photo(front, mirror=False, rgb_src=fill_opaque(front))
+    bfill, _ = sample_photo(back, mirror=True, rgb_src=fill_opaque(back))
+    nz = Nn[..., 2]
+    # 옆면(nz~0)일수록 앞/뒤를 50:50으로 섞는다. (앞면=1, 뒷면=0)
+    wf = smoothstep(-0.42, 0.42, nz)
+    vf = (fa > 0.25).astype(np.float64)
+    vb = (ba > 0.25).astype(np.float64)
+    wf_eff = wf * vf
+    wb_eff = (1 - wf) * vb
+    ssum = wf_eff + wb_eff
+    valid = ssum > 1e-3
+    col_valid = (wf_eff[..., None] * frgb + wb_eff[..., None] * brgb) / np.maximum(ssum[..., None], 1e-9)
+    col_fallback = wf[..., None] * ffill + (1 - wf[..., None]) * bfill
+    col = np.where(valid[..., None], col_valid, col_fallback)
+    bad_sample = (~valid)
+    if (~cov).any() and cov.any():
+        ind = ndi.distance_transform_edt(~cov, return_distances=False, return_indices=True)
+        col = col[ind[0], ind[1]]
+    col = np.clip(col, 0, 1).astype(np.float32)
+    return col, {"front_weight_mean": float(wf.mean()), "covered_ratio": float(cov.mean()),
+                 "bad_sample_ratio": float(bad_sample.mean())}
+
+
+def encode_jpeg(rgb_float, quality, path=None):
+    arr = (np.clip(rgb_float, 0, 1) * 255.0 + 0.5).astype(np.uint8)
+    bio = io.BytesIO()
+    Image.fromarray(arr, "RGB").save(bio, format="JPEG", quality=quality, subsampling=1, optimize=True)
+    data = bio.getvalue()
+    if path:
+        with open(path, "wb") as f:
+            f.write(data)
+    return data, arr.shape[1], arr.shape[0]
+
+
+def build_person_glb(v_bind, nrm_bind, uv, jidx, jw, faces, J, tex_jpeg, name):
+    glb = GlbBuilder()
+    img_i = glb.add_image(tex_jpeg, "image/jpeg", name=name + "_albedo")
+    samp_i = glb.add_sampler(wrap_s=33071, wrap_t=33071)
+    tex_i = glb.add_texture(img_i, samp_i)
+    mat_i = glb.add_material({
+        "name": name + "_mat",
+        "pbrMetallicRoughness": {
+            "baseColorTexture": {"index": tex_i},
+            "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+            "metallicFactor": 0.0,
+            "roughnessFactor": 0.85,
+        },
+        "alphaMode": "OPAQUE",
+        "doubleSided": True,
+    })
+    prim = make_primitive(glb, v_bind, nrm_bind, uv, faces.reshape(-1), mat_i, joints=jidx, weights=jw)
+    mesh_i = glb.add_mesh([prim], name + "_mesh")
+
+    parent_of = {
+        "pelvis": None, "spine": "pelvis", "head": "spine",
+        "upper_arm_L": "spine", "lower_arm_L": "upper_arm_L",
+        "upper_arm_R": "spine", "lower_arm_R": "upper_arm_R",
+        "upper_leg_L": "pelvis", "lower_leg_L": "upper_leg_L",
+        "upper_leg_R": "pelvis", "lower_leg_R": "upper_leg_R",
+    }
+    children_of = {n: [] for n in JOINT_ORDER}
+    for n, p in parent_of.items():
+        if p:
+            children_of[p].append(n)
+
+    joint_node = {}
+    for n in JOINT_ORDER:
+        pos = J[n]
+        p = parent_of[n]
+        local = pos - (J[p] if p else np.zeros(3))
+        joint_node[n] = glb.add_node({"name": n, "translation": [float(x) for x in local]})
+    for n in JOINT_ORDER:
+        ch = children_of[n]
+        if ch:
+            glb.gltf["nodes"][joint_node[n]]["children"] = [joint_node[c] for c in ch]
+
+    # IBM = inverse(bind global) = T(-J[n])  (glTF는 열 우선 16개)
+    ibm = np.zeros((len(JOINT_ORDER), 16), dtype=np.float32)
+    for i, n in enumerate(JOINT_ORDER):
+        T = np.eye(4); T[:3, 3] = -J[n]
+        ibm[i] = T.T.reshape(-1)
+    ibm_acc = glb.add_accessor(ibm, "MAT4")
+    glb.gltf.setdefault("skins", []).append({
+        "name": name + "_skin",
+        "joints": [joint_node[n] for n in JOINT_ORDER],
+        "inverseBindMatrices": ibm_acc,
+        "skeleton": joint_node["pelvis"],
+    })
+    skin_i = 0
+    mesh_node = glb.add_node({"name": name + "_mesh_node", "mesh": mesh_i, "skin": skin_i})
+    root_i = glb.add_node({"name": name, "children": [mesh_node, joint_node["pelvis"]]})
+    glb.gltf["scenes"] = [{"name": "scene", "nodes": [root_i]}]
+    return glb.build()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--raw", required=True, help="run_triposr.py의 raw.npz")
+    ap.add_argument("--front", required=True, help="앞모습 잘라낸 RGBA PNG")
+    ap.add_argument("--back", required=True, help="뒷모습 잘라낸 RGBA PNG")
+    ap.add_argument("--out", required=True, help="person_0.glb 경로")
+    ap.add_argument("--far-out", required=True, help="person_0_far.glb 경로")
+    ap.add_argument("--work-dir", required=True)
+    ap.add_argument("--height", type=float, default=1.75)
+    ap.add_argument("--tris", type=int, default=4000)
+    ap.add_argument("--far-tris", type=int, default=800)
+    ap.add_argument("--tex-size", type=int, default=1024)
+    ap.add_argument("--far-tex-size", type=int, default=512)
+    ap.add_argument("--tilt", type=float, default=0.17)
+    args = ap.parse_args()
+    os.makedirs(args.work_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    os.makedirs(os.path.dirname(args.far_out), exist_ok=True)
+
+    report = {"args": vars(args)}
+    big, comp_stats = load_largest_component(args.raw)
+    report["components_raw"] = comp_stats[:6]
+    report["clean_vertices"] = int(len(big.vertices)); report["clean_faces"] = int(len(big.faces))
+    report["clean_watertight"] = bool(big.is_watertight)
+
+    v_norm, norm_info = normalize_person(np.asarray(big.vertices), args.height)
+    f = np.asarray(big.faces).astype(np.int64)
+    report["normalize"] = norm_info
+
+    front = load_cutout(args.front)
+    back = load_cutout(args.back)
+    report["front_bbox"] = front["bbox"]; report["back_bbox"] = back["bbox"]
+
+    J_A, arms_A, meta = detect_joints(v_norm, args.height)
+    report["joints_apose"] = {k: [round(float(x), 4) for x in val] for k, val in J_A.items()}
+    report["arm_info"] = {k: {"direction": [round(float(x), 4) for x in a["direction"]],
+                              "length": round(a["length"], 4)} for k, a in arms_A.items()}
+
+    def build_lod(tris, tex_size, jpeg_quality, glb_path, tex_path, suffix):
+        v_s, f_s = simplify(v_norm, f, tris)
+        # TripoSR가 붙여 놓은 다리 안쪽 막을 잘라 좌/우 다리를 분리한다(걷기 자세 늘어짐 방지).
+        v_s, f_s, side_hint, leg_stats = split_legs_geometry(v_s, f_s, meta["hip_y"] - 0.10)
+        m = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
+        if m.volume < 0:
+            f_s = f_s[:, ::-1].copy()
+            m = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
+        nrm_s = np.asarray(m.vertex_normals)
+        faces = f_s.astype(np.int64)
+        # 2차트 평면 UV
+        orig, uv, f_split = assign_planar_charts(v_s, nrm_s, faces, args.height, tex_size)
+        vA_split = v_s[orig]; nrmA_split = nrm_s[orig]
+        col, tinfo = bake_texture(vA_split, nrmA_split, uv, f_split, front, back, tex_size)
+        jpeg, tw, th = encode_jpeg(col, jpeg_quality, tex_path)
+        # 가중치 & 팔 내리기
+        jidx, jw = compute_weights(v_s, J_A, arms_A, meta, side_hint=side_hint)
+        v_bind, J_bind, lower_info = lower_arms(v_s, jidx, jw, J_A, arms_A, tilt=args.tilt)
+        mb = trimesh.Trimesh(vertices=v_bind, faces=faces, process=False)
+        f_bind = faces.copy()
+        if mb.volume < 0:
+            f_bind = f_bind[:, ::-1].copy()
+            mb = trimesh.Trimesh(vertices=v_bind, faces=f_bind, process=False)
+        nrm_bind = np.asarray(mb.vertex_normals)
+        # 차트 분리 인덱스 재매핑 (f_split의 정점 순서는 orig 순서와 동일)
+        v_bind2 = v_bind[orig]; nrm_bind2 = nrm_bind[orig]
+        jidx2 = jidx[orig]; jw2 = jw[orig]
+        glb_bytes = build_person_glb(v_bind2, nrm_bind2, uv, jidx2, jw2, f_split, J_bind, jpeg, suffix)
+        with open(glb_path, "wb") as fh:
+            fh.write(glb_bytes)
+        return {
+            "tris": int(len(f_split)), "verts": int(len(v_bind2)), "leg_split": leg_stats,
+            "chart_duplicated_verts": int(len(v_bind2) - len(v_bind)),
+            "bbox_min": [round(float(x), 4) for x in v_bind2.min(0)],
+            "bbox_max": [round(float(x), 4) for x in v_bind2.max(0)],
+            "texture": {"size": [tw, th], "bytes": len(jpeg), "path": tex_path},
+            "glb_bytes": len(glb_bytes),
+            "lower": lower_info, "texture_info": tinfo,
+            "joints_bind": {k: [round(float(x), 4) for x in val] for k, val in J_bind.items()},
+            "weight_stats": {"max_influences": int((jw2 > 0).sum(1).max()),
+                             "min_weight_sum": round(float(jw2.sum(1).min()), 5),
+                             "joints_used": sorted(set(int(x) for x in np.unique(jidx2[jw2 > 0])))},
+        }
+
+    report["person_0"] = build_lod(args.tris, args.tex_size, 90, args.out,
+                                   os.path.join(args.work_dir, "person_0_tex.jpg"), "person_0")
+    report["person_0_far"] = build_lod(args.far_tris, args.far_tex_size, 85, args.far_out,
+                                       os.path.join(args.work_dir, "person_0_far_tex.jpg"), "person_0_far")
+    rp = os.path.join(args.work_dir, "person_report.json")
+    with open(rp, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, ensure_ascii=False, indent=2)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
