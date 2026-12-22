@@ -135,7 +135,7 @@
 - [x] 이미지를 3D로 만드는 방법과 라이선스 조사 (워커 npc-research, Haiku)
 - [x] TripoSR 시제품(사람 1명, 차 1대): `tools/npc_3d/`, `assets/npc/` (워커 npc-3d, MCode)
 - [ ] 실사 보행자 8명 다듬기: `assets/npc/person_*.glb` (워커 npc-people, Haiku)
-- [ ] 실사 차 6종 다듬기: `assets/npc/car_*.glb` (워커 npc-3d, Haiku)
+- [x] 실사 차 6종 다듬기: `assets/npc/car_*.glb` (워커 npc-3d, Haiku, e6f8abc)
 - [ ] 실사 모델 표시 모듈·성능 측정: `world/src/npc_models.rs`, `examples/npc_showcase.rs` (워커 mp-client, Haiku)
 - [ ] 게임 NPC에 연결하고 사용자 확인
 - [x] 테스트 실행 60fps 제한: `src/fps_limit.rs` (지휘자)
