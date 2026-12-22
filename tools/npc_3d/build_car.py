@@ -461,6 +461,8 @@ MAT_NAMES = ["car_paint", "car_glass", "car_light_front", "car_light_rear", "car
 MAT_PAINT, MAT_GLASS, MAT_LIGHT_F, MAT_LIGHT_R, MAT_SIG_L, MAT_SIG_R, MAT_TRIM = range(7)
 # 유리 아래 경계 (m): 이보다 낮은 어두운 부분은 그릴·범퍼 하단·문턱 몰딩이라 car_trim이다. 차종마다 창 아래 끝이 다르다.
 GLASS_Y0 = {"sedan": 0.72, "hatchback": 0.72, "suv": 0.80, "van": 0.95, "bus": 1.00, "truck": 1.20}
+# 수직 앞면에 앞 유리가 있는 차종: (x 반폭 비율, 유리 아래 y, 유리 위 y, 모서리 반지름). 이 상자 안의 앞면 텍셀만 유리다.
+FRONT_GLASS = {"bus": (0.78, 1.55, 2.55, 0.25), "van": (0.80, 1.20, 1.90, 0.20), "truck": (0.80, 1.45, 2.40, 0.20)}
 # 아틀라스 자유 영역 (u, v 중심): 흰 패치(번호판·사이드미러)와 어두운 패치(손잡이·와이퍼)
 WHITE_UV = (0.57, 0.85)
 DARK_UV = (0.71, 0.85)
@@ -490,6 +492,13 @@ def classify_texels(P, col, Nb, L, H, kind, head_boxes):
     glass = dark & (y > GLASS_Y0[kind]) & ~front
     mat[dark] = MAT_TRIM
     mat[glass] = MAT_GLASS
+    if kind in FRONT_GLASS:
+        frac, y0g, y1g, rr = FRONT_GLASS[kind]
+        hx = frac * KINDS[kind]["dims"][1] / 2
+        qx = np.abs(x) - (hx - rr)
+        qy = np.abs(y - (y0g + y1g) / 2) - ((y1g - y0g) / 2 - rr)
+        sdf_w = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - rr
+        mat[front & (sdf_w <= 0)] = MAT_GLASS
     mat[lamp_f] = MAT_LIGHT_F
     lamp_r = red & rear
     mat[lamp_r] = MAT_LIGHT_R
@@ -586,18 +595,73 @@ PARTS = {
 }
 
 
+def _chaikin(p):
+    """닫힌 다각선을 Chaikin 방식으로 한 번 깎아 매끈하게 한다."""
+    q = 0.75 * p + 0.25 * np.roll(p, -1, axis=0)
+    r = 0.25 * p + 0.75 * np.roll(p, -1, axis=0)
+    out = np.empty((2 * len(p), 2))
+    out[0::2] = q
+    out[1::2] = r
+    return out
+
+
+def smooth_sdf(mask):
+    """재질 마스크의 윤곽을 등고선으로 뽑고 단순화 (Douglas-Peucker, 허용 1.2 텍셀)와 Chaikin 평활 3회를 거친 뒤,
+    그 다각형의 부호거리장을 돌려준다 (안쪽 양수, 텍셀 단위). 등고선 점을 그대로 쓰지 않으려는 것이다."""
+    import cv2
+    from skimage import measure
+    field = ndi.gaussian_filter(mask.astype(np.float64), 3.0)
+    canvas = np.zeros(mask.shape, dtype=bool)
+    for c in measure.find_contours(field, 0.5):
+        if len(c) < 8:
+            continue
+        poly = measure.approximate_polygon(c, tolerance=1.2)
+        if len(poly) < 4:
+            continue
+        for _ in range(3):
+            poly = _chaikin(poly)
+        pts = np.round(poly[:, ::-1] * 16).astype(np.int32)     # (x=열, y=행), 1/16 텍셀 정밀도
+        tmp = np.zeros(mask.shape, dtype=np.uint8)
+        cv2.fillPoly(tmp, [pts], 1, lineType=cv2.LINE_8, shift=4)
+        canvas ^= tmp.astype(bool)                               # 홀은 짝수 규칙으로 뺀다
+    if not canvas.any():
+        return np.full(mask.shape, -1.0)
+    din = ndi.distance_transform_edt(canvas)
+    dout = ndi.distance_transform_edt(~canvas)
+    return din - dout
+
+
+def trim_texture(atlas, sdf_g, sdf_t):
+    """차 트림·유리가 함께 쓰는 1024 텍스처. 두 재질 영역 안은 사진 색을 쓰고, 그 안의 밝은 차체 픽셀은 0.55배로 누른다.
+    영역 밖은 가장 가까운 영역 색으로 채운다 (도색 흰색이 번지지 않게). 자유 패치 (흰, 어두운)는 같은 자리에 다시 그린다."""
+    S = ATLAS // 2
+    reg = (sdf_g > 0) | (sdf_t > 0)
+    col = atlas.reshape(S, 2, S, 2, 3).mean(axis=(1, 3))
+    regd = reg.reshape(S, 2, S, 2).mean(axis=(1, 3)) >= 0.5
+    lum = col @ np.array([0.299, 0.587, 0.114])
+    col = np.where((regd & (lum > 0.7))[..., None], col * 0.55, col)
+    idx = ndi.distance_transform_edt(~regd, return_distances=False, return_indices=True)
+    out = col[idx[0], idx[1]]
+    uu = (np.arange(S)[None, :] + 0.5) / S
+    vv = (np.arange(S)[:, None] + 0.5) / S
+    for (cu, cv), val in ((WHITE_UV, 0.92), (DARK_UV, 0.10)):
+        m = (np.abs(uu - cu) < 0.03) & (np.abs(vv - cv) < 0.04)
+        out[m] = val
+    return np.clip(out, 0.0, 1.0)
+
+
 def split_materials(pos, nrm, uv, mat, matmap):
     """재질별 흐린 마스크의 0 등고선으로 삼각형을 나눈다. 재질 0 (도색)에서 시작해 유리, 트림, 등화 순서로 칠한다."""
     pos_l, nrm_l, uv_l, mat_l = list(pos), list(nrm), list(uv), list(mat)
     for m in (MAT_GLASS, MAT_TRIM, MAT_LIGHT_F, MAT_LIGHT_R):
-        field = ndi.gaussian_filter((matmap == m).astype(np.float64), 6.0)
+        field = smooth_sdf(matmap == m)
         nP, nN, nU, nM = [], [], [], []
         for k in range(len(pos_l)):
             if mat_l[k] != MAT_PAINT:
                 nP.append(pos_l[k]); nN.append(nrm_l[k]); nU.append(uv_l[k]); nM.append(mat_l[k])
                 continue
             f = ndi.map_coordinates(field, [uv_l[k][:, 1] * ATLAS - 0.5, uv_l[k][:, 0] * ATLAS - 0.5],
-                                    order=1, mode="nearest") - 0.5
+                                    order=1, mode="nearest")
             if (f >= 0).all():
                 nP.append(pos_l[k]); nN.append(nrm_l[k]); nU.append(uv_l[k]); nM.append(m)
             elif (f < 0).all():
@@ -742,12 +806,19 @@ def build_car(args, report):
     glb = GlbBuilder()
     samp = glb.add_sampler(wrap_s=33071, wrap_t=33071)
     body_tex = glb.add_texture(glb.add_image(atlas_jpeg, "image/jpeg", name="car_albedo"), samp)
+    # 트림·유리 텍스처 (반해상도 한 장, 두 재질이 공유)
+    sdf_g_all = smooth_sdf(matmap == MAT_GLASS)
+    sdf_t_all = smooth_sdf(matmap == MAT_TRIM)
+    tbuf = io.BytesIO()
+    Image.fromarray((trim_texture(atlas, sdf_g_all, sdf_t_all) * 255 + 0.5).astype(np.uint8), "RGB").save(
+        tbuf, format="JPEG", quality=92, subsampling=0)
+    trim_tex = glb.add_texture(glb.add_image(tbuf.getvalue(), "image/jpeg", name="car_trim_albedo"), samp)
     # 재질 7개는 아틀라스 한 장을 공유한다. 도색 색은 car_paint에만 곱한다 (유리·등화·트림은 사진 색 그대로).
-    def body_material(name, factor, rough, metal):
+    def body_material(name, factor, rough, metal, tex=None):
         return glb.add_material({
             "name": name,
             "pbrMetallicRoughness": {
-                "baseColorTexture": {"index": body_tex},
+                "baseColorTexture": {"index": body_tex if tex is None else tex},
                 "baseColorFactor": factor,
                 "metallicFactor": metal,
                 "roughnessFactor": rough,
@@ -757,12 +828,12 @@ def build_car(args, report):
     AMBER = [1.0, 0.55, 0.12, 1.0]                  # 방향지시등 렌즈 색 (렌즈 UV는 흰 패치)
     glb_mats = {
         "car_paint": body_material("car_paint", [float(x) for x in args.paint] + [1.0], 0.4, 0.2),
-        "car_glass": body_material("car_glass", one, 0.08, 0.0),
+        "car_glass": body_material("car_glass", one, 0.3, 0.0, trim_tex),       # 거칠기 0.3 이상으로 둔다. 반사 값은 게임 점등 쪽에서 정한다 (세단 뒤 창 흰 번짐 원인 후보)
         "car_light_front": body_material("car_light_front", one, 0.2, 0.0),
         "car_light_rear": body_material("car_light_rear", one, 0.25, 0.0),
         "car_signal_l": body_material("car_signal_l", AMBER, 0.3, 0.0),
         "car_signal_r": body_material("car_signal_r", AMBER, 0.3, 0.0),
-        "car_trim": body_material("car_trim", one, 0.7, 0.0),
+        "car_trim": body_material("car_trim", one, 0.7, 0.0, trim_tex),
     }
     mat_paint = glb_mats["car_paint"]
     mat_trim = glb_mats["car_trim"]
@@ -797,13 +868,19 @@ def build_car(args, report):
             if sgn > 0:
                 return (0.25 * (p[0] + W) / (2 * W), BODY_V + (1 - BODY_V) * (1 - p[1] / H))
             return (0.25 + 0.25 * (W - p[0]) / (2 * W), BODY_V + (1 - BODY_V) * (1 - p[1] / H))
-        pts = [ctr] + [grid[i, j] for j in range(LOOP)]
+        # 덮개: 중심 부채꼴 + 중간 고리 + 바깥 고리. 중간 고리가 있어야 경계 분할이 큰 부채꼴 삼각형을 자르지 않는다
+        mids = [ctr + 0.5 * (grid[i, j] - ctr) for j in range(LOOP)]
+        pts = [ctr] + mids + [grid[i, j] for j in range(LOOP)]
         start = base + len(cap_verts)
         for p in pts:
             cap_verts.append(p); cap_norms.append(nvec); cap_uvs.append(capuv(p))
         for j in range(LOOP):
             a, b = start + 1 + j, start + 1 + (j + 1) % LOOP
             cap_idx += [start, b, a] if sgn > 0 else [start, a, b]
+        for j in range(LOOP):
+            m0, m1 = start + 1 + j, start + 1 + (j + 1) % LOOP
+            o0, o1 = start + 1 + LOOP + j, start + 1 + LOOP + (j + 1) % LOOP
+            cap_idx += [m0, o0, o1, m0, o1, m1]
     all_v = np.concatenate([verts[0], np.asarray(cap_verts)])
     all_n = np.concatenate([norms[0], np.asarray(cap_norms)])
     all_uv = np.concatenate([uv_grid, np.asarray(cap_uvs)])
@@ -825,9 +902,6 @@ def build_car(args, report):
         tri_pos, tri_nrm, tri_uvv, tri_mat, side_t, [(zc, yc, r) for zc, yc, r in arch], ARCH_SCALE, M=32)
     # 재질 경계: 부드럽게 흐린 재질 마스크의 0 등고선을 따라 삼각형을 자른다 (선형 보간, 경계는 매끈한 선)
     tri_pos, tri_nrm, tri_uvv, tri_mat = split_materials(tri_pos, tri_nrm, tri_uvv, tri_mat, matmap)
-    # 유리·트림은 어두운 고정 패치 UV를 쓴다 (경계 텍셀의 흰색이 삼각형 안으로 번지지 않게)
-    solid = np.isin(tri_mat, [MAT_GLASS, MAT_TRIM])
-    tri_uvv[solid] = np.asarray(DARK_UV)[None, None, :]
     body_prims = []
     tri_by_mat = {}
     for mi, mname in enumerate(MAT_NAMES):
