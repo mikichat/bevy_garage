@@ -4,7 +4,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 /// Netcode protocol id. Bump it whenever a message layout changes: peers with
 /// different ids cannot connect.
-pub const PROTOCOL_ID: u64 = 0x6265_7679_6761_7201;
+pub const PROTOCOL_ID: u64 = 0x6265_7679_6761_7202;
 pub const DEFAULT_PORT: u16 = 5000;
 /// Snapshots per second sent by the server, and states per second sent by a client.
 pub const TICK_HZ: u32 = 30;
@@ -12,7 +12,18 @@ pub const MAX_NAME_CHARS: usize = 24;
 /// Number of vehicle kinds, in `VehicleKind::ALL` order.
 pub const VEHICLE_KINDS: u8 = 6;
 
+/// NPC states per second sent by the server.
+pub const NPC_HZ: u32 = 15;
+/// Upper bound of one encoded `ServerMessage::Npcs`, so it fits a single packet.
+/// The server splits larger updates into several independent messages.
+pub const NPC_MESSAGE_MAX_BYTES: usize = 1100;
+/// A client drops an NPC that no `Npcs` message has mentioned for this long. The
+/// server simply stops sending NPCs that are out of a client's range.
+pub const NPC_TIMEOUT_SECS: f64 = 1.0;
+
 pub type PlayerId = u64;
+/// Never reused while the server runs. Cars and pedestrians share one id space.
+pub type NpcId = u32;
 
 /// What a player currently looks like.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +47,34 @@ pub struct PlayerState {
     pub body: Body,
 }
 
+/// Pose of one NPC car, quantized to centimetres and 1/65536 turns.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NpcCarState {
+    pub id: NpcId,
+    /// Index into `VehicleKind::ALL`.
+    pub kind: u8,
+    pub color: u8,
+    /// World x and z of the car center.
+    pub xz_cm: [i32; 2],
+    pub yaw: u16,
+    pub speed_cm: u16,
+}
+
+/// Pose of one NPC pedestrian.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NpcPedState {
+    pub id: NpcId,
+    /// Which person model to show.
+    pub look: u8,
+    /// World position of the feet.
+    pub pos_cm: [i32; 3],
+    pub yaw: u16,
+    /// Leg swing, -127..=127 for the full stride either way.
+    pub swing: i8,
+    /// Knock-down roll, -127..=127 for lying on either side, 0 upright.
+    pub roll: i8,
+}
+
 /// Client to server.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum ClientMessage {
@@ -43,6 +82,8 @@ pub enum ClientMessage {
     Hello { name: String },
     /// `UNRELIABLE`, `TICK_HZ` times per second. `seq` increases with every message.
     State { seq: u32, state: PlayerState },
+    /// `RELIABLE`. The player took over this NPC car; the server removes it.
+    HijackNpc { id: NpcId },
 }
 
 /// Server to client.
@@ -65,6 +106,16 @@ pub enum ServerMessage {
         world_time: f64,
         players: Vec<(PlayerId, PlayerState)>,
     },
+    /// `UNRELIABLE`, `NPC_HZ` times per second. Part of the NPCs near the receiver;
+    /// every message stands alone. `world_time` is the time of the poses.
+    Npcs {
+        world_time: f64,
+        cars: Vec<NpcCarState>,
+        peds: Vec<NpcPedState>,
+    },
+    /// `RELIABLE`. The NPC is gone for good (hijacked): drop it now and ignore
+    /// late `Npcs` messages that still mention it.
+    NpcRemoved { id: NpcId },
 }
 
 pub const UNRELIABLE: DefaultChannel = DefaultChannel::Unreliable;

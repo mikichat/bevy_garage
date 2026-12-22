@@ -912,7 +912,9 @@ dependencies = [
 name = "bevy_garage_server"
 version = "0.1.0"
 dependencies = [
+ "bevy",
  "bevy_garage_net",
+ "bevy_garage_world",
  "renet",
  "renet_netcode",
 ]

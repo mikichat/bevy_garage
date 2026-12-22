@@ -233,6 +233,7 @@ impl GameServer {
                 Some(ClientMessage::State { seq, state }) => {
                     self.stage_state(client_id, seq, &state, &mut newest_state);
                 }
+                Some(ClientMessage::HijackNpc { .. }) => {}
                 None => self.record_bad_message(client_id),
             }
         }

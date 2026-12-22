@@ -295,6 +295,7 @@ fn net_message_system(
                 }
             }
             ServerMessage::Joined { .. } => {}
+            ServerMessage::Npcs { .. } | ServerMessage::NpcRemoved { .. } => {}
             ServerMessage::Left { id } => {
                 if let Some(entry) = remotes.map.remove(&id) {
                     despawn_remote(&mut commands, entry.entity);

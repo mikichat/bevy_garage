@@ -121,4 +121,17 @@
 - [x] 실제 게임에 마우스 입력을 넣어 판정하는 예제: `examples/camera_mouse_check.rs` (워커 cam-check, MCode, 1a26464)
 - [x] README 조작 안내, 입력 충돌 조사 (워커 cam-docs, Haiku, ac4cd4a)
 - [x] 병합·테스트 183개·clippy 경고 0·`camera_mouse_check` 8항목 PASS·스크린샷 확인·푸시
-- [ ] 실제 마우스로 우클릭 드래그와 휠 확인 (커서를 쓰므로 사용자 확인 필요)
+- [x] 실제 마우스로 우클릭 드래그와 휠 확인 (사용자가 직접 확인)
+
+# 오픈월드 9차: NPC 동기화·실사 NPC
+
+목표: 모든 플레이어가 같은 NPC 차와 보행자를 본다. NPC 외형은 ComfyUI로 만든 실사 자산으로 바꾼다.
+
+- [x] 공유 규격: `net/` NPC 메시지, `world/src/npc.rs` API (지휘자)
+- [ ] 화면 없는 NPC 시뮬레이션과 퍼펫 표시: `world/` (워커 cam-orbit, MCode)
+- [ ] 서버에서 NPC 계산·방송·탈취 처리: `server/` (워커 mp-server, MCode)
+- [ ] 클라이언트에서 NPC 보간 표시·탈취 전송: `net_client/` (워커 mp-client, MCode)
+- [ ] ComfyUI 실사 인물·차량 이미지 생성: `tools/npc_art/` (워커 npc-art, MCode)
+- [ ] 이미지를 3D로 만드는 방법과 라이선스 조사 (워커 npc-research, Haiku)
+- [ ] 실사 3D NPC 제작·게임 적용
+- [ ] 병합·테스트·게임 창 2개로 NPC 일치 확인·푸시
