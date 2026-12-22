@@ -203,7 +203,7 @@ fn named_subtree<'a>(
 }
 
 /// `root` and all its descendants.
-fn subtree(root: Entity, children: &Query<&Children>) -> Vec<Entity> {
+pub(crate) fn subtree(root: Entity, children: &Query<&Children>) -> Vec<Entity> {
     let mut out = vec![];
     let mut stack = vec![root];
     while let Some(entity) = stack.pop() {
@@ -410,7 +410,7 @@ struct CarSpec {
 /// Body material per (vehicle kind, paint index). Each kind has its own texture, so a
 /// paint is shared within a kind only. Cars with the same kind and paint batch together.
 #[derive(Resource, Default)]
-pub struct CarPaintCache(HashMap<(VehicleKind, usize), Handle<StandardMaterial>>);
+pub struct CarPaintCache(pub(crate) HashMap<(VehicleKind, usize), Handle<StandardMaterial>>);
 
 /// Spawns a real car body under `parent`, with the same arguments and ground contract as
 /// `spawn_vehicle_visual`. The visual root sits `ground_offset` below `parent` (the
@@ -446,7 +446,7 @@ pub fn spawn_car_model(
         .id()
 }
 
-// Eight system parameters: the observer needs the scene tree, the material lookup and the cache.
+// System parameters: the observer needs the scene tree, the material lookups and both caches.
 #[allow(clippy::too_many_arguments)]
 fn on_car_ready(
     ready: On<WorldInstanceReady>,
@@ -455,6 +455,7 @@ fn on_car_ready(
     names: Query<&Name>,
     mesh_materials: Query<&MeshMaterial3d<StandardMaterial>>,
     mut cache: ResMut<CarPaintCache>,
+    mut detail: ResMut<crate::car_lights::CarMaterialCache>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut commands: Commands,
 ) {
@@ -467,36 +468,18 @@ fn on_car_ready(
         .filter_map(|&e| names.get(e).ok().map(|n| (n.as_str(), e)))
         .collect();
 
-    if let Some(&body) = named.get("car_body") {
-        let body_parts = subtree(body, &children);
-        let base = body_parts
-            .iter()
-            .find_map(|&e| mesh_materials.get(e).ok())
-            .map(|m| m.0.clone());
-        if let Some(base) = base {
-            let key = (spec.kind, spec.paint);
-            let paint = match cache.0.get(&key) {
-                Some(handle) => Some(handle.clone()),
-                None => materials.get(&base).cloned().map(|mut material| {
-                    material.base_color = Srgba::hex(BODY_COLORS[spec.paint])
-                        .expect("paint hex is valid")
-                        .into();
-                    let handle = materials.add(material);
-                    cache.0.insert(key, handle.clone());
-                    handle
-                }),
-            };
-            if let Some(paint) = paint {
-                for entity in body_parts {
-                    if mesh_materials.contains(entity) {
-                        commands
-                            .entity(entity)
-                            .insert(MeshMaterial3d(paint.clone()));
-                    }
-                }
-            }
-        }
-    }
+    crate::car_lights::apply_car_materials(
+        ready.entity,
+        spec.kind,
+        spec.paint,
+        &children,
+        &names,
+        &mesh_materials,
+        &mut cache,
+        &mut detail,
+        &mut materials,
+        &mut commands,
+    );
 
     if !spec.with_wheels {
         for name in WHEEL_NODES {
@@ -606,6 +589,7 @@ impl Plugin for NpcModelsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PersonLodSettings>()
             .init_resource::<CarPaintCache>()
+            .init_resource::<crate::car_lights::CarMaterialCache>()
             .add_systems(Startup, load_npc_models)
             .add_systems(
                 Update,

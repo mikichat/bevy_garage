@@ -24,7 +24,8 @@ use bevy_garage::fps_limit::{limit_fps_system, FpsLimit, FpsLimitPlugin, TEST_FP
 use bevy_garage_light::light_start_system;
 use bevy_garage_world::{
     spawn_car_model, spawn_person_model, spawn_vehicle_visual, vehicle_models_start_system,
-    NpcModelAssets, NpcModelsPlugin, PersonGait, PersonLodSettings, VehicleKind, VehicleModels,
+    CarLightsPlugin, NpcModelAssets, NpcModelsPlugin, PersonGait, PersonLodSettings, VehicleKind,
+    VehicleModels,
 };
 use std::{f32::consts::TAU, time::Instant};
 
@@ -170,6 +171,7 @@ fn main() {
         }),
         FpsLimitPlugin(TEST_FPS),
         NpcModelsPlugin,
+        CarLightsPlugin,
     ))
     .init_resource::<BenchRun>()
     .init_resource::<FrameStart>()

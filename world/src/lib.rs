@@ -1,4 +1,5 @@
 // 오픈월드 도시의 공유 도로 그래프·청크 좌표와 하위 시스템(도로·스트리밍·교통·플레이어)을 묶는 플러그인
+pub mod car_lights;
 pub mod hijack;
 pub mod npc;
 pub mod npc_models;
@@ -13,6 +14,7 @@ pub mod vehicle;
 use bevy::prelude::*;
 use std::collections::HashSet;
 
+pub use car_lights::*;
 pub use hijack::*;
 pub use npc::*;
 pub use npc_models::*;
@@ -301,7 +303,7 @@ pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(npc_models::NpcModelsPlugin)
+        app.add_plugins((npc_models::NpcModelsPlugin, car_lights::CarLightsPlugin))
             .insert_resource(RoadGraph::grid(GRID, BLOCK))
             .init_resource::<ActiveChunks>()
             .init_resource::<SignalClockOffset>()
