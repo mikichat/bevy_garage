@@ -8,6 +8,10 @@ use bevy_garage_world::{
     spawn_foot_character_visual, spawn_vehicle_visual, SignalClockOffset, VehicleKind, VehicleModels,
 };
 
+use crate::remote_anim::{
+    car_anim_for_body, RemoteFootAnim, RemoteGlbWheels, RemoteWheel,
+};
+
 /// Delay between the newest received snapshot and the pose shown on screen.
 pub(crate) const INTERPOLATION_DELAY_SECS: f64 = 0.1;
 /// Position jumps larger than this are treated as teleports instead of interpolation.
@@ -221,17 +225,22 @@ pub(crate) fn apply_snapshot(
 
 fn spawn_remote_root(commands: &mut Commands, id: PlayerId, state: &PlayerState) -> Entity {
     let (position, rotation) = sanitized_pose(state);
-    commands
-        .spawn((
-            Name::new(format!("remote-player-{id}")),
-            RemotePlayer {
-                id,
-                body: state.body,
-            },
-            Transform::from_translation(position).with_rotation(rotation),
-            Visibility::Inherited,
-        ))
-        .id()
+    let mut root = commands.spawn((
+        Name::new(format!("remote-player-{id}")),
+        RemotePlayer {
+            id,
+            body: state.body,
+        },
+        Transform::from_translation(position).with_rotation(rotation),
+        Visibility::Inherited,
+    ));
+    if let Some(anim) = car_anim_for_body(state.body) {
+        root.insert(anim);
+    }
+    if state.body == Body::Foot {
+        root.insert(RemoteFootAnim::new());
+    }
+    root.id()
 }
 
 fn attach_remote_visual(
@@ -280,6 +289,8 @@ fn attach_remote_visual(
                     vehicle_ground_offset(kind),
                     true,
                 );
+                // The real car GLB wheels appear after the scene is instanced.
+                commands.entity(root).insert(RemoteGlbWheels::default());
             } else {
                 eprintln!(
                     "net_client: vehicle models unavailable; remote vehicle visual has no mesh"
@@ -310,8 +321,9 @@ fn attach_race_car_visual(commands: &mut Commands, root: Entity, car_res: Option
     let spec = CarSpec::default();
     let diameter = spec.wheel_radius * 2.;
     for mount in &spec.wheel_mount {
+        let rest_rotation = remote_wheel_rotation(mount.left);
         let transform = Transform::from_translation(mount.anchor)
-            .with_rotation(remote_wheel_rotation(mount.left))
+            .with_rotation(rest_rotation)
             .with_scale(Vec3::new(diameter, spec.wheel_width, diameter));
         commands.spawn((
             Name::new("remote-wheel"),
@@ -319,6 +331,11 @@ fn attach_race_car_visual(commands: &mut Commands, root: Entity, car_res: Option
             transform,
             Visibility::Inherited,
             ChildOf(root),
+            RemoteWheel {
+                owner: root,
+                steerable: mount.front,
+                rest_rotation,
+            },
         ));
     }
 }
@@ -326,7 +343,7 @@ fn attach_race_car_visual(commands: &mut Commands, root: Entity, car_res: Option
 /// Rotation that puts a remote wheel's local Y axle along the car's X axis,
 /// mirroring the joint axes in `car/src/joint.rs`: the left wheel's -Y and the
 /// right wheel's +Y both point along car +X (the wheel mesh spins around Y).
-fn remote_wheel_rotation(is_left: bool) -> Quat {
+pub(crate) fn remote_wheel_rotation(is_left: bool) -> Quat {
     let align = if is_left {
         Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
     } else {
