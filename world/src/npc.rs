@@ -107,14 +107,35 @@ pub fn spawn_ped_puppet(
     spawn_ped_puppet_entity(commands, assets, pose)
 }
 
+/// Car puppets whose pose changed this frame, with the components their system writes.
+type CarPuppetPoseQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static NpcCarPose,
+        &'static mut Transform,
+        Option<&'static mut NpcCar>,
+        Option<&'static mut Velocity>,
+    ),
+    Changed<NpcCarPose>,
+>;
+
 /// Moves car puppets to their `NpcCarPose` and keeps the hijack speed in sync.
-pub(crate) fn npc_car_puppet_system(
-    mut puppets: Query<(&NpcCarPose, &mut Transform, Option<&mut NpcCar>), Changed<NpcCarPose>>,
-) {
-    for (pose, mut transform, car) in &mut puppets {
+///
+/// Poses arrive at `NPC_HZ`, so the puppet also gets the velocity of its pose
+/// (heading times speed). Rapier then carries it between updates and a pose
+/// change only corrects a small error, instead of teleporting the body by a whole
+/// update of travel that the solver would treat as a launch.
+pub(crate) fn npc_car_puppet_system(mut puppets: CarPuppetPoseQuery) {
+    for (pose, mut transform, car, velocity) in &mut puppets {
         let center_y = pose.kind.dims().height * 0.5;
+        let rotation = Quat::from_rotation_y(pose.yaw);
         transform.translation = pose.ground + Vec3::Y * center_y;
-        transform.rotation = Quat::from_rotation_y(pose.yaw);
+        transform.rotation = rotation;
+        if let Some(mut velocity) = velocity {
+            velocity.linear = rotation * Vec3::Z * pose.speed;
+            velocity.angular = Vec3::ZERO;
+        }
         if let Some(mut car) = car {
             car.speed = pose.speed;
         }
@@ -569,7 +590,7 @@ mod tests {
         assert!(entity_ref.get::<Collider>().is_some());
         assert_eq!(
             *entity_ref.get::<RigidBody>().unwrap(),
-            RigidBody::KinematicPositionBased
+            RigidBody::KinematicVelocityBased
         );
         assert!(entity_ref.get::<Children>().is_some());
         let center_y = pose.kind.dims().height * 0.5;
@@ -626,6 +647,30 @@ mod tests {
         assert_eq!(requests[0].speed, moved.speed);
         assert_eq!(requests[0].kind, moved.kind);
         assert_eq!(requests[0].color_index, moved.color_index);
+    }
+
+    #[test]
+    fn car_puppet_velocity_follows_its_heading_and_speed() {
+        let mut app = App::new();
+        app.add_systems(Update, npc_car_puppet_system);
+        let pose = NpcCarPose {
+            kind: VehicleKind::Sedan,
+            color_index: 0,
+            ground: Vec3::new(1.0, 0.0, 2.0),
+            yaw: FRAC_PI_2,
+            speed: 10.0,
+        };
+        let puppet = app
+            .world_mut()
+            .spawn((pose, Transform::default(), Velocity::zero()))
+            .id();
+        app.update();
+        // A quarter turn faces +X, so the puppet moves along +X at its pose speed.
+        let linear = app.world().entity(puppet).get::<Velocity>().unwrap().linear;
+        assert!(
+            (linear - Vec3::new(10.0, 0.0, 0.0)).length() < 1e-4,
+            "{linear:?}"
+        );
     }
 
     #[test]
