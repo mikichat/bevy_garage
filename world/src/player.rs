@@ -243,6 +243,18 @@ pub struct ParkedCar {
     wheels: Option<[Entity; 4]>,
 }
 
+impl ParkedCar {
+    /// Tags a car as parked, optionally remembering its wheel entities.
+    pub fn new(wheels: Option<[Entity; 4]>) -> Self {
+        Self { wheels }
+    }
+
+    /// Wheel entities stopped while the car remains parked.
+    pub fn wheels(&self) -> Option<[Entity; 4]> {
+        self.wheels
+    }
+}
+
 /// Mesh and material handles shared by every on-foot character spawn.
 pub struct FootAssets {
     torso_mesh: Handle<Mesh>,
@@ -421,7 +433,7 @@ fn key_axis(
 
 /// Axes locked on a parked car: horizontal motion and rotation are held while
 /// vertical motion stays free so the car can still settle onto the ground.
-fn parked_locked_axes() -> LockedAxes {
+pub fn parked_locked_axes() -> LockedAxes {
     LockedAxes::TRANSLATION_LOCKED_X
         | LockedAxes::TRANSLATION_LOCKED_Z
         | LockedAxes::ROTATION_LOCKED
@@ -660,31 +672,7 @@ pub fn enter_exit_car_system(
     let foot_assets = assets.as_ref().unwrap();
     let transform = exit_transform(&car_tf, GROUND_Y);
 
-    let character = commands
-        .spawn((
-            Name::new("player_character"),
-            Player,
-            FootCharacter,
-            FootMotion::default(),
-            FootAnimation::new(transform.translation),
-            transform,
-            Visibility::Inherited,
-            RigidBody::KinematicPositionBased,
-            Collider::capsule_y(CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS),
-            CollisionGroups::new(STATIC_GROUP, Group::ALL),
-            KinematicCharacterController {
-                // The character walks into ground/buildings/NPC cars (STATIC_GROUP)
-                // and the player's physical car body (CAR_TRAINING_GROUP).
-                filter_groups: Some(CollisionGroups::new(
-                    Group::ALL,
-                    STATIC_GROUP | CAR_TRAINING_GROUP,
-                )),
-                ..default()
-            },
-        ))
-        .id();
-    let rig = spawn_foot_visuals(&mut commands, foot_assets, character);
-    commands.entity(character).insert(rig);
+    spawn_foot_player(&mut commands, foot_assets, transform);
 }
 
 /// Spawns a pivot marker child with an explicit translation and rotation.
@@ -917,6 +905,56 @@ fn spawn_foot_visuals_posed(
 /// Builds the humanoid visual hierarchy under the character root at rest.
 fn spawn_foot_visuals(commands: &mut Commands, assets: &FootAssets, character: Entity) -> FootRig {
     spawn_foot_visuals_posed(commands, assets, character, FootPose::default())
+}
+
+/// Builds the shared on-foot character mesh and material handles once.
+pub fn build_foot_assets(
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> FootAssets {
+    FootAssets::build(meshes, materials)
+}
+
+/// Spawns the playable on-foot character (kinematic capsule, Player marker,
+/// movement and animation state, humanoid visuals) at `transform`. The root is
+/// the capsule center; the exit system uses this for stepping out and the
+/// network client uses it when a rejected parked-car entry returns to walking.
+pub fn spawn_foot_player(
+    commands: &mut Commands,
+    assets: &FootAssets,
+    transform: Transform,
+) -> Entity {
+    let character = commands
+        .spawn((
+            Name::new("player_character"),
+            Player,
+            FootCharacter,
+            FootMotion::default(),
+            FootAnimation::new(transform.translation),
+            transform,
+            Visibility::Inherited,
+            RigidBody::KinematicPositionBased,
+            Collider::capsule_y(CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS),
+            CollisionGroups::new(STATIC_GROUP, Group::ALL),
+            KinematicCharacterController {
+                // The character walks into ground/buildings/NPC cars (STATIC_GROUP)
+                // and the player's physical car body (CAR_TRAINING_GROUP).
+                filter_groups: Some(CollisionGroups::new(
+                    Group::ALL,
+                    STATIC_GROUP | CAR_TRAINING_GROUP,
+                )),
+                ..default()
+            },
+        ))
+        .id();
+    let rig = spawn_foot_visuals(commands, assets, character);
+    commands.entity(character).insert(rig);
+    character
+}
+
+/// Sideways exit spot beside `car_tf` at ground height, ignoring car pitch/roll.
+pub fn foot_exit_transform(car_tf: &Transform) -> Transform {
+    exit_transform(car_tf, GROUND_Y)
 }
 
 /// Spawns only the on-foot character appearance at `transform` (character root =

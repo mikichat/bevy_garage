@@ -66,6 +66,13 @@ cargo run -p bevy_garage_server --example bot -- --connect 127.0.0.1:5000 --coun
 The server simulates NPC cars and pedestrians, so every player sees the same ones.
 Server and clients must be built from the same version.
 
+Parked cars: when a player gets out of a car, it stays parked and is shared with
+everyone, including players who join later. Any player can drive it away, and a
+parked car is a solid obstacle for cars and walking players. The server keeps at most 4 parked cars
+per player and 64 in total, removing the oldest first, but never a car with a
+player within 15 m. If two players enter the same car at once, the server accepts
+the first request only and the other player walks again.
+
 Limitations: players do not collide with each other, and there is no authentication or encryption, so the
 server is intended for trusted LAN use only. The renet 2.0.1 transport can also
 panic on crafted fragmented packets, so do not expose the server to the public

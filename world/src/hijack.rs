@@ -241,6 +241,97 @@ pub fn hijack_system(
     }
 }
 
+/// Resting world transform of a parked physical vehicle at ground x/z and yaw.
+/// `None` kind is the default race car; its resting height matches `CarSpec::default()`.
+pub fn parked_vehicle_transform(x: f32, z: f32, yaw: f32, kind: Option<VehicleKind>) -> Transform {
+    let spec = match kind {
+        Some(kind) => vehicle_spec(kind),
+        None => CarSpec::default(),
+    };
+    Transform::from_xyz(x, spec.ground_offset(), z).with_rotation(Quat::from_rotation_y(yaw))
+}
+
+/// Spawns a drivable physical car for a server-parked car of `kind`:
+/// `None` builds the default race car with its race scene, while a
+/// `VehicleKind` builds the same per-kind physics body and visual the hijack
+/// system uses. With `models` available the kind's car model is attached;
+/// otherwise the box vehicle visual is used. The returned body is ready for
+/// the parked-car components and becomes drivable when a player enters it.
+pub fn spawn_parked_vehicle(
+    commands: &mut Commands,
+    models: Option<&VehicleModels>,
+    car_res: Option<&CarRes>,
+    kind: Option<VehicleKind>,
+    color_index: usize,
+    transform: Transform,
+) -> Entity {
+    let Some(kind) = kind else {
+        let car_scene = car_res.and_then(|res| res.car_scene.as_ref());
+        let wheel_scene = car_res
+            .and_then(|res| res.wheel_scene.clone())
+            .unwrap_or_default();
+        // The default race car mass is 1000 kg in bevy_garage_car.
+        return spawn_car_with_spec(
+            commands,
+            car_scene,
+            &wheel_scene,
+            false,
+            transform,
+            CarSpec::default(),
+            1000.0,
+        );
+    };
+    let spec = vehicle_spec(kind);
+    let ground_offset = spec.ground_offset();
+    let real = models.and_then(|models| models.real.as_ref());
+    let wheel_scene = car_res
+        .and_then(|res| res.wheel_scene.clone())
+        .unwrap_or_default();
+    let no_wheel_scene = Handle::<WorldAsset>::default();
+    let physical_wheel_scene = if real.is_some() {
+        &no_wheel_scene
+    } else {
+        &wheel_scene
+    };
+    let car = spawn_car_with_spec(
+        commands,
+        None,
+        physical_wheel_scene,
+        false,
+        transform,
+        spec,
+        kind.mass(),
+    );
+    commands.entity(car).insert((kind, VehicleColor(color_index)));
+    match (real, models) {
+        (Some(real), Some(_models)) => {
+            let visual = spawn_car_model(
+                commands,
+                car,
+                real,
+                kind,
+                color_index,
+                ground_offset,
+                true,
+            );
+            commands.entity(visual).insert(PhysicalWheelRig::new(car));
+        }
+        (None, Some(models)) => {
+            spawn_vehicle_visual(
+                commands,
+                car,
+                models,
+                kind,
+                color_index,
+                ground_offset,
+                false,
+            );
+        }
+        _ => {}
+    }
+    car
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
