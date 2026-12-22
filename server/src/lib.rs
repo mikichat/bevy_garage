@@ -7,10 +7,14 @@ use std::{
 };
 
 use bevy_garage_net::{
-    connection_config, decode, encode, Body, ClientMessage, PlayerId, PlayerState, ServerMessage,
-    MAX_NAME_CHARS, PROTOCOL_ID, RELIABLE, TICK_HZ, UNRELIABLE, VEHICLE_KINDS,
+    connection_config, decode, encode, Body, ClientMessage, NpcId, PlayerId, PlayerState,
+    ServerMessage, MAX_NAME_CHARS, NPC_HZ, PROTOCOL_ID, RELIABLE, TICK_HZ, UNRELIABLE,
+    VEHICLE_KINDS,
 };
+use bevy_garage_world::{NpcSim, NpcSimPlayer};
 use renet::{ClientId, RenetServer, ServerEvent};
+
+pub mod npc;
 use renet_netcode::{NetcodeServerTransport, ServerAuthentication, ServerConfig as NetcodeConfig};
 
 pub const MAX_PLAYERS: usize = 64;
@@ -47,6 +51,8 @@ pub struct GameServer {
     snapshot_tick: u32,
     clients: HashMap<ClientId, Client>,
     activity: Vec<Activity>,
+    npc_sim: NpcSim,
+    npc_timer: f64,
 }
 
 struct Client {
@@ -92,6 +98,8 @@ impl GameServer {
             snapshot_tick: 0,
             clients: HashMap::new(),
             activity: Vec::new(),
+            npc_sim: NpcSim::new(),
+            npc_timer: 0.0,
         })
     }
 
@@ -123,6 +131,7 @@ impl GameServer {
             }
         }
         self.expire_pending_clients();
+        self.step_npcs(dt);
 
         const EPSILON_SECS: f64 = 1e-9;
         let interval = 1.0 / f64::from(TICK_HZ);
@@ -134,6 +143,17 @@ impl GameServer {
                 self.snapshot_timer = 0.0;
             }
             self.send_snapshot();
+        }
+
+        let npc_interval = 1.0 / f64::from(NPC_HZ);
+        self.npc_timer += dt.as_secs_f64();
+        if self.npc_timer + EPSILON_SECS >= npc_interval {
+            self.npc_timer = (self.npc_timer - npc_interval).max(0.0);
+            if self.npc_timer + EPSILON_SECS >= npc_interval {
+                // Do not burst NPC updates after a long stall.
+                self.npc_timer = 0.0;
+            }
+            self.send_npcs();
         }
 
         self.transport.send_packets(&mut self.renet);
@@ -233,7 +253,7 @@ impl GameServer {
                 Some(ClientMessage::State { seq, state }) => {
                     self.stage_state(client_id, seq, &state, &mut newest_state);
                 }
-                Some(ClientMessage::HijackNpc { .. }) => {}
+                Some(ClientMessage::HijackNpc { id }) => self.handle_hijack(client_id, id),
                 None => self.record_bad_message(client_id),
             }
         }
@@ -346,6 +366,102 @@ impl GameServer {
         player.last_seq = Some(seq);
         player.last_state = Some(state);
         player.last_state_time = self.world_time;
+    }
+
+    /// NPCs are simulated for every tick, so players' latest states drive traffic.
+    /// A long stall is split into at most MAX_NPC_STEPS_PER_TICK substeps ending at
+    /// the current `world_time`: signals inside the simulation then line up with
+    /// the `world_time` clients receive in Snapshot, and beyond the cap the oldest
+    /// time is dropped instead of jumping the simulation in one huge step.
+    fn step_npcs(&mut self, dt: Duration) {
+        let mut players: Vec<(u64, NpcSimPlayer)> = self
+            .clients
+            .values()
+            .filter_map(|client| {
+                let player = client.player.as_ref()?;
+                let state = player.last_state?;
+                Some((player.id, npc::sim_player(&state)))
+            })
+            .collect();
+        players.sort_by_key(|(id, _)| *id);
+
+        let (steps, step_dt) = npc::step_plan(dt);
+        let span_secs = f64::from(step_dt) * steps as f64;
+        let end_time = self.world_time.as_secs_f64();
+        let start_time = (end_time - span_secs).max(0.0);
+        for step in 1..=steps {
+            let world_time = if step == steps {
+                end_time
+            } else {
+                start_time + span_secs * (step as f64 / steps as f64)
+            };
+            self.npc_sim.step(step_dt, world_time, &players);
+        }
+    }
+
+    /// Sends each joined, positioned player the NPCs within the view radius at
+    /// NPC_HZ. Messages stay under NPC_MESSAGE_MAX_BYTES and ride UNRELIABLE
+    /// after snapshots, so a busy NPC scene cannot crowd out Snapshot delivery.
+    fn send_npcs(&mut self) {
+        let world_time = self.world_time.as_secs_f64();
+        let cars = self.npc_sim.cars();
+        let peds = self.npc_sim.peds();
+        if cars.is_empty() && peds.is_empty() {
+            return;
+        }
+        let targets: Vec<(ClientId, [f32; 3])> = self
+            .clients
+            .iter()
+            .filter_map(|(client_id, client)| {
+                let player = client.player.as_ref()?;
+                let state = player.last_state?;
+                Some((*client_id, state.position))
+            })
+            .collect();
+        for (client_id, position) in targets {
+            for message in npc::npc_messages_for_player(world_time, position, &cars, &peds) {
+                self.renet.send_message(client_id, UNRELIABLE, message);
+            }
+        }
+    }
+
+    /// Removes a hijacked NPC car and tells everyone. Every rejection is silent
+    /// to the client but counts toward its bad-message budget.
+    fn handle_hijack(&mut self, client_id: ClientId, id: NpcId) {
+        let Some(state) = self
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.player.as_ref())
+            .and_then(|player| player.last_state)
+        else {
+            self.record_bad_message(client_id);
+            return;
+        };
+        let Some(pose) = self.npc_sim.car(id) else {
+            self.record_bad_message(client_id);
+            return;
+        };
+        // The client checks ENTER_RANGE to the car body; the server allows the
+        // same body distance plus room for a slightly stale player state, and
+        // still accepts the moment right after hijacking when the client's
+        // position has already moved onto the car center.
+        if !npc::hijack_in_range(state.position, &pose) {
+            self.record_bad_message(client_id);
+            return;
+        }
+        if !self.npc_sim.remove_car(id) {
+            self.record_bad_message(client_id);
+            return;
+        }
+        let message = encode(&ServerMessage::NpcRemoved { id });
+        let targets: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(id, client)| client.player.is_some().then_some(*id))
+            .collect();
+        for target in targets {
+            self.renet.send_message(target, RELIABLE, message.clone());
+        }
     }
 
     fn send_snapshot(&mut self) {
@@ -1058,5 +1174,231 @@ mod tests {
         assert_eq!(server.player_count(), 1);
         assert!(server.clients.contains_key(&703));
         assert!(server.renet.is_connected(703));
+    }
+
+    #[test]
+    fn rejected_hijack_counts_as_bad_message() {
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 808)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[0].renet.is_connected()
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Ines".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1 && clients[0].welcome().is_some()
+        });
+        clients[0].send(
+            UNRELIABLE,
+            &ClientMessage::State {
+                seq: 1,
+                state: state_at([2.5, 0.47, -20.0]),
+            },
+        );
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .get(&808)
+                .and_then(|client| client.player.as_ref())
+                .and_then(|player| player.last_state)
+                .is_some()
+        });
+
+        for _ in 0..3 {
+            clients[0].send(RELIABLE, &ClientMessage::HijackNpc { id: 999_999 });
+        }
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .get(&808)
+                .is_some_and(|client| client.bad_messages >= 3)
+        });
+        let client = server.clients.get(&808).expect("client still tracked");
+        assert_eq!(client.bad_messages, 3);
+        assert_eq!(server.player_count(), 1);
+        assert!(server.renet.is_connected(808));
+        assert!(clients[0]
+            .messages
+            .iter()
+            .all(|message| !matches!(message, ServerMessage::NpcRemoved { .. })));
+    }
+
+    /// NpcSim이 실제 교통을 돌리면 활성화한다. 두 클라이언트가 같은 NPC 차를
+    /// 같은 자세로 받고, 한 명이 탈취하면 둘 다 NpcRemoved를 받아야 한다.
+    #[test]
+    #[ignore = "NpcSim 병합 후 활성화"]
+    fn two_clients_see_same_npc_and_both_get_removed_on_hijack() {
+        use bevy_garage_net::NpcCarState;
+
+        fn latest_npcs_cars(client: &TestClient) -> Option<(f64, HashMap<NpcId, NpcCarState>)> {
+            let latest_time = client
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    ServerMessage::Npcs { world_time, .. } => Some(*world_time),
+                    _ => None,
+                })
+                .fold(None, |acc: Option<f64>, time| {
+                    Some(acc.map_or(time, |current| current.max(time)))
+                })?;
+            let mut cars = HashMap::new();
+            for message in &client.messages {
+                if let ServerMessage::Npcs {
+                    world_time,
+                    cars: batch,
+                    ..
+                } = message
+                {
+                    if *world_time == latest_time {
+                        for car in batch {
+                            cars.insert(car.id, *car);
+                        }
+                    }
+                }
+            }
+            Some((latest_time, cars))
+        }
+
+        fn common_car(clients: &[TestClient]) -> Option<NpcCarState> {
+            let (time_a, cars_a) = latest_npcs_cars(&clients[0])?;
+            let (time_b, cars_b) = latest_npcs_cars(&clients[1])?;
+            if time_a != time_b {
+                return None;
+            }
+            cars_a.iter().find_map(|(id, car_a)| {
+                cars_b
+                    .get(id)
+                    .filter(|car_b| *car_b == car_a)
+                    .map(|_| *car_a)
+            })
+        }
+
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 811), TestClient::new(addr, 812)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients.iter().all(|client| client.renet.is_connected())
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Hana".to_string() });
+        clients[1].send(RELIABLE, &ClientMessage::Hello { name: "Doha".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 2
+                && clients.iter().all(|client| client.welcome().is_some())
+        });
+
+        let spawn = state_at([2.5, 0.47, -20.0]);
+        for client in clients.iter_mut() {
+            client.send(
+                UNRELIABLE,
+                &ClientMessage::State {
+                    seq: 1,
+                    state: spawn,
+                },
+            );
+        }
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .values()
+                .filter(|client| {
+                    client
+                        .player
+                        .as_ref()
+                        .and_then(|player| player.last_state)
+                        .is_some()
+                })
+                .count()
+                == 2
+        });
+
+        let dt = Duration::from_millis(2);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let shared = loop {
+            server.tick(dt).unwrap();
+            for client in clients.iter_mut() {
+                client.pump(dt);
+            }
+            if let Some(car) = common_car(&clients) {
+                break car;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for a shared NPC car"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(server.npc_sim.car(shared.id).is_some());
+
+        // Move both players onto the NPC car. Wait until the server considers the
+        // move plausible from their previous states, then send the new states.
+        let target = loop {
+            server.tick(dt).unwrap();
+            for client in clients.iter_mut() {
+                client.pump(dt);
+            }
+            let Some(pose) = server.npc_sim.car(shared.id) else {
+                panic!("shared car disappeared before hijack");
+            };
+            let position = [pose.ground.x, 0.9, pose.ground.z];
+            let allowed = server
+                .clients
+                .values()
+                .filter_map(|client| client.player.as_ref())
+                .all(|player| {
+                    travel_allowed(
+                        player.last_state.expect("state").position,
+                        position,
+                        server.world_time.saturating_sub(player.last_state_time),
+                    )
+                });
+            if allowed {
+                break position;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting to reach the car"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
+        for client in clients.iter_mut() {
+            let state = PlayerState {
+                position: target,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                velocity: [0.0, 0.0, 0.0],
+                body: Body::Foot,
+            };
+            client.send(
+                UNRELIABLE,
+                &ClientMessage::State { seq: 2, state },
+            );
+        }
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            let states: Vec<PlayerState> = server
+                .clients
+                .values()
+                .filter_map(|client| client.player.as_ref()?.last_state)
+                .collect();
+            states.len() == 2
+                && states.iter().all(|state| {
+                    (state.position[0] - target[0]).abs() < 1e-3
+                        && (state.position[2] - target[2]).abs() < 1e-3
+                })
+        });
+
+        clients[0].send(RELIABLE, &ClientMessage::HijackNpc { id: shared.id });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.npc_sim.car(shared.id).is_none()
+                && clients.iter().all(|client| {
+                    client.messages.contains(&ServerMessage::NpcRemoved { id: shared.id })
+                })
+        });
     }
 }
