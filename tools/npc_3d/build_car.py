@@ -53,6 +53,28 @@ ARCH_SCALE = 1.08
 WHEEL_OUT = 0.02            # 바퀴 바깥 면이 차체 벽보다 나오는 양 (m)
 PAINT_DEFAULT = (1.0, 1.0, 1.0)
 EDGE_TRIM = 3               # 사진 가장자리 제외 폭 (px)
+SIDE_TRIM = 6               # 옆 사진 가장자리 제외 폭 (px): 지붕선 검은 점선 제거
+WHITE_TARGET = 225 / 255    # 차체 흰색 중앙값 목표 (sRGB 약 225)
+
+# 앞·뒤 사진의 높이 표. rows는 사진 행, ys는 같은 자리의 모델 y (m, 옆 사진에서 읽은 값).
+# bottom: 이 행 아래는 타이어 열만 남긴다 (바닥 그림자 제거). tyre_cols: 타이어 열 범위.
+# cols: 차체 좌우 끝 열 (거울 제외). 표에 없는 차종은 사진 bbox로 맞춘다.
+PHOTO_TABLE = {
+    "front": {
+        "hatchback": {"rows": [820, 790, 752, 470, 350, 328], "ys": [0.0, 0.13, 0.279, 1.05, 1.406, 1.5],
+                      "cols": (210, 815), "bottom": 820, "tyre_cols": [(210, 292), (730, 816)]},
+        "van": {"rows": [838, 778, 518, 362, 268], "ys": [0.0, 0.289, 1.339, 1.89, 2.3],
+                "cols": (275, 750), "bottom": 778, "tyre_cols": [(275, 335), (688, 750)]},
+        "truck": {"rows": [888, 800, 548, 368, 225], "ys": [0.0, 0.42, 1.45, 2.3, 3.0],
+                  "cols": (255, 765), "bottom": 800, "tyre_cols": [(265, 335), (650, 752)]},
+    },
+    "rear": {
+        "suv": {"rows": [865, 245], "ys": [0.0, 1.8], "cols": (168, 858),
+                "bottom": 765, "tyre_cols": [(160, 270), (745, 865)]},
+        "van": {"rows": [838, 250], "ys": [0.0, 2.3], "cols": (272, 750),
+                "bottom": 790, "tyre_cols": [(270, 340), (650, 750)]},
+    },
+}
 
 
 def disk(r):
@@ -84,6 +106,26 @@ def load_photo(path, thr):
 def bbox_of(mask):
     ys, xs = np.where(mask)
     return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+
+def photo_table(mask, view, kind, H):
+    """앞·뒤 사진의 행 표. 표가 없으면 사진 bbox를 바닥~높이 H에 맞춘다 (rows는 ys와 같은 순서)."""
+    tab = PHOTO_TABLE[view].get(kind)
+    if tab is not None:
+        return tab
+    x0, y0, x1, y1 = bbox_of(mask)
+    return {"rows": [y1, y0], "ys": [0.0, H], "cols": (x0, x1)}
+
+
+def cut_below(mask, tab):
+    """바닥 그림자 제거: bottom 행 아래에서는 타이어 열만 남긴다."""
+    if "bottom" not in tab:
+        return mask
+    keep = np.zeros_like(mask)
+    keep[: tab["bottom"] + 1] = True
+    for c0, c1 in tab["tyre_cols"]:
+        keep[tab["bottom"] + 1:, c0:c1 + 1] = True
+    return mask & keep
 
 
 def ring_offsets(r, width_frac=0.3):
@@ -144,18 +186,18 @@ class AxleMap:
 
 def front_width(mask, W, H, kind):
     """앞 실루엣의 높이별 반폭 w(y) (m). 좌우 평균, 아래로 갈수록 넓어지지 않게 하고, 문 하단~벨트는 95% 이상."""
-    x0, y0, x1, y1 = bbox_of(mask)
-    rows = np.arange(y0, y1 + 1)
-    cc = (x0 + x1) / 2.0
+    tab = photo_table(mask, "front", kind, H)
+    xl, xr = tab["cols"]
+    rows = np.arange(min(tab["rows"]), max(tab["rows"]) + 1)
     half = np.full(len(rows), np.nan)
     for i, r in enumerate(rows):
-        xs = np.where(mask[r])[0]
+        xs = np.where(mask[r, xl:xr + 1])[0]
         if len(xs):
-            half[i] = ((xs.max() - cc) + (cc - xs.min())) / 2.0
+            half[i] = (xs.max() - xs.min() + 1) / 2.0
     good = ~np.isnan(half)
     half = np.interp(np.arange(len(rows)), np.where(good)[0], half[good])
-    hm = half * (W / (x1 - x0 + 1))
-    y_m = (y1 - rows) / (y1 - y0) * H
+    hm = half * (W / (xr - xl + 1))
+    y_m = np.interp(rows, np.asarray(tab["rows"], float)[::-1], np.asarray(tab["ys"], float)[::-1])
     o = np.argsort(y_m)
     ys, hs = y_m[o], ndi.gaussian_filter1d(hm[o], 6.0, mode="nearest")
     wmax = float(hs.max())
@@ -163,6 +205,8 @@ def front_width(mask, W, H, kind):
     hs = np.maximum(hs, floor)
     if kind in ("bus", "truck"):
         hs = np.full_like(hs, 0.97 * wmax)           # 상자형: 거의 일정한 폭
+    if kind == "van":
+        hs = np.maximum(hs, 0.85 * wmax)             # 승합차: 지붕 쪽도 최대 폭의 85% 이상 (상자형)
     hs = np.minimum(hs, wmax)
     low = ys <= 1.0                                  # 벨트 아래: 아래로 갈수록 넓어지지 않음 (지붕 쪽은 그대로)
     hs[low] = np.minimum.accumulate(hs[low][::-1])[::-1]
@@ -270,16 +314,20 @@ def shade(P, Nn, photos, L, W, H, cap=False):
     rows_s = s_top + np.clip(1 - y / H, 0, 1) * (s_gnd - s_top)
     cs = sample_channels(rgb_s, rows_s, cols_s)
     ws = ws * ndi.map_coordinates(msk_s.astype(float), [rows_s, cols_s], order=0, mode="nearest")
+    side_only = (np.abs(nx) > 0.5) & (ws > 1e-3)     # 옆 사진이 있는 옆면(창 포함)은 옆 사진만 쓴다: 지붕 색 번짐과 가장자리 검은 점선 차단
+    wf = np.where(side_only, 0.0, wf)
+    wr = np.where(side_only, 0.0, wr)
+    wt = np.where(side_only, 0.0, wt)
 
-    rgb_f, msk_f, (fx0, fy0, fx1, fy1) = photos["front"]
-    cols_f = fx0 + np.clip((x + W / 2) / W, 0, 1) * (fx1 - fx0)
-    rows_f = fy0 + np.clip(1 - y / H, 0, 1) * (fy1 - fy0)
+    rgb_f, msk_f, fys, frows, (fxl, fxr) = photos["front"]
+    cols_f = fxl + np.clip((x + W / 2) / W, 0, 1) * (fxr - fxl)
+    rows_f = np.interp(y, fys, frows)
     cf = sample_channels(rgb_f, rows_f, cols_f)
     wf = wf * ndi.map_coordinates(msk_f.astype(float), [rows_f, cols_f], order=0, mode="nearest")
 
-    rgb_r, msk_r, (rx0, ry0, rx1, ry1) = photos["rear"]
-    cols_r = rx0 + np.clip((W / 2 - x) / W, 0, 1) * (rx1 - rx0)
-    rows_r = ry0 + np.clip(1 - y / H, 0, 1) * (ry1 - ry0)
+    rgb_r, msk_r, rys, rrows, (rxl, rxr) = photos["rear"]
+    cols_r = rxl + np.clip((W / 2 - x) / W, 0, 1) * (rxr - rxl)
+    rows_r = np.interp(y, rys, rrows)
     cr = sample_channels(rgb_r, rows_r, cols_r)
     wr = wr * ndi.map_coordinates(msk_r.astype(float), [rows_r, cols_r], order=0, mode="nearest")
 
@@ -319,10 +367,13 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
         dark |= side_face & (((P[:, 2] - zc) ** 2 + (P[:, 1] - yc) ** 2) < (ARCH_SCALE * r) ** 2)
     for zc, yc, r in erase:                     # 표에 없는 축: 차체 색으로 지운다
         light |= side_face & (((P[:, 2] - zc) ** 2 + (P[:, 1] - yc) ** 2) < (ARCH_SCALE * r) ** 2)
+    under = col_b[side_face & (P[:, 1] < 0.35) & ~dark & ~light & ok_b]
+    under_col = np.median(under, axis=0) if len(under) else np.full(3, 0.8)   # 남는 바퀴 자리: 하부 색
     col_b[dark] = 0.03
-    col_b[light & ~dark] = 1.0
+    col_b[light & ~dark] = under_col
+    col_b[(~ok_b) & (P[:, 1] < 0.2) & ~dark & ~light] = 0.12   # 사진이 없는 차체 바닥: 어두운 하부 색 (흰 판 방지)
     out[body] = col_b
-    valid[body] = ok_b | dark | light
+    valid[body] = ok_b | dark | light | ((~ok_b) & (P[:, 1] < 0.2))
 
     fr = (v >= BODY_V) & (u < 0.25)
     rr = (v >= BODY_V) & (u >= 0.25) & (u < 0.5)
@@ -391,6 +442,8 @@ def build_car(args, report):
     rgb_r, msk_r = load_photo(args.rear, 0.14)
     if cfg["side_front"] == "right":
         rgb_s = rgb_s[:, ::-1].copy(); msk_s = msk_s[:, ::-1].copy()
+    msk_f = cut_below(msk_f, photo_table(msk_f, "front", kind, H))   # 앞 사진 바닥 그림자 제거
+    msk_r = cut_below(msk_r, photo_table(msk_r, "rear", kind, H))    # 뒤 사진 바닥 그림자 제거
 
     x0, y0, x1, y1 = bbox_of(msk_s)
     hpx = float(y1 - y0)
@@ -430,21 +483,29 @@ def build_car(args, report):
         erase.append((rear_table, cfg["radius"], cfg["radius"]))
 
     # 사진 정규화: 차체 밝기 95% 분위수를 1로 두고, 사진마다 따로 한다. 가장자리 3 px는 쓰지 않는다.
-    def norm_photo(rgb, msk):
+    def norm_photo(rgb, msk, trim):
+        """흰 차체(밝기 0.6 초과)의 중앙값을 WHITE_TARGET(sRGB 약 225)으로 맞춘다. 가장자리 trim px는 쓰지 않는다."""
         lum = rgb @ np.array([0.299, 0.587, 0.114])
-        ref = max(float(np.percentile(lum[msk], 95)), 0.5)
-        inner = ndi.binary_erosion(msk, structure=disk(EDGE_TRIM))
-        return np.clip(rgb / ref, 0, 1), inner, ref
+        white = msk & (lum > 0.6)
+        m = float(np.median(lum[white]))
+        inner = ndi.binary_erosion(msk, structure=disk(trim))
+        return np.clip(rgb * (WHITE_TARGET / max(m, 1e-3)), 0, 1), inner, m
 
-    rgb_s_n, msk_s_in, ref_s = norm_photo(rgb_s, msk_s)
-    rgb_f_n, msk_f_in, ref_f = norm_photo(rgb_f, msk_f)
-    rgb_r_n, msk_r_in, ref_r = norm_photo(rgb_r, msk_r)
+    # 옆 사진 윗부분 가장자리의 어두운 외곽선 픽셀은 샘플에서 뺀다 (지붕선 검은 점선 원인)
+    lum_s = rgb_s @ np.array([0.299, 0.587, 0.114])
+    band = msk_s & ~ndi.binary_erosion(msk_s, structure=disk(20))
+    upper = np.arange(msk_s.shape[0])[:, None] < (y0 + 25)
+    msk_s_samp = msk_s & ~(band & upper & (lum_s < 0.45))
+    rgb_s_n, msk_s_in, ref_s = norm_photo(rgb_s, msk_s_samp, SIDE_TRIM)
+    rgb_f_n, msk_f_in, ref_f = norm_photo(rgb_f, msk_f, EDGE_TRIM)
+    rgb_r_n, msk_r_in, ref_r = norm_photo(rgb_r, msk_r, EDGE_TRIM)
+    tf = photo_table(msk_f, "front", kind, H)
+    tr = photo_table(msk_r, "rear", kind, H)
     photos = {
         "side": (rgb_s_n, msk_s_in, y0, ground, amap),
-        "front": (rgb_f_n, msk_f_in, bbox_of(msk_f)),
-        "rear": (rgb_r_n, msk_r_in, bbox_of(msk_r)),
+        "front": (rgb_f_n, msk_f_in, np.asarray(tf["ys"], float), np.asarray(tf["rows"], float), tuple(tf["cols"])),
+        "rear": (rgb_r_n, msk_r_in, np.asarray(tr["ys"], float), np.asarray(tr["rows"], float), tuple(tr["cols"])),
     }
-    photos["front"] = (photos["front"][0], photos["front"][1], photos["front"][2])
     atlas = bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase)
     buf = io.BytesIO()
     Image.fromarray((atlas * 255 + 0.5).astype(np.uint8), "RGB").save(buf, format="JPEG", quality=92, subsampling=0)
