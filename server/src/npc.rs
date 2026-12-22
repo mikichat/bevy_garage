@@ -3,11 +3,12 @@ use std::time::Duration;
 
 use bevy::math::{Quat, Vec3};
 use bevy_garage_net::{
-    encode, Body, NpcCarState, NpcId, NpcPedState, PlayerState, ServerMessage, TICK_HZ,
-    NPC_MESSAGE_MAX_BYTES,
+    encode, Body, NpcCarState, NpcId, NpcPedState, ParkedCarState, PlayerState, ServerMessage,
+    RACE_CAR_KIND, TICK_HZ, VEHICLE_KINDS, NPC_MESSAGE_MAX_BYTES,
 };
 use bevy_garage_world::{
-    NpcCarPose, NpcPedPose, NpcSimBody, NpcSimPlayer, VehicleKind, CHUNK_SIZE, ENTER_RANGE,
+    NpcCarPose, NpcPedPose, NpcSimBody, NpcSimParkedCar, NpcSimPlayer, VehicleKind, CHUNK_SIZE,
+    ENTER_RANGE,
 };
 
 /// NPC를 보내는 수평 반경(m). 청크 하나(240 m)와 같게 잡는다.
@@ -157,6 +158,66 @@ pub fn car_body_distance(player_position: [f32; 3], pose: &NpcCarPose) -> f32 {
 /// 노린 차 중앙으로 플레이어 위치가 옮겨진 뒤에도 거리는 0이라 통과한다.
 pub fn hijack_in_range(player_position: [f32; 3], pose: &NpcCarPose) -> bool {
     car_body_distance(player_position, pose) <= ENTER_RANGE + HIJACK_MOVE_MARGIN_M
+}
+
+/// 프로토콜 yaw 단위(1/65536 바퀴 u16)를 라디안으로 되돌린다.
+pub fn yaw_from_units(units: u16) -> f32 {
+    (units as f32 / 65536.0) * std::f32::consts::TAU
+}
+
+fn parked_half_extents(kind: u8) -> (f32, f32) {
+    if kind < VEHICLE_KINDS {
+        let dims = kind_from_index(kind).dims();
+        (dims.width * 0.5, dims.half_length())
+    } else {
+        // CarSpec::default() of the race car: half width 1.0 m, half length 2.2 m.
+        (1.0, 2.2)
+    }
+}
+
+/// 플레이어 수평 위치와 주차 차체 사각형(차종·yaw) 사이의 최단 거리(m).
+pub fn parked_body_distance(player_position: [f32; 3], car: &ParkedCarState) -> f32 {
+    if !player_position.iter().all(|value| value.is_finite()) {
+        return f32::NAN;
+    }
+    let x = car.xz_cm[0] as f32 / 100.0;
+    let z = car.xz_cm[1] as f32 / 100.0;
+    let yaw = yaw_from_units(car.yaw);
+    let wx = player_position[0] - x;
+    let wz = player_position[2] - z;
+    let (sin, cos) = yaw.sin_cos();
+    // 세계 오프셋을 차 로컬(+Z 전방, +X 왼쪽)으로 되돌린다.
+    let local_x = wx * cos - wz * sin;
+    let local_z = wx * sin + wz * cos;
+    let (half_width, half_length) = parked_half_extents(car.kind);
+    let outside_x = (local_x.abs() - half_width).max(0.0);
+    let outside_z = (local_z.abs() - half_length).max(0.0);
+    (outside_x * outside_x + outside_z * outside_z).sqrt()
+}
+
+/// 플레이어가 이 주차 차에 탈 수 있는 거리인지. 탈취와 같은 차체 거리와
+/// 이동 여유(HIJACK_MOVE_MARGIN_M)를 허용한다.
+pub fn parked_enter_in_range(player_position: [f32; 3], car: &ParkedCarState) -> bool {
+    parked_body_distance(player_position, car) <= ENTER_RANGE + HIJACK_MOVE_MARGIN_M
+}
+
+/// 프로토콜 주차 차 상태를 NpcSim 장애물로 바꾼다.
+pub fn sim_parked_car(car: &ParkedCarState) -> NpcSimParkedCar {
+    let kind = if car.kind == RACE_CAR_KIND {
+        None
+    } else {
+        Some(kind_from_index(car.kind))
+    };
+    NpcSimParkedCar {
+        kind,
+        color_index: car.color as usize,
+        ground: Vec3::new(
+            car.xz_cm[0] as f32 / 100.0,
+            0.0,
+            car.xz_cm[1] as f32 / 100.0,
+        ),
+        yaw: yaw_from_units(car.yaw),
+    }
 }
 
 /// 프로토콜 Body를 NPC 시뮬레이션 몸체로 바꾼다.

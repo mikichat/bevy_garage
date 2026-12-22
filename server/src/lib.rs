@@ -6,15 +6,17 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use bevy::math::{Quat, Vec3};
 use bevy_garage_net::{
-    connection_config, decode, encode, Body, ClientMessage, NpcId, PlayerId, PlayerState,
-    ServerMessage, MAX_NAME_CHARS, NPC_HZ, PROTOCOL_ID, RELIABLE, TICK_HZ, UNRELIABLE,
-    VEHICLE_KINDS,
+    connection_config, decode, encode, Body, ClientMessage, NpcId, ParkedCarId, PlayerId,
+    PlayerState, ServerMessage, MAX_NAME_CHARS, NPC_HZ, PARKED_CAR_KINDS, PROTOCOL_ID,
+    RACE_CAR_KIND, RELIABLE, TICK_HZ, UNRELIABLE, VEHICLE_COLORS, VEHICLE_KINDS,
 };
 use bevy_garage_world::{NpcSim, NpcSimPlayer};
 use renet::{ClientId, RenetServer, ServerEvent};
 
 pub mod npc;
+pub mod parked;
 use renet_netcode::{NetcodeServerTransport, ServerAuthentication, ServerConfig as NetcodeConfig};
 
 pub const MAX_PLAYERS: usize = 64;
@@ -28,6 +30,9 @@ const WORLD_LIMIT_XZ: f32 = 1700.0;
 const WORLD_MIN_Y: f32 = -50.0;
 const WORLD_MAX_Y: f32 = 200.0;
 const QUAT_NORM_TOLERANCE: f32 = 0.05;
+/// A park request must be horizontally within this distance of the player's
+/// latest approved state, covering one state interval's driving plus latency.
+pub const PARK_CAR_MOVE_MARGIN_M: f32 = 12.0;
 
 pub struct ServerConfig {
     /// Port 0 picks a free port; read it back with `GameServer::local_addr`.
@@ -53,6 +58,7 @@ pub struct GameServer {
     activity: Vec<Activity>,
     npc_sim: NpcSim,
     npc_timer: f64,
+    parked: parked::ParkedStore,
 }
 
 struct Client {
@@ -100,6 +106,7 @@ impl GameServer {
             activity: Vec::new(),
             npc_sim: NpcSim::new(),
             npc_timer: 0.0,
+            parked: parked::ParkedStore::new(),
         })
     }
 
@@ -254,6 +261,23 @@ impl GameServer {
                     self.stage_state(client_id, seq, &state, &mut newest_state);
                 }
                 Some(ClientMessage::HijackNpc { id }) => self.handle_hijack(client_id, id),
+                Some(ClientMessage::ParkCar {
+                    request_id,
+                    kind,
+                    color,
+                    position,
+                    rotation,
+                }) => self.handle_park_car(
+                    client_id,
+                    request_id,
+                    kind,
+                    color,
+                    position,
+                    rotation,
+                ),
+                Some(ClientMessage::EnterParkedCar { id }) => {
+                    self.handle_enter_parked_car(client_id, id);
+                }
                 None => self.record_bad_message(client_id),
             }
         }
@@ -307,6 +331,10 @@ impl GameServer {
                 name: existing_name,
             });
             self.renet.send_message(client_id, RELIABLE, joined);
+        }
+
+        for message in parked::encode_parked_messages(&self.parked.states()) {
+            self.renet.send_message(client_id, RELIABLE, message);
         }
 
         let client = self.clients.get_mut(&client_id).expect("client exists");
@@ -464,6 +492,141 @@ impl GameServer {
         }
     }
 
+    /// Registers a car the sender left parked. Validation failures count toward
+    /// the client's bad-message budget and are answered with ParkCarRejected.
+    /// Capacity limits evict the oldest evictable cars (never one with a player
+    /// nearby) and broadcast ParkedCarRemoved before the new car is announced.
+    fn handle_park_car(
+        &mut self,
+        client_id: ClientId,
+        request_id: u32,
+        kind: u8,
+        color: u8,
+        position: [f32; 3],
+        rotation: [f32; 4],
+    ) {
+        let Some((owner, player_position)) = self
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.player.as_ref())
+            .and_then(|player| player.last_state.map(|state| (player.id, state.position)))
+        else {
+            self.record_bad_message(client_id);
+            self.send_reliable_to(client_id, ServerMessage::ParkCarRejected { request_id });
+            return;
+        };
+        let Some(pose) =
+            validate_parked_car(kind, color, position, rotation, player_position)
+        else {
+            self.record_bad_message(client_id);
+            self.send_reliable_to(client_id, ServerMessage::ParkCarRejected { request_id });
+            return;
+        };
+        let players = self.players_positions();
+        let Ok(insert) = self.parked.insert(owner, pose, &players) else {
+            self.send_reliable_to(client_id, ServerMessage::ParkCarRejected { request_id });
+            return;
+        };
+        for id in insert.evicted {
+            self.npc_sim.remove_parked_car(id);
+            self.broadcast_reliable(ServerMessage::ParkedCarRemoved { id });
+        }
+        self.npc_sim
+            .add_parked_car(insert.car.id, npc::sim_parked_car(&insert.car));
+        self.send_reliable_to(
+            client_id,
+            ServerMessage::ParkedCarRegistered {
+                request_id,
+                car: insert.car,
+            },
+        );
+        let added = encode(&ServerMessage::ParkedCarAdded { car: insert.car });
+        self.send_to_joined_except(client_id, RELIABLE.into(), added);
+    }
+
+    /// First valid enter request wins: the car leaves the parked list at once
+    /// and the requester gets the accepted result. Other joined clients get
+    /// ParkedCarRemoved. Every rejection leaves the player without a car so the
+    /// client returns it to the walking state.
+    fn handle_enter_parked_car(&mut self, client_id: ClientId, id: ParkedCarId) {
+        let Some(player_position) = self
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.player.as_ref())
+            .and_then(|player| player.last_state.map(|state| state.position))
+        else {
+            self.record_bad_message(client_id);
+            self.send_reliable_to(
+                client_id,
+                ServerMessage::ParkedCarEnterResult {
+                    id,
+                    accepted: false,
+                },
+            );
+            return;
+        };
+        let Some(car) = self.parked.get(id).map(|car| car.state) else {
+            self.record_bad_message(client_id);
+            self.send_reliable_to(
+                client_id,
+                ServerMessage::ParkedCarEnterResult {
+                    id,
+                    accepted: false,
+                },
+            );
+            return;
+        };
+        if !npc::parked_enter_in_range(player_position, &car) {
+            self.record_bad_message(client_id);
+            self.send_reliable_to(
+                client_id,
+                ServerMessage::ParkedCarEnterResult {
+                    id,
+                    accepted: false,
+                },
+            );
+            return;
+        }
+        self.parked.remove(id);
+        self.npc_sim.remove_parked_car(id);
+        self.send_reliable_to(
+            client_id,
+            ServerMessage::ParkedCarEnterResult {
+                id,
+                accepted: true,
+            },
+        );
+        let removed = encode(&ServerMessage::ParkedCarRemoved { id });
+        self.send_to_joined_except(client_id, RELIABLE.into(), removed);
+    }
+
+    fn players_positions(&self) -> Vec<[f32; 3]> {
+        self.clients
+            .values()
+            .filter_map(|client| {
+                let player = client.player.as_ref()?;
+                player.last_state.map(|state| state.position)
+            })
+            .collect()
+    }
+
+    fn send_reliable_to(&mut self, client_id: ClientId, message: ServerMessage) {
+        self.renet
+            .send_message(client_id, RELIABLE, encode(&message));
+    }
+
+    fn broadcast_reliable(&mut self, message: ServerMessage) {
+        let bytes = encode(&message);
+        let targets: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter_map(|(id, client)| client.player.is_some().then_some(*id))
+            .collect();
+        for target in targets {
+            self.renet.send_message(target, RELIABLE, bytes.clone());
+        }
+    }
+
     fn send_snapshot(&mut self) {
         let mut players: Vec<(PlayerId, PlayerState)> = self
             .clients
@@ -581,6 +744,56 @@ pub fn validate_and_normalize(state: &PlayerState) -> Option<PlayerState> {
         rotation: normalized_rotation,
         velocity,
         body: state.body,
+    })
+}
+
+/// Validates a client's ParkCar request: finite bounded position, unit-ish
+/// rotation, valid parked kind/color indices, and a position near the player's
+/// latest server state. Returns the quantized server pose.
+pub fn validate_parked_car(
+    kind: u8,
+    color: u8,
+    position: [f32; 3],
+    rotation: [f32; 4],
+    near_position: [f32; 3],
+) -> Option<parked::ParkedPose> {
+    if kind >= PARKED_CAR_KINDS || color >= VEHICLE_COLORS {
+        return None;
+    }
+    if !position.iter().all(|value| value.is_finite())
+        || !rotation.iter().all(|value| value.is_finite())
+        || !near_position.iter().all(|value| value.is_finite())
+    {
+        return None;
+    }
+    if position[0].abs() > WORLD_LIMIT_XZ
+        || position[2].abs() > WORLD_LIMIT_XZ
+        || !(WORLD_MIN_Y..=WORLD_MAX_Y).contains(&position[1])
+    {
+        return None;
+    }
+    let norm = rotation.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if (norm - 1.0).abs() > QUAT_NORM_TOLERANCE {
+        return None;
+    }
+    let rotation = Quat::from_xyzw(
+        rotation[0] / norm,
+        rotation[1] / norm,
+        rotation[2] / norm,
+        rotation[3] / norm,
+    );
+    let forward = rotation * Vec3::Z;
+    let yaw = forward.x.atan2(forward.z);
+    let dx = f64::from(position[0]) - f64::from(near_position[0]);
+    let dz = f64::from(position[2]) - f64::from(near_position[2]);
+    if (dx * dx + dz * dz).sqrt() > f64::from(PARK_CAR_MOVE_MARGIN_M) {
+        return None;
+    }
+    Some(parked::ParkedPose {
+        kind,
+        color: if kind == RACE_CAR_KIND { 0 } else { color },
+        xz_cm: [npc::quantize_cm(position[0]), npc::quantize_cm(position[2])],
+        yaw: npc::quantize_yaw(yaw),
     })
 }
 
@@ -1399,5 +1612,471 @@ mod tests {
                     client.messages.contains(&ServerMessage::NpcRemoved { id: shared.id })
                 })
         });
+    }
+
+    #[test]
+    fn parked_car_validation_rejects_bad_input_and_normalizes_pose() {
+        use bevy_garage_net::ParkedCarState;
+        let near = [0.0, 0.47, 0.0];
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let valid = validate_parked_car(1, 3, [5.0, 0.47, -2.0], identity, near)
+            .expect("valid parked car");
+        assert_eq!(valid.kind, 1);
+        assert_eq!(valid.color, 3);
+        assert_eq!(valid.xz_cm, [500, -200]);
+        assert_eq!(valid.yaw, 0);
+
+        let turned = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).to_array();
+        let pose = validate_parked_car(0, 0, [5.0, 0.47, 0.0], turned, near).unwrap();
+        assert_eq!(pose.yaw, 16384);
+
+        // Race car kind is valid and its color is normalized to 0.
+        let race = validate_parked_car(RACE_CAR_KIND, 5, [5.0, 0.47, 0.0], identity, near)
+            .expect("race car kind");
+        assert_eq!(race.kind, RACE_CAR_KIND);
+        assert_eq!(race.color, 0);
+
+        assert!(validate_parked_car(PARKED_CAR_KINDS, 0, [5.0, 0.47, 0.0], identity, near).is_none());
+        assert!(validate_parked_car(0, VEHICLE_COLORS, [5.0, 0.47, 0.0], identity, near).is_none());
+        assert!(validate_parked_car(0, 0, [f32::NAN, 0.47, 0.0], identity, near).is_none());
+        assert!(validate_parked_car(0, 0, [5.0, 0.47, f32::INFINITY], identity, near).is_none());
+        assert!(validate_parked_car(0, 0, [5.0, 0.47, 0.0], [f32::NAN, 0.0, 0.0, 1.0], near).is_none());
+        assert!(validate_parked_car(0, 0, [5.0, 0.47, 0.0], [0.0, 0.0, 0.0, 0.0], near).is_none());
+        assert!(validate_parked_car(0, 0, [13.0, 0.47, 0.0], identity, near).is_none());
+        assert!(validate_parked_car(0, 0, [11.9, 0.47, 0.0], identity, near).is_some());
+
+        let car = ParkedCarState {
+            id: 1,
+            kind: 0,
+            color: 0,
+            xz_cm: [500, 0],
+            yaw: 0,
+        };
+        assert!(npc::parked_enter_in_range([5.0, 0.9, 1.8], &car));
+        assert!(!npc::parked_enter_in_range([5.0, 0.9, 20.0], &car));
+        assert!(!npc::parked_enter_in_range([f32::NAN, 0.9, 1.8], &car));
+    }
+
+    #[test]
+    fn parked_car_registers_broadcasts_survives_disconnect_and_late_join_sees_it() {
+        use bevy_garage_net::ParkedCarState;
+
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 101), TestClient::new(addr, 202)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients.iter().all(|client| client.renet.is_connected())
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Alice".to_string() });
+        clients[1].send(RELIABLE, &ClientMessage::Hello { name: "Bob".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 2 && clients.iter().all(|client| client.welcome().is_some())
+        });
+
+        let state_a = state_at([10.0, 0.47, 10.0]);
+        let state_b = state_at([10.8, 0.9, 10.8]);
+        clients[0].send(
+            UNRELIABLE,
+            &ClientMessage::State {
+                seq: 1,
+                state: state_a,
+            },
+        );
+        clients[1].send(
+            UNRELIABLE,
+            &ClientMessage::State {
+                seq: 1,
+                state: state_b,
+            },
+        );
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .values()
+                .filter(|client| {
+                    client
+                        .player
+                        .as_ref()
+                        .and_then(|player| player.last_state)
+                        .is_some()
+                })
+                .count()
+                == 2
+        });
+
+        clients[0].send(
+            RELIABLE,
+            &ClientMessage::ParkCar {
+                request_id: 5,
+                kind: 1,
+                color: 3,
+                position: [10.0, 0.47, 10.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        );
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.parked.len() == 1
+                && clients[0].messages.iter().any(|message| {
+                    matches!(
+                        message,
+                        ServerMessage::ParkedCarRegistered {
+                            request_id: 5,
+                            ..
+                        }
+                    )
+                })
+                && clients[1]
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message, ServerMessage::ParkedCarAdded { .. }))
+        });
+        let car: ParkedCarState = clients[0]
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                ServerMessage::ParkedCarRegistered {
+                    request_id: 5,
+                    car,
+                } => Some(*car),
+                _ => None,
+            })
+            .expect("registered car");
+        assert_eq!(car.kind, 1);
+        assert_eq!(car.color, 3);
+        assert_eq!(car.xz_cm, [1000, 1000]);
+        assert_eq!(car.yaw, 0);
+        assert_eq!(
+            clients[1].messages.iter().filter(|message| matches!(message, ServerMessage::ParkedCarAdded { car: added } if *added == car)).count(),
+            1
+        );
+        assert!(clients[0]
+            .messages
+            .iter()
+            .all(|message| !matches!(message, ServerMessage::ParkedCarAdded { .. })));
+        assert!(server.npc_sim.has_parked_car(car.id));
+
+        // The owner disconnects; the parked car stays registered and simulated.
+        clients[0].flush();
+        clients[0].transport.disconnect();
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1
+                && clients[1].messages.contains(&ServerMessage::Left { id: 101 })
+        });
+        assert!(server.parked.get(car.id).is_some());
+        assert!(server.npc_sim.has_parked_car(car.id));
+        assert!(clients[1]
+            .messages
+            .iter()
+            .all(|message| !matches!(message, ServerMessage::ParkedCarRemoved { .. })));
+
+        // A late joiner receives the parked list and can enter the car.
+        clients.push(TestClient::new(addr, 303));
+        let newcomer = clients.len() - 1;
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[newcomer].renet.is_connected()
+        });
+        clients[newcomer].send(RELIABLE, &ClientMessage::Hello { name: "Cara".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 2
+                && clients[newcomer].welcome().is_some()
+                && clients[newcomer]
+                    .messages
+                    .iter()
+                    .any(|message| matches!(message, ServerMessage::ParkedCars { .. }))
+        });
+        let listed: Vec<ParkedCarState> = clients[newcomer]
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                ServerMessage::ParkedCars { cars } => Some(cars.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(listed, vec![car]);
+
+        clients[1].send(RELIABLE, &ClientMessage::EnterParkedCar { id: car.id });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.parked.get(car.id).is_none()
+                && !server.npc_sim.has_parked_car(car.id)
+                && clients[1].messages.iter().any(|message| {
+                    matches!(
+                        message,
+                        ServerMessage::ParkedCarEnterResult {
+                            id,
+                            accepted: true
+                        } if *id == car.id
+                    )
+                })
+                && clients[newcomer]
+                    .messages
+                    .contains(&ServerMessage::ParkedCarRemoved { id: car.id })
+        });
+        assert!(clients[1]
+            .messages
+            .iter()
+            .all(|message| !matches!(
+                message,
+                ServerMessage::ParkedCarEnterResult {
+                    accepted: false,
+                    ..
+                }
+            )));
+    }
+
+    #[test]
+    fn simultaneous_enter_accepts_exactly_one_and_rejects_the_other() {
+        use bevy_garage_net::ParkedCarState;
+
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 401), TestClient::new(addr, 402)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients.iter().all(|client| client.renet.is_connected())
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "One".to_string() });
+        clients[1].send(RELIABLE, &ClientMessage::Hello { name: "Two".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 2 && clients.iter().all(|client| client.welcome().is_some())
+        });
+        let near = state_at([20.8, 0.9, 20.8]);
+        for client in clients.iter_mut() {
+            client.send(
+                UNRELIABLE,
+                &ClientMessage::State {
+                    seq: 1,
+                    state: near,
+                },
+            );
+        }
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .values()
+                .all(|client| {
+                    client
+                        .player
+                        .as_ref()
+                        .is_some_and(|player| player.last_state.is_some())
+                })
+        });
+
+        clients[0].send(
+            RELIABLE,
+            &ClientMessage::ParkCar {
+                request_id: 1,
+                kind: 0,
+                color: 0,
+                position: [20.0, 0.47, 20.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        );
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.parked.len() == 1
+                && clients[0].messages.iter().any(|message| matches!(message, ServerMessage::ParkedCarRegistered { .. }))
+                && clients[1].messages.iter().any(|message| matches!(message, ServerMessage::ParkedCarAdded { .. }))
+        });
+        let car: ParkedCarState = server.parked.states()[0];
+        assert!(server.npc_sim.has_parked_car(car.id));
+
+        for client in clients.iter_mut() {
+            client.send(RELIABLE, &ClientMessage::EnterParkedCar { id: car.id });
+        }
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients.iter().all(|client| {
+                client.messages.iter().any(|message| {
+                    matches!(
+                        message,
+                        ServerMessage::ParkedCarEnterResult { id, .. } if *id == car.id
+                    )
+                })
+            })
+        });
+        let results: Vec<bool> = clients
+            .iter()
+            .filter_map(|client| {
+                client.messages.iter().find_map(|message| match message {
+                    ServerMessage::ParkedCarEnterResult { id, accepted } if *id == car.id => {
+                        Some(*accepted)
+                    }
+                    _ => None,
+                })
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results.iter().filter(|accepted| **accepted).count(), 1);
+        assert_eq!(results.iter().filter(|accepted| !**accepted).count(), 1);
+        assert!(server.parked.get(car.id).is_none());
+        assert!(!server.npc_sim.has_parked_car(car.id));
+        let removed_broadcasts: usize = clients
+            .iter()
+            .map(|client| {
+                client
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        matches!(message, ServerMessage::ParkedCarRemoved { id } if *id == car.id)
+                    })
+                    .count()
+            })
+            .sum();
+        assert_eq!(removed_broadcasts, 1);
+    }
+
+    #[test]
+    fn invalid_park_and_enter_requests_are_rejected_without_side_effects() {
+        use bevy_garage_net::ParkedCarState;
+
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 909)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[0].renet.is_connected()
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: "Mallory".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1 && clients[0].welcome().is_some()
+        });
+        clients[0].send(
+            UNRELIABLE,
+            &ClientMessage::State {
+                seq: 1,
+                state: state_at([0.0, 0.47, 0.0]),
+            },
+        );
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .get(&909)
+                .and_then(|client| client.player.as_ref())
+                .and_then(|player| player.last_state)
+                .is_some()
+        });
+
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let bad_requests = [
+            ClientMessage::ParkCar {
+                request_id: 1,
+                kind: 0,
+                color: 0,
+                position: [f32::NAN, 0.47, 0.0],
+                rotation: identity,
+            },
+            ClientMessage::ParkCar {
+                request_id: 2,
+                kind: PARKED_CAR_KINDS,
+                color: 0,
+                position: [1.0, 0.47, 0.0],
+                rotation: identity,
+            },
+            ClientMessage::ParkCar {
+                request_id: 3,
+                kind: 0,
+                color: VEHICLE_COLORS,
+                position: [1.0, 0.47, 0.0],
+                rotation: identity,
+            },
+            ClientMessage::ParkCar {
+                request_id: 4,
+                kind: 0,
+                color: 0,
+                position: [500.0, 0.47, 500.0],
+                rotation: identity,
+            },
+            ClientMessage::ParkCar {
+                request_id: 5,
+                kind: 0,
+                color: 0,
+                position: [1.0, 0.47, 0.0],
+                rotation: [f32::NAN, 0.0, 0.0, 1.0],
+            },
+        ];
+        for message in &bad_requests {
+            clients[0].send(RELIABLE, message);
+        }
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server
+                .clients
+                .get(&909)
+                .is_some_and(|client| client.bad_messages >= 5)
+                && clients[0]
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message, ServerMessage::ParkCarRejected { .. }))
+                    .count()
+                    == 5
+        });
+        assert!(server.parked.is_empty());
+        assert!(clients[0].messages.iter().all(|message| !matches!(
+            message,
+            ServerMessage::ParkedCarRegistered { .. } | ServerMessage::ParkedCarAdded { .. }
+        )));
+
+        // Park one valid car, then reject an enter from very far away.
+        clients[0].send(
+            RELIABLE,
+            &ClientMessage::ParkCar {
+                request_id: 6,
+                kind: 0,
+                color: 0,
+                position: [1.0, 0.47, 0.0],
+                rotation: identity,
+            },
+        );
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server.parked.len() == 1
+        });
+        let car: ParkedCarState = server.parked.states()[0];
+
+        server.tick(Duration::from_secs(1)).unwrap();
+        clients[0].pump(Duration::from_millis(2));
+        clients[0].send(
+            UNRELIABLE,
+            &ClientMessage::State {
+                seq: 2,
+                state: state_at([100.0, 0.47, 0.0]),
+            },
+        );
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, _| {
+            server
+                .clients
+                .get(&909)
+                .and_then(|client| client.player.as_ref())
+                .and_then(|player| player.last_state)
+                .is_some_and(|state| state.position[0] > 90.0)
+        });
+        clients[0].send(RELIABLE, &ClientMessage::EnterParkedCar { id: car.id });
+        clients[0].send(RELIABLE, &ClientMessage::EnterParkedCar { id: 999_999 });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients[0]
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(
+                        message,
+                        ServerMessage::ParkedCarEnterResult {
+                            accepted: false,
+                            ..
+                        }
+                    )
+                })
+                .count()
+                == 2
+        });
+        assert!(server.parked.get(car.id).is_some());
+        assert!(server.npc_sim.has_parked_car(car.id));
+        assert_eq!(server.player_count(), 1);
     }
 }

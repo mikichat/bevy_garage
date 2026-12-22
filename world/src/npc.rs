@@ -1,6 +1,6 @@
 // NPC 차·보행자를 서버에서 계산(NpcSim)하고 클라이언트에서 그대로 보여주기(퍼펫) 위한 공용 API
 use bevy::prelude::*;
-use bevy_garage_car::{Car, Player};
+use bevy_garage_car::{Car, CarSpec, Player};
 use bevy_rapier3d::prelude::{
     RapierConfiguration, RapierRigidBodyHandle, ReadRapierContext, SimulationToRenderTime,
     TimestepMode, Velocity,
@@ -245,6 +245,18 @@ pub enum NpcSimBody {
     Vehicle(VehicleKind),
 }
 
+/// A parked car left by a player, as an obstacle for server-side traffic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NpcSimParkedCar {
+    /// `None` is the default race car; otherwise one of `VehicleKind::ALL`.
+    pub kind: Option<VehicleKind>,
+    pub color_index: usize,
+    /// Ground point under the car center.
+    pub ground: Vec3,
+    /// Yaw around +Y; 0 faces +Z.
+    pub yaw: f32,
+}
+
 /// Headless NPC simulation for the server: the same traffic and pedestrian systems
 /// as single player, around any number of players, without a window or assets.
 pub struct NpcSim {
@@ -253,6 +265,7 @@ pub struct NpcSim {
     player_entities: HashMap<u64, (Entity, NpcSimBody)>,
     car_entities: HashMap<Entity, u32>,
     ped_entities: HashMap<Entity, u32>,
+    parked_entities: HashMap<u32, Entity>,
     car_poses: BTreeMap<u32, NpcCarPose>,
     ped_poses: BTreeMap<u32, NpcPedPose>,
 }
@@ -294,6 +307,7 @@ impl NpcSim {
             player_entities: HashMap::new(),
             car_entities: HashMap::new(),
             ped_entities: HashMap::new(),
+            parked_entities: HashMap::new(),
             car_poses: BTreeMap::new(),
             ped_poses: BTreeMap::new(),
         }
@@ -359,6 +373,43 @@ impl NpcSim {
 
     pub fn car(&self, id: u32) -> Option<NpcCarPose> {
         self.car_poses.get(&id).copied()
+    }
+
+    /// Adds or replaces a player's parked car as a stationary obstacle for
+    /// traffic: a `Car` entity without `NpcCar` or `Player`, so the same
+    /// obstacle corridor tests that stop traffic for physical player cars see it.
+    pub fn add_parked_car(&mut self, id: u32, parked: NpcSimParkedCar) {
+        self.remove_parked_car(id);
+        let center_y = match parked.kind {
+            Some(kind) => kind.dims().height * 0.5,
+            None => CarSpec::default().ground_offset(),
+        };
+        let transform = Transform::from_translation(parked.ground + Vec3::Y * center_y)
+            .with_rotation(Quat::from_rotation_y(parked.yaw));
+        let mut entity = self.app.world_mut().spawn((Car::default(), transform));
+        match parked.kind {
+            Some(kind) => {
+                entity.insert((kind, VehicleColor(parked.color_index)));
+            }
+            None => {
+                // Traffic uses CarSpec's half extents for the default race car.
+                entity.insert(CarSpec::default());
+            }
+        }
+        self.parked_entities.insert(id, entity.id());
+    }
+
+    /// Whether parked car obstacle `id` is currently registered.
+    pub fn has_parked_car(&self, id: u32) -> bool {
+        self.parked_entities.contains_key(&id)
+    }
+
+    /// Removes a parked car obstacle. False when it was not registered.
+    pub fn remove_parked_car(&mut self, id: u32) -> bool {
+        let Some(entity) = self.parked_entities.remove(&id) else {
+            return false;
+        };
+        self.app.world_mut().despawn(entity)
     }
 
     /// Removes a hijacked car. False when it no longer exists.
@@ -1047,6 +1098,105 @@ mod tests {
         assert!(
             (actual - expected).abs() < 1e-4,
             "clock {actual} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn npc_sim_stops_for_parked_car_and_clears_on_remove() {
+        let mut sim = NpcSim::new();
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let node = (GRID / 2) * GRID + GRID / 2;
+        let edge = graph.node_edges[node][0];
+        let from = graph.other(edge, node);
+        let axis = graph.edges[edge].axis;
+        // Green lasts SIGNAL_GREEN (8 s); the test runs about 6 s, so 6 s of green is enough.
+        let green_time = (0..2000)
+            .map(|i| i as f32 * 0.05)
+            .find(|&t| {
+                (0..120).all(|k| graph.signal(node, axis, t + k as f32 * 0.05) == Signal::Green)
+            })
+            .expect("green phase");
+        let kind = VehicleKind::Sedan;
+        let (start, end) = graph.lane(edge, from);
+        let dir = (end - start).normalize();
+        let yaw = dir.x.atan2(dir.z);
+        let progress = 20.0_f32;
+        let parked_progress = 50.0_f32;
+        let ground = start + dir * progress;
+        let parked_ground = start + dir * parked_progress;
+        sim.add_parked_car(
+            77,
+            NpcSimParkedCar {
+                kind: Some(kind),
+                color_index: 2,
+                ground: Vec3::new(parked_ground.x, 0.0, parked_ground.z),
+                yaw,
+            },
+        );
+        let parked_entity = sim.parked_entities[&77];
+        let parked_ref = sim.app.world().entity(parked_entity);
+        assert!(parked_ref.get::<Car>().is_some());
+        assert!(parked_ref.get::<VehicleKind>().is_some());
+        assert!(parked_ref.get::<Player>().is_none());
+        assert!(parked_ref.get::<NpcCar>().is_none());
+
+        let tf = Transform::from_translation(ground + Vec3::Y * (kind.dims().height * 0.5))
+            .with_rotation(Quat::from_rotation_y(yaw));
+        let test_car = sim
+            .app
+            .world_mut()
+            .spawn((
+                NpcCar {
+                    edge,
+                    from,
+                    progress,
+                    speed: 12.0,
+                    cruise: 12.0,
+                    next_edge: None,
+                    turn: None,
+                },
+                kind,
+                VehicleColor(0),
+                tf,
+            ))
+            .id();
+        let side = dir.cross(Vec3::Y);
+        let players = [(1u64, foot_player(ground + side * 30.0))];
+        let dt = 1.0 / 30.0;
+        let mut world_time = f64::from(green_time);
+        for _ in 0..180 {
+            sim.step(dt, world_time, &players);
+            world_time += f64::from(dt);
+        }
+        let (stopped_progress, stopped_speed) = {
+            let car = sim.app.world().entity(test_car).get::<NpcCar>().unwrap();
+            (car.progress, car.speed)
+        };
+        assert!(
+            stopped_progress > progress + 1.0,
+            "car should drive toward the parked car, got {stopped_progress}"
+        );
+        assert!(
+            stopped_progress + kind.dims().half_length()
+                <= parked_progress - kind.dims().half_length() + 1e-2,
+            "car overlapped the parked car: progress {stopped_progress}, parked {parked_progress}"
+        );
+        assert!(
+            stopped_speed < 0.05,
+            "car should stop behind the parked car, speed {stopped_speed}"
+        );
+
+        assert!(sim.remove_parked_car(77));
+        assert!(sim.app.world().get_entity(parked_entity).is_err());
+        assert!(!sim.remove_parked_car(77));
+        for _ in 0..45 {
+            sim.step(dt, world_time, &players);
+            world_time += f64::from(dt);
+        }
+        let after_progress = sim.app.world().entity(test_car).get::<NpcCar>().unwrap().progress;
+        assert!(
+            after_progress > stopped_progress + 0.1,
+            "car should move on after the parked car is removed: {after_progress} vs {stopped_progress}"
         );
     }
 
