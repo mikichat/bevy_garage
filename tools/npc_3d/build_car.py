@@ -1,19 +1,18 @@
-# 옆·앞·뒤 사진의 실루엣과 바퀴 위치로 차종별 단일 메시 차량 GLB를 만드는 빌더 (텍스처 1장, 재질 1개, 바퀴 노드 4개 이상)
+# 옆·앞·뒤 사진으로 차종별 단일 메시 차량 GLB를 만든다 (텍스처 1장, 재질 1개, 바퀴 노드는 표의 축만)
 """차량 빌더 (차종 6종: sedan, hatchback, suv, van, bus, truck).
 
 입력: 옆(side), 앞(front), 뒤(rear) 사진 (배경 회색, 또는 알파가 있는 컷아웃).
 방법:
-  1. 옆 사진에서 위 윤곽 top(z)과 아래 윤곽 bot(z)을, 앞 사진에서 높이별 반폭 w(y)를 뽑는다.
-     거울·안테나는 열림(opening)으로 지우고, 앞 사진 반폭은 좌우 평균을 쓴다.
-     옆 사진의 어두운 타이어 덩어리 두 개로 바퀴 중심·반지름을 찾는다.
-  2. z 방향 N개 단면마다 14점 고리를 만든다: 바닥, 문 하단, 벨트, 지붕 모서리, 지붕 중앙.
-     반폭 = w(y)를 평면 모서리(반지름 0.5 m)로 줄여 앞뒤 끝을 둥글게 만든다. 앞뒤 끝은 덮개로 막는다.
-  3. 텍스처 하나(1024): 텍셀마다 표면 위치와 법선을 구하고, 옆(z,y)·앞(x,y)·뒤(x,y) 사진을 정사영으로 읽는다.
-     가중치는 |nx|^4, max(nz,0)^4, max(-nz,0)^4이고 기운 유리면은 앞·뒤 사진을 우선한다.
-     거의 위를 보는 면은 흰 차체 색으로 채운다. 사진 색은 흰 차체가 1이 되게 정규화한다. 바퀴 자리는 검은 원이다.
-  4. 재질은 하나다. base_color는 텍스처 x baseColorFactor(도색 색)다. 흰 차체는 도색 색, 유리·타이어는 검게 남는다.
-  5. 바퀴는 노드 4개다. 텍스처는 옆 사진의 바퀴 원판을 잘라 쓰고 타이어는 검은 구석을 쓴다.
-     바퀴는 차체 벽보다 2.5 cm 바깥에 둔다.
+  1. 실루엣: 테두리 밝기를 배경으로 보고 배경과 차이가 큰 픽셀을 차로 본다. 열림으로 거울·안테나를 지운다.
+  2. 바퀴 축: 옆 사진에서 타이어 원(어두운 링)을 템플릿으로 찾아 앞축·뒤축 픽셀 열을 얻는다.
+     사진 축의 z 위치는 vehicle.rs 표의 축 위치로 구간별 선형 변환한다 (앞 범퍼, 앞축, 뒤축, 뒤 범퍼 네 점).
+     따라서 사진의 바퀴와 휠 아치가 노드 바퀴 위치에 온다. 트럭은 뒤축 사진 바퀴를 표의 뒤축 두 개의 가운데에 두고 지운다.
+  3. 폭 w(y): 앞 실루엣의 높이별 반폭. 문 하단~벨트(높이 0.35~1.0 m)는 최대 폭의 95% 이상, 하부는 90% 이상으로 둔다.
+     위로 갈수록 좁아지는 방향만 허용하고(아래로 갈수록 넓어지지 않음), 버스·트럭은 상자형이라 거의 일정하게 둔다.
+  4. z마다 14점 고리(바닥, 문 하단, 벨트, 지붕 모서리, 지붕 중앙)로 차체 메시를 만든다. 앞뒤 끝은 0.5 m 평면 모서리로 둥글린다.
+  5. 텍스처 하나(1024): 텍셀마다 위치·법선을 구하고 옆·앞·뒤 사진을 법선 가중치(|nx|^4, nz^4, -nz^4)로 섞는다.
+     사진마다 자기 차체 밝기 95% 분위수로 정규화해 앞·옆·뒤 밝기를 맞춘다. 사진 가장자리 3 px는 쓰지 않는다.
+  6. 재질은 car_paint 하나 (텍스처 x baseColorFactor). 바퀴 노드 4개 (트럭은 뒤축 2개 추가 = 6개), 바퀴 바깥 면은 차체 벽보다 2 cm 나온다.
 """
 import argparse
 import io
@@ -29,31 +28,31 @@ from scipy import ndimage as ndi
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
-from make_cutout import make_matte  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
-# side_front: 옆 사진에서 앞쪽이 있는 쪽 (left = 이미지 왼쪽).
+# side_front: 옆 사진에서 앞쪽이 있는 쪽. thr: 실루엣 밝기 차이 기준 (대비가 낮은 사진은 낮춘다).
 KINDS = {
-    "sedan": {"dims": (4.6, 1.8, 1.45), "front_z": 1.40, "rear_zs": (-1.45,), "radius": 0.33, "width": 0.22, "side_front": "left"},
-    "hatchback": {"dims": (3.9, 1.75, 1.5), "front_z": 1.15, "rear_zs": (-1.25,), "radius": 0.31, "width": 0.20, "side_front": "left"},
-    "suv": {"dims": (4.8, 1.95, 1.8), "front_z": 1.45, "rear_zs": (-1.48,), "radius": 0.39, "width": 0.24, "side_front": "left"},
-    "van": {"dims": (5.2, 2.0, 2.3), "front_z": 1.65, "rear_zs": (-1.70,), "radius": 0.40, "width": 0.24, "side_front": "right"},
-    "bus": {"dims": (11.5, 2.5, 3.2), "front_z": 3.60, "rear_zs": (-3.40,), "radius": 0.50, "width": 0.30, "side_front": "right"},
-    "truck": {"dims": (7.5, 2.4, 3.0), "front_z": 2.35, "rear_zs": (-1.35, -2.55), "radius": 0.48, "width": 0.30, "side_front": "left"},
+    "sedan": {"dims": (4.6, 1.8, 1.45), "front_z": 1.40, "rear_zs": (-1.45,), "radius": 0.33, "width": 0.22, "side_front": "left", "thr": 0.14},
+    "hatchback": {"dims": (3.9, 1.75, 1.5), "front_z": 1.15, "rear_zs": (-1.25,), "radius": 0.31, "width": 0.20, "side_front": "left", "thr": 0.06},
+    "suv": {"dims": (4.8, 1.95, 1.8), "front_z": 1.45, "rear_zs": (-1.48,), "radius": 0.39, "width": 0.24, "side_front": "left", "thr": 0.14},
+    "van": {"dims": (5.2, 2.0, 2.3), "front_z": 1.65, "rear_zs": (-1.70,), "radius": 0.40, "width": 0.24, "side_front": "right", "thr": 0.14},
+    "bus": {"dims": (11.5, 2.5, 3.2), "front_z": 3.60, "rear_zs": (-3.40,), "radius": 0.50, "width": 0.30, "side_front": "right", "thr": 0.14},
+    "truck": {"dims": (7.5, 2.4, 3.0), "front_z": 2.35, "rear_zs": (-1.35, -2.55), "radius": 0.48, "width": 0.30, "side_front": "left", "thr": 0.14},
 }
 
-N_ST = 56                                 # z 방향 단면 수
-LOOP = 14                                 # 단면 고리 점 수 (바닥 중앙 포함)
-S_LEVELS = (0.0, 0.3, 0.6, 0.85, 1.0)     # 바닥 -> 문 하단 -> 벨트 -> 지붕 모서리 (높이 비율)
-CORNER_R = 0.5                            # 평면 모서리 반지름 (m)
-SILL = 0.22                               # 차체 하단 높이 (m)
+N_ST = 56
+LOOP = 14
+S_LEVELS = (0.0, 0.3, 0.6, 0.85, 1.0)
+CORNER_R = 0.5
+SILL = 0.22
 ATLAS = 1024
-BODY_V = 0.75                             # 아틀라스 위쪽 0..0.75는 차체, 아래쪽은 앞·뒤 덮개
+BODY_V = 0.75
 WHEEL_TEX = 256
-WHEEL_HALF = 1.08                         # 바퀴 원판 자르기 반경 배수
-ARCH_SCALE = 1.08                         # 차체 바퀴 자리 검은 원 반경 배수
-WHEEL_GAP = 0.025                         # 차체 벽에서 바퀴 안쪽 면까지 거리 (m)
+WHEEL_HALF = 1.08
+ARCH_SCALE = 1.08
+WHEEL_OUT = 0.02            # 바퀴 바깥 면이 차체 벽보다 나오는 양 (m)
 PAINT_DEFAULT = (1.0, 1.0, 1.0)
+EDGE_TRIM = 3               # 사진 가장자리 제외 폭 (px)
 
 
 def disk(r):
@@ -62,7 +61,6 @@ def disk(r):
 
 
 def clean_mask(m, r=4):
-    """열림으로 안테나·거울 같은 얇은 돌출을 지우고, 가장 큰 덩어리만 남긴다."""
     m = ndi.binary_opening(m, structure=disk(r))
     lab, n = ndi.label(m)
     if n > 1:
@@ -71,23 +69,15 @@ def clean_mask(m, r=4):
     return ndi.binary_fill_holes(m)
 
 
-def load_silhouette(path, work_dir, tag, lumdist=False):
-    """사진과 차 실루엣 마스크를 돌려준다 (rgb 0..1, mask). 알파가 없으면 make_matte로 배경을 뺀다."""
+def load_photo(path, thr):
+    """사진(rgb 0..1)과 차 실루엣 마스크. 알파 컷아웃이면 알파를 쓰고, 아니면 테두리 밝기 대비로 가른다."""
     arr = np.asarray(Image.open(path).convert("RGBA"))
     rgb = arr[..., :3].astype(np.float64) / 255.0
     if arr[..., 3].min() < 128:
-        m = arr[..., 3] > 127
-    else:
-        lum = rgb @ np.array([0.299, 0.587, 0.114])
-        if lumdist:
-            # 앞 사진: 테두리 밝기(배경)와 차이가 큰 픽셀을 차로 본다 (흰 차체와 어두운 유리·타이어 모두 잡힌다)
-            bg = float(np.median(np.concatenate([lum[:24].ravel(), lum[-24:].ravel()])))
-            m = np.abs(lum - bg) > 0.14
-            m = ndi.binary_closing(m, structure=disk(6))
-        else:
-            out = os.path.join(work_dir, f"{tag}_matte.png")
-            make_matte(path, out)
-            m = np.asarray(Image.open(out).convert("RGBA"))[..., 3] > 127
+        return rgb, clean_mask(arr[..., 3] > 127)
+    lum = rgb @ np.array([0.299, 0.587, 0.114])
+    bg = float(np.median(np.concatenate([lum[:24].ravel(), lum[-24:].ravel()])))
+    m = ndi.binary_closing(np.abs(lum - bg) > thr, structure=disk(6))
     return rgb, clean_mask(m)
 
 
@@ -96,69 +86,64 @@ def bbox_of(mask):
     return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
 
 
-def find_wheels(rgb, mask, cfg, L, H):
-    """바퀴 축 목록 (중심 x, 중심 y, 반지름 px)과 방법.
+def ring_offsets(r, width_frac=0.3):
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    d = np.sqrt(xx * xx + yy * yy)
+    ring = (d <= r) & (d >= r * (1 - width_frac))
+    return np.stack(np.where(ring), axis=1) - r
 
-    사진: 차 아랫부분의 어두운 픽셀 열 분포에서 두 봉우리를 찾아 앞·뒤 바퀴 중심 x로 쓴다 (2축 차만).
-    실패하면 vehicle.rs 표의 축 위치를 bbox에 비례해 놓는다 (method = table).
-    반지름은 표 값을 쓴다. 바닥은 bbox 아랫변이다."""
+
+def detect_axles(rgb, mask, cfg, H):
+    """옆 사진에서 타이어 링 템플릿으로 앞·뒤 축 두 개를 찾는다. 반환: ([x 픽셀], 반지름 px, 점수)."""
     x0, y0, x1, y1 = bbox_of(mask)
-    hpx = float(y1 - y0)
-    r_px = cfg["radius"] / H * hpx
-    zs_axle = [cfg["front_z"]] + list(cfg["rear_zs"])
-    if len(zs_axle) == 2:
-        lum = rgb @ np.array([0.299, 0.587, 0.114])
-        band = int(y0 + 0.78 * hpx)
-        prof = ndi.gaussian_filter1d(((lum < 0.25) & mask)[band:y1 + 1].sum(0).astype(float), 6)
-        peaks = []
-        for c in np.argsort(-prof):
-            if all(abs(c - q) > 0.2 * (x1 - x0) for q in peaks):
-                peaks.append(int(c))
-            if len(peaks) == 2:
-                break
+    lum = rgb @ np.array([0.299, 0.587, 0.114])
+    dark = ((lum < 0.30) & mask).astype(float)
+    r0 = cfg["radius"] / H * (y1 - y0)
+    best = None
+    for f in np.linspace(0.85, 1.15, 13):
+        r = int(round(r0 * f))
+        off = ring_offsets(r)
+        cy = int(round(y1 - r))
+        xs = np.arange(x0 - r, x1 + r)
+        score = np.zeros(len(xs))
+        for dy, dx in off:
+            yy = cy + dy
+            if yy < 0 or yy >= dark.shape[0]:
+                continue
+            cols = xs + dx
+            ok = (cols >= 0) & (cols < dark.shape[1])
+            s = np.zeros(len(xs))
+            s[ok] = dark[yy, cols[ok]]
+            score += s
+        score /= len(off)
+        if best is None or score.max() > best[0]:
+            best = (float(score.max()), r, xs, score)
+    sc, r, xs, score = best
+    peaks = []
+    for i in np.argsort(-score):
+        if all(abs(xs[i] - p) > 0.25 * (x1 - x0) for p in peaks):
+            peaks.append(int(xs[i]))
         if len(peaks) == 2:
-            peaks.sort()
-            zs_photo = [L / 2 - (q - x0) / (x1 - x0) * L for q in peaks]
-            if all(abs(zp - zt) < 0.3 for zp, zt in zip(zs_photo, zs_axle)):
-                return [(float(q), float(y1 - r_px), float(r_px)) for q in peaks], "profile"
-    out = []
-    for z in zs_axle:
-        cx = x0 + (L / 2 - z) / L * (x1 - x0)
-        out.append((float(cx), float(y1 - r_px), float(r_px)))
-    return out, "table"
+            break
+    return sorted(peaks), r, sc
 
 
-def side_profiles(mask, wheels, L, H):
-    """옆 실루엣의 top(z), bot(z) (m). 반환: z 오름차순 배열과 축척 정보."""
-    x0, y0, x1, y1 = bbox_of(mask)
-    ground = float(np.mean([cy + r for _, cy, r in wheels]))
-    hpx = ground - y0
-    cols = np.arange(x0, x1 + 1)
-    top_row = np.full(len(cols), np.nan)
-    bot_row = np.full(len(cols), np.nan)
-    for i, c in enumerate(cols):
-        rows = np.where(mask[:, c])[0]
-        if len(rows):
-            top_row[i] = rows.min()
-            bot_row[i] = rows.max()
-    on_wheel = np.zeros(len(cols), dtype=bool)
-    for cx, _, r in wheels:
-        on_wheel |= np.abs(cols - cx) < 1.15 * r
-    bot_row[on_wheel] = np.nan
-    top_row = np.interp(cols, cols[~np.isnan(top_row)], top_row[~np.isnan(top_row)])
-    bot_row = np.interp(cols, cols[~np.isnan(bot_row)], bot_row[~np.isnan(bot_row)])
-    top_row = ndi.gaussian_filter1d(top_row, 3.0, mode="nearest")
-    bot_row = ndi.gaussian_filter1d(bot_row, 3.0, mode="nearest")
-    top_m = (ground - top_row) / hpx * H
-    bot_m = np.clip((ground - bot_row) / hpx * H, SILL * 0.6, None)
-    z_of_col = L / 2 - (cols - x0) / (x1 - x0) * L
-    o = np.argsort(z_of_col)
-    return z_of_col[o], top_m[o], bot_m[o], {"ground_px": ground, "top_px": float(y0), "hpx": hpx,
-                                             "bbox": (x0, y0, x1, y1)}
+class AxleMap:
+    """사진 열 <-> 모델 z 구간별 선형 변환. 앞 범퍼, 앞축, 뒤축, 뒤 범퍼 네 점을 표 위치에 맞춘다."""
+
+    def __init__(self, x0, x1, xf, xr, L, front_z, rear_z):
+        self.cols = np.array([x0, xf, xr, x1], dtype=float)
+        self.zs = np.array([L / 2, front_z, rear_z, -L / 2], dtype=float)
+
+    def z_of_col(self, c):
+        return np.interp(c, self.cols, self.zs)
+
+    def col_of_z(self, z):
+        return np.interp(z, self.zs[::-1], self.cols[::-1])
 
 
-def front_profile(mask, W, H):
-    """앞 실루엣의 높이별 반폭 w(y) (m). 좌우 평균, y 오름차순. 반환: (y, w, bbox)."""
+def front_width(mask, W, H, kind):
+    """앞 실루엣의 높이별 반폭 w(y) (m). 좌우 평균, 아래로 갈수록 넓어지지 않게 하고, 문 하단~벨트는 95% 이상."""
     x0, y0, x1, y1 = bbox_of(mask)
     rows = np.arange(y0, y1 + 1)
     cc = (x0 + x1) / 2.0
@@ -169,15 +154,51 @@ def front_profile(mask, W, H):
             half[i] = ((xs.max() - cc) + (cc - xs.min())) / 2.0
     good = ~np.isnan(half)
     half = np.interp(np.arange(len(rows)), np.where(good)[0], half[good])
-    half_m = half * (W / (x1 - x0 + 1))
+    hm = half * (W / (x1 - x0 + 1))
     y_m = (y1 - rows) / (y1 - y0) * H
     o = np.argsort(y_m)
-    ys, hs = y_m[o], ndi.gaussian_filter1d(half_m[o], 6.0, mode="nearest")
-    return ys, hs, (x0, y0, x1, y1)
+    ys, hs = y_m[o], ndi.gaussian_filter1d(hm[o], 6.0, mode="nearest")
+    wmax = float(hs.max())
+    floor = np.where(ys < 0.35, 0.90 * wmax, np.where(ys <= 1.0, 0.95 * wmax, 0.0))
+    hs = np.maximum(hs, floor)
+    if kind in ("bus", "truck"):
+        hs = np.full_like(hs, 0.97 * wmax)           # 상자형: 거의 일정한 폭
+    hs = np.minimum(hs, wmax)
+    low = ys <= 1.0                                  # 벨트 아래: 아래로 갈수록 넓어지지 않음 (지붕 쪽은 그대로)
+    hs[low] = np.minimum.accumulate(hs[low][::-1])[::-1]
+    return ys, hs
+
+
+def side_profile(mask, amap, H, ground_px, top_px, hpx, wheel_cols, wheel_r_px):
+    """옆 실루엣의 top(z), bot(z) (m). z 오름차순."""
+    x0, y0, x1, y1 = bbox_of(mask)
+    cols = np.arange(x0, x1 + 1)
+    top_row = np.full(len(cols), np.nan)
+    bot_row = np.full(len(cols), np.nan)
+    for i, c in enumerate(cols):
+        rows = np.where(mask[:, c])[0]
+        if len(rows):
+            top_row[i] = rows.min()
+            bot_row[i] = rows.max()
+    on_wheel = np.zeros(len(cols), dtype=bool)
+    for wc in wheel_cols:
+        on_wheel |= np.abs(cols - wc) < 1.15 * wheel_r_px
+    bot_row[on_wheel] = np.nan
+    ok_t = ~np.isnan(top_row)
+    ok_b = ~np.isnan(bot_row)
+    top_row = np.interp(cols, cols[ok_t], top_row[ok_t])
+    bot_row = np.interp(cols, cols[ok_b], bot_row[ok_b])
+    top_row = ndi.gaussian_filter1d(top_row, 3.0, mode="nearest")
+    bot_row = ndi.gaussian_filter1d(bot_row, 3.0, mode="nearest")
+    H_m = lambda r: (ground_px - r) / hpx * H
+    top_m = H_m(top_row)
+    bot_m = np.clip(H_m(bot_row), SILL * 0.6, None)
+    z = amap.z_of_col(cols)
+    o = np.argsort(z)
+    return z[o], top_m[o], bot_m[o]
 
 
 def halfwidth(hh, z, wfun, L):
-    """높이 hh, 위치 z의 반폭. 앞뒤 끝 CORNER_R 구간은 평면 모서리 원호로 줄인다."""
     w = float(wfun(hh))
     d = abs(z) - (L / 2 - CORNER_R)
     if d <= 0:
@@ -187,7 +208,6 @@ def halfwidth(hh, z, wfun, L):
 
 
 def build_rings(zs, tops, bots, wfun, L):
-    """(N, 14, 3) 단면 고리. 순서: 오른쪽 바닥->지붕 모서리, 지붕 안쪽 3점, 왼쪽 모서리->바닥 위 한 점, 바닥 중앙."""
     rings = np.zeros((len(zs), LOOP, 3))
     for i, (z, top, bot) in enumerate(zip(zs, tops, bots)):
         hs = bot + (top - bot) * np.asarray(S_LEVELS)
@@ -204,12 +224,10 @@ def build_rings(zs, tops, bots, wfun, L):
 
 
 def grid_with_seam(rings):
-    """고리 14점 뒤에 첫 점을 복제해 (N, 15, 3) 격자로 만든다 (UV 이음매용)."""
     return np.concatenate([rings, rings[:, :1, :]], axis=1)
 
 
 def grid_normals(grid, center):
-    """격자 정점 법선 (바깥 방향). 인접 사각형의 면 법선을 더한다."""
     a = grid[:-1, :-1]; b = grid[:-1, 1:]; c = grid[1:, 1:]; d = grid[1:, :-1]
     n1 = np.cross(b - a, c - a)
     n2 = np.cross(c - a, d - a)
@@ -227,20 +245,18 @@ def grid_normals(grid, center):
 
 
 def sample_channels(img, rows, cols):
-    """(H, W, C) 이미지를 (rows, cols) 좌표에서 쌍선형 보간한다."""
     return np.stack([ndi.map_coordinates(img[..., c], [rows, cols], order=1, mode="nearest")
                      for c in range(img.shape[-1])], axis=-1)
 
 
 def shade(P, Nn, photos, L, W, H, cap=False):
-    """표면 위치와 법선에서 사진 색을 가중 평균한다. 반환: (색 N x 3, 유효 여부 N)."""
     x, y, z = P[:, 0], P[:, 1], P[:, 2]
     nx, ny, nz = Nn[:, 0], Nn[:, 1], Nn[:, 2]
     ws = np.abs(nx) ** 4
     wf = np.maximum(nz, 0) ** 4
     wr = np.maximum(-nz, 0) ** 4
     wt = np.maximum(ny, 0) ** 4 * (1 - np.clip(4 * np.abs(nz), 0, 1))
-    tilt = (np.abs(nz) > 0.25) & (ny > 0.15)          # 기운 유리면: 앞·뒤 사진 우선
+    tilt = (np.abs(nz) > 0.25) & (ny > 0.15)
     wf = np.where(tilt & (nz > 0), wf * 4, wf)
     wr = np.where(tilt & (nz < 0), wr * 4, wr)
     ws = np.where(tilt, ws * 0.2, ws)
@@ -249,8 +265,8 @@ def shade(P, Nn, photos, L, W, H, cap=False):
         ws = np.zeros_like(ws); wt = np.zeros_like(wt)
         wf = (nz > 0).astype(float); wr = (nz < 0).astype(float)
 
-    rgb_s, msk_s, (sx0, sy0, sx1, sy1), s_top, s_gnd = photos["side"]
-    cols_s = sx0 + np.clip((L / 2 - z) / L, 0, 1) * (sx1 - sx0)
+    rgb_s, msk_s, s_top, s_gnd, amap = photos["side"]
+    cols_s = np.clip(amap.col_of_z(z), 0, rgb_s.shape[1] - 1)
     rows_s = s_top + np.clip(1 - y / H, 0, 1) * (s_gnd - s_top)
     cs = sample_channels(rgb_s, rows_s, cols_s)
     ws = ws * ndi.map_coordinates(msk_s.astype(float), [rows_s, cols_s], order=0, mode="nearest")
@@ -273,8 +289,7 @@ def shade(P, Nn, photos, L, W, H, cap=False):
     return col, tot > 1e-4
 
 
-def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, ref):
-    """1024 아틀라스. 위쪽(v<BODY_V)은 차체 격자를 보간해 텍셀마다 위치·법선을 얻고, 아래쪽은 앞·뒤 덮개다."""
+def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
     S = ATLAS
     px, py = np.meshgrid(np.arange(S), np.arange(S))
     u = (px + 0.5) / S
@@ -297,12 +312,17 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, ref):
     Nb = bil(nrm)
     Nb = Nb / np.maximum(np.linalg.norm(Nb, axis=1, keepdims=True), 1e-9)
     col_b, ok_b = shade(P, Nb, photos, L, W, H)
-    hit = np.zeros(len(P), dtype=bool)
-    for zc, yc, r in arch:
-        hit |= (np.abs(Nb[:, 0]) > 0.4) & (((P[:, 2] - zc) ** 2 + (P[:, 1] - yc) ** 2) < (ARCH_SCALE * r) ** 2)
-    col_b[hit] = 0.03
+    side_face = np.abs(Nb[:, 0]) > 0.4
+    dark = np.zeros(len(P), dtype=bool)
+    light = np.zeros(len(P), dtype=bool)
+    for zc, yc, r in arch:                      # 표의 축: 검은 바퀴 자리
+        dark |= side_face & (((P[:, 2] - zc) ** 2 + (P[:, 1] - yc) ** 2) < (ARCH_SCALE * r) ** 2)
+    for zc, yc, r in erase:                     # 표에 없는 축: 차체 색으로 지운다
+        light |= side_face & (((P[:, 2] - zc) ** 2 + (P[:, 1] - yc) ** 2) < (ARCH_SCALE * r) ** 2)
+    col_b[dark] = 0.03
+    col_b[light & ~dark] = 1.0
     out[body] = col_b
-    valid[body] = ok_b | hit
+    valid[body] = ok_b | dark | light
 
     fr = (v >= BODY_V) & (u < 0.25)
     rr = (v >= BODY_V) & (u >= 0.25) & (u < 0.5)
@@ -318,11 +338,10 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, ref):
     if (~valid).any() and valid.any():
         ind = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
         out = out[ind[0], ind[1]]
-    return np.clip(out / ref, 0.0, 1.0)
+    return np.clip(out, 0.0, 1.0)
 
 
 def wheel_prims(glb, radius, width, material):
-    """바퀴 메시 두 개(왼쪽용·오른쪽용). 트레드는 검은 구석을 쓰고, 양면은 원판 텍스처를 쓴다."""
     seg = 24
     ang = np.linspace(0, 2 * math.pi, seg + 1)
     hw = width / 2
@@ -349,15 +368,15 @@ def wheel_prims(glb, radius, width, material):
                 t = (c, pt(sx, a0), pt(sx, a1))
                 tris.append(t); uvs.append([disc_uv(p) for p in t])
         tri = np.asarray(tris, dtype=np.float64)
-        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        flip = np.einsum("ij,ij->i", n, tri.mean(1)) < 0          # 중심 밖으로 향하게
-        tri[flip] = tri[flip][:, [0, 2, 1]]
         uv = np.asarray(uvs, dtype=np.float64)
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        flip = np.einsum("ij,ij->i", n, tri.mean(1)) < 0
+        tri[flip] = tri[flip][:, [0, 2, 1]]
         uv[flip] = uv[flip][:, [0, 2, 1]]
-        prims[name] = make_primitive(glb, tri.reshape(-1, 3), np.repeat(
-            np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), 3, axis=0) / np.maximum(np.repeat(
-            np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1), 3)[:, None], 1e-12),
-            uv.reshape(-1, 2), np.arange(len(tri) * 3), material)
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+        prims[name] = make_primitive(glb, tri.reshape(-1, 3), np.repeat(n, 3, axis=0),
+                                     uv.reshape(-1, 2), np.arange(len(tri) * 3), material)
     return prims
 
 
@@ -367,15 +386,31 @@ def build_car(args, report):
     L, W, H = cfg["dims"]
     os.makedirs(args.work_dir, exist_ok=True)
 
-    rgb_s, msk_s = load_silhouette(args.side, args.work_dir, "side")
-    rgb_f, msk_f = load_silhouette(args.front, args.work_dir, "front", lumdist=True)
-    rgb_r, msk_r = load_silhouette(args.rear, args.work_dir, "rear")
-    if cfg["side_front"] == "right":                       # 앞이 오른쪽에 있으면 좌우를 뒤집어 앞을 왼쪽으로 맞춘다
+    rgb_s, msk_s = load_photo(args.side, cfg["thr"])
+    rgb_f, msk_f = load_photo(args.front, 0.14)
+    rgb_r, msk_r = load_photo(args.rear, 0.14)
+    if cfg["side_front"] == "right":
         rgb_s = rgb_s[:, ::-1].copy(); msk_s = msk_s[:, ::-1].copy()
-    wheels, wheel_method = find_wheels(rgb_s, msk_s, cfg, L, H)  # x 오름차순 = 왼쪽(앞) 먼저
 
-    zc, top_m, bot_m, sp = side_profiles(msk_s, wheels, L, H)
-    yf, hf, fbox = front_profile(msk_f, W, H)
+    x0, y0, x1, y1 = bbox_of(msk_s)
+    hpx = float(y1 - y0)
+    ground = float(y1)
+
+    # 바퀴 축: 사진 검출 -> 표 위치로 매핑 (점수가 낮으면 표 위치를 bbox에 비례 배치)
+    peaks, r_det, score = detect_axles(rgb_s, msk_s, cfg, H)
+    rear_table = float(np.mean(cfg["rear_zs"]))
+    if score >= 0.6 and len(peaks) == 2:
+        xf, xr = peaks
+        method = "photo"
+    else:
+        xf = x0 + (L / 2 - cfg["front_z"]) / L * (x1 - x0)
+        xr = x0 + (L / 2 - cfg["rear_zs"][0]) / L * (x1 - x0)
+        method = "table"
+    amap = AxleMap(x0, x1, xf, xr, L, cfg["front_z"], rear_table if kind == "truck" else cfg["rear_zs"][0])
+    r_px = cfg["radius"] / H * hpx
+
+    zc, top_m, bot_m = side_profile(msk_s, amap, H, ground, y0, hpx, [xf, xr], r_px)
+    yf, hf = front_width(msk_f, W, H, kind)
     wfun = lambda hh: np.interp(hh, yf, hf)
 
     zs = np.linspace(L / 2, -L / 2, N_ST)
@@ -387,36 +422,39 @@ def build_car(args, report):
     center = np.array([0.0, 0.6, 0.0])
     nrm = grid_normals(grid, center)
 
-    # 바퀴 축과 반지름 (사진 기준), 바퀴 자리 검은 원
-    x0s, _, x1s, _ = sp["bbox"]
-    axles = []
-    for cx, cy, r_px in wheels:
-        z_w = L / 2 - (cx - x0s) / (x1s - x0s) * L
-        r_m = r_px / sp["hpx"] * H
-        axles.append({"z": float(z_w), "radius": float(r_m)})
-    arch = [(a["z"], a["radius"], a["radius"]) for a in axles]
-    radius = float(np.mean([a["radius"] for a in axles]))
+    # 표의 축(검은 자리), 표에 없는 사진 축(지움)
+    table_axles = [cfg["front_z"]] + list(cfg["rear_zs"])
+    arch = [(z, cfg["radius"], cfg["radius"]) for z in table_axles]
+    erase = []
+    if kind == "truck":
+        erase.append((rear_table, cfg["radius"], cfg["radius"]))
 
-    # 사진 정보 묶음과 색 기준 (차체 흰색 95% 분위수를 1로 둔다)
-    lum_s = rgb_s @ np.array([0.299, 0.587, 0.114])
-    ref = max(float(np.percentile(lum_s[msk_s], 95)), 0.5)
-    xs_f = bbox_of(msk_f); xs_r = bbox_of(msk_r)
+    # 사진 정규화: 차체 밝기 95% 분위수를 1로 두고, 사진마다 따로 한다. 가장자리 3 px는 쓰지 않는다.
+    def norm_photo(rgb, msk):
+        lum = rgb @ np.array([0.299, 0.587, 0.114])
+        ref = max(float(np.percentile(lum[msk], 95)), 0.5)
+        inner = ndi.binary_erosion(msk, structure=disk(EDGE_TRIM))
+        return np.clip(rgb / ref, 0, 1), inner, ref
+
+    rgb_s_n, msk_s_in, ref_s = norm_photo(rgb_s, msk_s)
+    rgb_f_n, msk_f_in, ref_f = norm_photo(rgb_f, msk_f)
+    rgb_r_n, msk_r_in, ref_r = norm_photo(rgb_r, msk_r)
     photos = {
-        "side": (rgb_s, msk_s, sp["bbox"], sp["top_px"], sp["ground_px"]),
-        "front": (rgb_f, msk_f, fbox),
-        "rear": (rgb_r, msk_r, xs_r),
+        "side": (rgb_s_n, msk_s_in, y0, ground, amap),
+        "front": (rgb_f_n, msk_f_in, bbox_of(msk_f)),
+        "rear": (rgb_r_n, msk_r_in, bbox_of(msk_r)),
     }
-    atlas = bake_atlas(grid, nrm, zs, L, W, H, photos, arch, ref)
+    photos["front"] = (photos["front"][0], photos["front"][1], photos["front"][2])
+    atlas = bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase)
     buf = io.BytesIO()
     Image.fromarray((atlas * 255 + 0.5).astype(np.uint8), "RGB").save(buf, format="JPEG", quality=92, subsampling=0)
     atlas_jpeg = buf.getvalue()
 
-    # 바퀴 원판 (앞 바퀴 사진을 잘라 씀, 타이어 구석은 검게)
-    cxs, cys, rpx = wheels[0]
-    half = WHEEL_HALF * rpx
+    # 바퀴 원판: 앞축 사진 자리에서 자른다 (반지름은 표 값 비율)
+    half = WHEEL_HALF * r_px
     gx = np.linspace(-half, half, WHEEL_TEX)
     GX, GY = np.meshgrid(gx, gx)
-    disc = np.clip(sample_channels(rgb_s, cys + GY, cxs + GX) / ref, 0, 1)
+    disc = np.clip(sample_channels(rgb_s_n, (ground - r_px) + GY, xf + GX), 0, 1)
     disc[-12:, -12:] = 0.0
     dbuf = io.BytesIO()
     Image.fromarray((disc * 255 + 0.5).astype(np.uint8), "RGB").save(dbuf, format="JPEG", quality=92)
@@ -442,14 +480,13 @@ def build_car(args, report):
                                  "metallicFactor": 0.0, "roughnessFactor": 0.8},
     })
 
-    # 몸체 메시: 격자(N x 15) + 앞뒤 덮개(평면 UV). 정점은 격자 순서대로 쌓는다.
     nst = N_ST
     verts = [grid.reshape(-1, 3)]
     norms = [nrm.reshape(-1, 3)]
-    uv_list = []
     ii, jj = np.meshgrid(np.arange(nst), np.arange(LOOP + 1), indexing="ij")
-    uv_list.append(np.stack([ii / (nst - 1), BODY_V * jj / LOOP], axis=-1).reshape(-1, 2))
+    uv_grid = np.stack([ii / (nst - 1), BODY_V * jj / LOOP], axis=-1).reshape(-1, 2)
     idx = []
+
     def gid(i, j):
         return i * (LOOP + 1) + j
     for i in range(nst - 1):
@@ -459,8 +496,7 @@ def build_car(args, report):
     base = nst * (LOOP + 1)
     cap_verts, cap_norms, cap_uvs, cap_idx = [], [], [], []
     for i, sgn in ((0, 1.0), (nst - 1, -1.0)):
-        zfix = zs[i]
-        ctr = np.array([0.0, float(grid[i, :LOOP, 1].mean()), zfix])
+        ctr = np.array([0.0, float(grid[i, :LOOP, 1].mean()), zs[i]])
         nvec = np.array([0.0, 0.0, sgn])
 
         def capuv(p):
@@ -473,37 +509,33 @@ def build_car(args, report):
             cap_verts.append(p); cap_norms.append(nvec); cap_uvs.append(capuv(p))
         for j in range(LOOP):
             a, b = start + 1 + j, start + 1 + (j + 1) % LOOP
-            tri = (start, b, a) if sgn > 0 else (start, a, b)
-            cap_idx += list(tri)
+            cap_idx += [start, b, a] if sgn > 0 else [start, a, b]
     all_v = np.concatenate([verts[0], np.asarray(cap_verts)])
     all_n = np.concatenate([norms[0], np.asarray(cap_norms)])
-    all_uv = np.concatenate([uv_list[0], np.asarray(cap_uvs)])
+    all_uv = np.concatenate([uv_grid, np.asarray(cap_uvs)])
     all_i = np.asarray(idx + cap_idx, dtype=np.int64)
-    # 격자 삼각형 방향을 바깥쪽으로 맞춘다 (덮개는 위에서 맞춰 넣었다)
     tri_view = all_i.reshape(-1, 3)
     p0, p1, p2 = all_v[tri_view[:, 0]], all_v[tri_view[:, 1]], all_v[tri_view[:, 2]]
     cen = (p0 + p1 + p2) / 3
     n_ = np.cross(p1 - p0, p2 - p0)
     flip = np.einsum("ij,ij->i", n_, cen - center) < 0
     tri_view[flip] = tri_view[flip][:, [0, 2, 1]]
-    all_i = tri_view.reshape(-1)
-    body_prim = make_primitive(glb, all_v, all_n, all_uv, all_i, body_mat)
+    body_prim = make_primitive(glb, all_v, all_n, all_uv, tri_view.reshape(-1), body_mat)
     body_mesh = glb.add_mesh([body_prim], "car_body_mesh")
     body_node = glb.add_node({"name": "car_body", "mesh": body_mesh})
 
-    wprims = wheel_prims(glb, radius, cfg["width"], wheel_mat)
+    wprims = wheel_prims(glb, cfg["radius"], cfg["width"], wheel_mat)
     mesh_l = glb.add_mesh([wprims["L"]], "wheel_L_mesh")
     mesh_r = glb.add_mesh([wprims["R"]], "wheel_R_mesh")
 
     tags = ["F"] + [("R" if i == 0 else f"R{i + 1}") for i in range(len(cfg["rear_zs"]))]
-    axle_z = [axles[0]["z"]] + [a["z"] for a in axles[1:]]
     nodes = []
     report["wheel_nodes"] = []
-    for ai, z_ax in enumerate(axle_z):
-        y_w = radius
+    for ai, z_ax in enumerate([cfg["front_z"]] + list(cfg["rear_zs"])):
+        y_w = cfg["radius"]
         wall_w = float(wfun(y_w))
         for side_name, sgn, mesh_i in (("L", 1, mesh_l), ("R", -1, mesh_r)):
-            xn = sgn * (wall_w + WHEEL_GAP + cfg["width"] / 2)
+            xn = sgn * (wall_w + WHEEL_OUT - cfg["width"] / 2)
             name = f"wheel_{tags[ai]}{side_name}"
             nodes.append(glb.add_node({"name": name, "mesh": mesh_i,
                                        "translation": [float(xn), float(y_w), float(z_ax)]}))
@@ -518,19 +550,16 @@ def build_car(args, report):
     report.update({
         "kind": kind,
         "dims_m": [L, W, H],
-        "stations": nst,
-        "loop_points": LOOP,
+        "axle_method": method,
+        "axle_score": round(score, 3),
+        "axle_cols_px": [round(float(xf), 1), round(float(xr), 1)],
+        "axle_map_z": [round(float(z), 3) for z in amap.zs],
+        "table_axles_z": table_axles,
         "triangles_body": int(len(all_i) // 3),
         "glb_bytes": len(glb_bytes),
         "paint_rgb": [float(x) for x in args.paint],
-        "texture_size": ATLAS,
-        "photo_ref_lum": round(ref, 4),
-        "wheels_px": [[round(float(a), 1), round(float(b), 1), round(float(c), 1)] for a, b, c in wheels],
-        "wheel_method": wheel_method,
-        "axles_from_photo": axles,
-        "table_axles": {"front_z": cfg["front_z"], "rear_zs": list(cfg["rear_zs"]), "radius": cfg["radius"],
-                        "half_track": round(W / 2 - cfg["width"] / 2 - 0.02, 3)},
-        "front_halfwidth_m": [round(float(hf.min()), 3), round(float(hf.max()), 3)],
+        "photo_ref_lum": [round(ref_s, 3), round(ref_f, 3), round(ref_r, 3)],
+        "front_width_m": [round(float(hf.min()), 3), round(float(hf.max()), 3)],
     })
 
 
@@ -547,7 +576,7 @@ def main():
     args = ap.parse_args()
     args.paint = [float(x) for x in args.paint.split(",")]
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    report = {"args": {k: (v if not isinstance(v, list) else list(v)) for k, v in vars(args).items()}}
+    report = {"args": {k: (list(v) if isinstance(v, list) else v) for k, v in vars(args).items()}}
     build_car(args, report)
     with open(os.path.join(args.work_dir, "car_report.json"), "w", encoding="utf-8") as fh:
         json.dump(report, fh, ensure_ascii=False, indent=2, default=str)
