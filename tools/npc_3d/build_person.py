@@ -29,7 +29,7 @@ from scipy.sparse.csgraph import dijkstra
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
-from person_fit import fit_proportions, fit_depth, long_edge_count, drop_slivers, drop_islands  # noqa: E402
+from person_fit import fit_proportions, fit_depth, long_edge_count, drop_slivers, drop_islands, drop_foot_outliers  # noqa: E402
 
 JOINT_ORDER = [
     "pelvis", "spine", "head",
@@ -253,6 +253,9 @@ def compute_weights(v, faces, J, arms, meta, side_hint=None, geo_margin=0.03, sh
         ag = geodesic_from(G, seeds) if len(seeds) else np.full(n, 10.0)
         reach = (ag < 9.99).astype(np.float64)  # 팔 씨앗에 닿지 않는 정점(다리 등)은 팔이 아니다
         wA = smoothstep(-geo_margin, geo_margin, tg - ag) * (side == s) * reach
+        # 메시가 팔과 끊어진 손 조각: 측지 거리로는 팔이 안 잡히므로 팔 축 가까이 있는 바깥 정점을 팔로 준다
+        loose = (ag >= 9.99) & (radial < 0.18) & (t > -0.05) & (t < 1.10 * L) & (x * s > 0.28) & (y > 0.5 * k)
+        wA = np.maximum(wA, loose.astype(np.float64) * (side == s))
         wA_total += wA
         arm_parts.append((sfx, wA, t, L))
     wA_total = np.clip(wA_total, 0.0, 1.0)
@@ -626,6 +629,7 @@ def main():
         v_s, f_s, side_hint, leg_stats = split_legs_geometry(v_s, f_s, meta["hip_y"] - 0.10)
         f_s, leg_stats["slivers_removed"] = drop_slivers(v_s, f_s, args.min_edge)
         f_s, leg_stats["islands_removed"] = drop_islands(v_s, f_s, args.min_faces)
+        f_s, leg_stats["foot_outliers_removed"] = drop_foot_outliers(v_s, f_s, 0.10 * meta["hip_y"] / 0.93 + 0.02)
         m = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
         if m.volume < 0:
             f_s = f_s[:, ::-1].copy()

@@ -135,6 +135,26 @@ def drop_islands(v, f, min_faces=30):
     return f[keep], int((~keep).sum())
 
 
+def drop_foot_outliers(v, f, y_cut, margin=0.03):
+    """발목 아래(y_cut 미만)에서 정강이 열 바깥으로 여유 margin 넘게 나간 정점을 가진 면을 뺀다.
+
+    정강이 열은 y 0.25~0.35 구간에서 좌우 각각 1~99 백분위 x로 잰다. 정상 발은 열 바깥으로 약 2 cm만 나가고,
+    바닥 그림자가 형태로 들어간 뾰족한 조각은 그보다 훨씬 멀리 나간다. 반환: (면, 제거 수).
+    """
+    f = np.asarray(f)
+    band = (v[:, 1] > 0.25) & (v[:, 1] < 0.35)
+    r = band & (v[:, 0] > 0.01)
+    l = band & (v[:, 0] < -0.01)
+    r_hi = np.percentile(v[r, 0], 99) if r.any() else np.inf
+    l_lo = np.percentile(v[l, 0], 1) if l.any() else -np.inf
+    cen = v[f].mean(1)
+    fx = v[f, 0]
+    out_r = (fx > r_hi + margin).any(1)
+    out_l = (fx < l_lo - margin).any(1)
+    bad = (cen[:, 1] < y_cut) & (((cen[:, 0] > 0) & out_r) | ((cen[:, 0] <= 0) & out_l))
+    return f[~bad], int(bad.sum())
+
+
 def long_edge_count(pa, pb, faces, limit=2.5):
     """pb에서 변 길이가 pa 대비 limit배를 넘는 삼각형 수와 최대 배율 (pa는 기준 자세)."""
     faces = np.asarray(faces)
