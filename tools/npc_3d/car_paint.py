@@ -68,8 +68,16 @@ PAINT_BLOB_LEN = 0.12        # 덩어리의 가장 긴 변이 12 cm 미만이면
 PAINT_FRONT_M = 0.10         # 흠 채움 범위: 앞 기둥 밑 모서리의 z에서 뒤로 이만큼 (m)까지만. 뒤쪽 손잡이·주유구는 건드리지 않는다
 PAINT_DARK_PATCH_M = {       # 차종별 (z0, z1, y0, y1) m 범위 안의 어두운 덩어리 (커서 흠 규칙에 안 걸리는 기둥·미러 밑 짙은 조각)는 바탕색으로 채운다
     "truck": [(3.12, 3.42, 2.12, 2.28),   # 앞 유리 기둥 위쪽 검은 조각
-              (3.30, 3.60, 1.34, 1.68)],  # 미러 밑 검은 덩어리
+              (3.30, 3.60, 1.34, 1.68),   # 미러 밑 검은 덩어리
+              (3.60, 3.80, 0.50, 0.85)],  # 앞 범퍼 안개등 둘레의 유령 윤곽 (안개등은 앞면 덮개로 따로 그린다)
 }
+PAINT_KEEP_BLOB_M = {        # 차종별 (z0, z1, y0, y1) m 범위: 흠 규칙을 적용하지 않는다 (진짜 부품인 보닛 워셔 노즐)
+    "truck": [(3.50, 3.80, 1.30, 1.90)],
+}
+PAINT_LINE_M = {             # 차종별 옆면 세로 선 (z 중심, 폭, y0, y1) m: 명암 띠가 바뀌던 자리 (운전실과 짐칸 사이 틈)
+    "truck": [(1.83, 0.0275, 0.15, 2.65)],   # y 2.65 위는 지붕 곡면이라 선을 끝낸다
+}
+PAINT_LINE_DARK = 0.45       # 옆면 세로 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다). 문 틈선 LINE_DARK보다 조금 진하다
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
 HOUGH_MIN_LEN = 36            # Hough 최소 직선 길이 (px)
@@ -353,17 +361,21 @@ def _texel_size(P, rows):
     return pc, pr
 
 
-def _fill_front_blobs(img, P, rows, zm):
+def _fill_front_blobs(img, P, rows, zm, keep=()):
     """승합차·버스·트럭: 앞 기둥 밑 근처의 작은 어두운 덩어리 (흠 토막·얼룩 점)를 바탕색으로 채운다.
     덩어리 넓이가 PAINT_BLOB_AREA 미만이거나 가장 긴 변이 PAINT_BLOB_LEN 미만이면 흠으로 본다.
     창·등 (zm['skip'])과 앞 기둥 밑 모서리의 z에서 PAINT_FRONT_M 넘게 뒤쪽은 건드리지 않는다 (손잡이, 주유구, 표시등 보존).
+    keep: (z0, z1, y0, y1) 범위는 흠 규칙을 적용하지 않는다 (진짜 부품).
     img: 고른 뒤의 아틀라스 (원자리에서 고친다), P: 텍셀 3D 위치, zm: side_zone_masks 결과."""
     if zm["base"] is None:
         return
     pc, pr = _texel_size(P, rows)
     band = img[:rows]
     lum = band @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
-    zone = (P[:rows, :, 2] >= zm["base"][0] - PAINT_FRONT_M) & ~zm["skip"][:rows]
+    z, y = P[:rows, :, 2], P[:rows, :, 1]
+    zone = (z >= zm["base"][0] - PAINT_FRONT_M) & ~zm["skip"][:rows]
+    for z0, z1, y0, y1 in keep:
+        zone &= ~((z >= z0) & (z <= z1) & (y >= y0) & (y <= y1))
     lab, _ = ndi.label(zone & (lum < PAINT_BLOB_LUM), structure=np.ones((3, 3), dtype=bool))
     for i, sl in enumerate(ndi.find_objects(lab), 1):
         comp = lab[sl] == i
@@ -382,6 +394,17 @@ def _fill_dark_patches(img, P, rows, zm, boxes):
     for z0, z1, y0, y1 in boxes:
         sel = (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1) & ~zm["skip"][:rows] & (lum < PAINT_BLOB_LUM)
         band[sel] = BASE
+
+
+def _draw_side_lines(img, P, rows, zm, lines):
+    """옆면 띠에 세로 선을 긋는다 (z 중심 zc, 폭 w, y0~y1). 옆 벽 텍셀 중 창·등 밖만 PAINT_LINE_DARK만큼 어둡게 한다.
+    img: 고른 뒤의 아틀라스 (원자리에서 고친다), P: 텍셀 3D 위치, zm: side_zone_masks 결과."""
+    band = img[:rows]
+    z, y, x = P[:rows, :, 2], P[:rows, :, 1], P[:rows, :, 0]
+    side = np.abs(x) >= 0.75 * float(np.abs(x).max())
+    for zc, w, y0, y1 in lines:
+        sel = side & (np.abs(z - zc) <= 0.5 * w) & (y >= y0) & (y <= y1) & ~zm["skip"][:rows]
+        band[sel] *= (1.0 - PAINT_LINE_DARK)
 
 
 def _even_paint(img, P, rows, target=BASE[0], rad=PAINT_EVEN_RAD_M, lo=PAINT_DARK_LO, hi=PAINT_DARK_HI):
@@ -472,8 +495,9 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
         P0 = _side_positions(np.asarray(grid, dtype=np.float32), rows, size)
         evened = _even_paint(before, P0, rows)
         zm = side_zone_masks(P0, side_zones or {})
-        _fill_front_blobs(evened, P0, rows, zm)
+        _fill_front_blobs(evened, P0, rows, zm, PAINT_KEEP_BLOB_M.get(kind, []))
         _fill_dark_patches(evened, P0, rows, zm, PAINT_DARK_PATCH_M.get(kind, []))
+        _draw_side_lines(evened, P0, rows, zm, PAINT_LINE_M.get(kind, []))
         return _stain_only(evened, rows)
     g = np.asarray(grid, dtype=np.float32)
     ys_all = g[..., 1]
