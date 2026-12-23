@@ -6,8 +6,12 @@
   vehicles/{kind}_{side,front,rear}.png      차종 옆·앞·뒤 사진 (34는 쓰지 않는다)
 출력:
   out-dir/person_{N}.glb, person_{N}_far.glb  사람 (근거리·원거리 LOD)
-  out-dir/car_{kind}.glb                      차량 (도색·유리·등화·하부 재질, 바퀴 노드 4개)
-작업 파일은 work-root 아래에 만든다 (TripoSR 원시 메시, 정리된 컷아웃, 텍스처, 보고서).
+  out-dir/car_{kind}.glb                      차량 근거리 (도색·유리·등화·하부 재질, 바퀴 노드, 안쪽 막 포함)
+  out-dir/car_{kind}_far.glb                  차량 원거리 (텍스처 한 장, 껍데기 760면)
+차량 순서: build_car.py (근거리 기본, 껍데기 npz 저장) -> build_car_far.py (원거리, 막 없는 근거리에서 굽는다)
+  -> add_car_membrane.py (근거리에 막을 붙인다). 막을 먼저 붙이면 원거리 굽기에 섞이므로 이 순서를 지킨다.
+  덮개 간격 배율: CAR_SPACING_SCALE (suv 1.2, bus 1.35). 빌드 뒤 근거리·원거리 모두 정점 속성 수가 하나인지 검사한다.
+작업 파일은 work-root 아래에 만든다 (TripoSR 원시 메시, 정리된 컷아웃, 텍스처, 보고서, 껍데기 npz).
 
 예:
   python tools/npc_3d/make_all.py --art-dir C:/Users/cmy/bevy_garage/target/npc_art ^
@@ -30,6 +34,7 @@ from build_car import KINDS  # noqa: E402
 DEFAULT_LOOKS = list(range(8))          # world/src/npc.rs PED_LOOKS = 8
 DEFAULT_KINDS = sorted(KINDS)           # sedan, hatchback, suv, van, bus, truck
 TRIPOSR_TIMEOUT = 1800
+CAR_SPACING_SCALE = {"suv": 1.2, "bus": 1.35}    # 덮개 격자 간격 배율 (차종별 삼각형 수 조절). 나머지는 1.0
 
 
 def run(cmd, dry):
@@ -66,14 +71,34 @@ def make_person(look, art, work, out, dry):
          "--work-dir", os.path.join(wdir, "build"), "--height", "1.7"], dry)
 
 
-def make_car(kind, art, work, out, dry):
+def make_car(kind, art, work, out, shell_dir, dry):
     vdir = os.path.join(art, "vehicles")
+    wdir = os.path.join(work, "vehicles", kind)
+    base_dir = os.path.join(wdir, "base")
+    base = os.path.join(base_dir, f"car_{kind}.glb")
+    shell = os.path.join(shell_dir, kind, f"{kind}_shell.npz")
     run([sys.executable, os.path.join(HERE, "build_car.py"), "--kind", kind,
          "--side", os.path.join(vdir, f"{kind}_side.png"),
          "--front", os.path.join(vdir, f"{kind}_front.png"),
          "--rear", os.path.join(vdir, f"{kind}_rear.png"),
-         "--out", os.path.join(out, f"car_{kind}.glb"),
-         "--work-dir", os.path.join(work, "vehicles", kind)], dry)
+         "--out", base, "--work-dir", wdir,
+         "--spacing-scale", str(CAR_SPACING_SCALE.get(kind, 1.0))], dry)
+    run([sys.executable, os.path.join(HERE, "build_car_far.py"), "--src-dir", base_dir, "--out-dir", out,
+         "--shell-dir", shell_dir, "--kinds", kind], dry)
+    run([sys.executable, os.path.join(HERE, "add_car_membrane.py"), "--src", base, "--shell", shell,
+         "--out", os.path.join(out, f"car_{kind}.glb")], dry)
+    if not dry:
+        check_attributes([os.path.join(out, f"car_{kind}.glb"), os.path.join(out, f"car_{kind}_far.glb")])
+
+
+def check_attributes(paths):
+    """GLB의 모든 프리미티브가 정점 속성 수가 같은지 본다. 다르면 게임에서 덩어리로 깨진다."""
+    from build_car_far import attribute_counts
+    for path in paths:
+        counts = attribute_counts(path)
+        if len(counts) != 1:
+            raise SystemExit(f"{path}: 프리미티브마다 정점 속성 수가 다르다 {counts}")
+        print(f"  속성 수 {counts[0]} 확인: {os.path.basename(path)}", flush=True)
 
 
 def parse_list(text, default):
@@ -91,6 +116,7 @@ def main():
     ap.add_argument("--kinds", default="", help="차종 목록 (기본 전부)")
     ap.add_argument("--skip-people", action="store_true")
     ap.add_argument("--skip-cars", action="store_true")
+    ap.add_argument("--shell-dir", default="", help="차종별 껍데기 npz가 있는 폴더 (기본: work-root/vehicles)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -101,6 +127,7 @@ def main():
             raise SystemExit(f"알 수 없는 차종: {k}")
     out = os.path.abspath(args.out_dir)
     work = os.path.abspath(args.work_root)
+    shell_dir = os.path.abspath(args.shell_dir) if args.shell_dir else os.path.join(work, "vehicles")
     if not args.dry_run:
         os.makedirs(out, exist_ok=True)
         os.makedirs(work, exist_ok=True)
@@ -112,7 +139,7 @@ def main():
     if not args.skip_cars:
         for kind in kinds:
             print(f"== 차량 {kind}", flush=True)
-            make_car(kind, args.art_dir, work, out, args.dry_run)
+            make_car(kind, args.art_dir, work, out, shell_dir, args.dry_run)
     print("done" if not args.dry_run else "dry-run: 실행하지 않았다", flush=True)
 
 
