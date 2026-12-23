@@ -453,15 +453,6 @@ def fill_small_holes(v, f, max_n=6):
     return v3, f3, len(new_pts)
 
 
-def drop_tiny_faces(v, f, eps=1e-10):
-    """면적이 eps보다 작은(사실상 찌그러진) 삼각형을 뺀다. 반환: (면, 제거 수)."""
-    f = np.asarray(f, dtype=np.int64)
-    v = np.asarray(v, dtype=np.float64)
-    a = np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1) * 0.5
-    keep = a > eps
-    return f[keep], int((~keep).sum())
-
-
 def fill_open_boundaries(v, f, max_n=400, min_face_area=1e-8, skip_paired=True):
     """남은 열린 경계(다리 분리 절단면 같은 슬릿)를 평면 삼각분할로 막는다. 반환: (v, f, info).
 
