@@ -280,15 +280,44 @@ def cap_poly(pts3d, direction, uv=None, uv_scale=1.0):
     return Geo(pos, nrm, np.asarray(uv, dtype=np.float64), tris2)
 
 
+def crisp_outline(outline, sharp_deg=35.0):
+    """Closed (z, y) outline -> points and outward normals, without the closing duplicate.
+    A corner turning more than sharp_deg is listed twice, once with each face's normal, so the
+    corner stays crisp; the duplicate points make zero-area triangles that fix_winding drops."""
+    p = np.asarray(outline, dtype=np.float64)
+    if np.allclose(p[0], p[-1]):
+        p = p[:-1]
+    q = np.roll(p, -1, axis=0)
+    d = q - p
+    area2 = np.sum(p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1])
+    s = 1.0 if area2 > 0 else -1.0
+    seg_n = s * np.stack([d[:, 1], -d[:, 0]], axis=1)
+    seg_n /= np.linalg.norm(seg_n, axis=1, keepdims=True)
+    cos_sharp = math.cos(math.radians(sharp_deg))
+    pts, nrm = [], []
+    for k in range(len(p)):
+        prev_n, next_n = seg_n[k - 1], seg_n[k]
+        if float(np.dot(prev_n, next_n)) < cos_sharp:
+            pts += [p[k], p[k]]
+            nrm += [prev_n, next_n]
+        else:
+            m = prev_n + next_n
+            pts.append(p[k])
+            nrm.append(m / np.linalg.norm(m))
+    return np.array(pts), np.array(nrm)
+
+
 def extrude_plate_yz(outline_zy, thickness, x_center=0.0, mat_edge="carbon", mat_face="carbon",
                      face_uv_fn=None, edge_uv_scale=4.0, builder=None, cap_mat_plus=None,
                      cap_mat_minus=None, uv_fn_side=None):
-    """Extrudes a (z,y) outline along X with crisp caps and a smooth rim wall."""
+    """Extrudes a (z,y) outline along X with crisp caps and a rim wall whose normals come from the outline."""
     outline = np.asarray(outline_zy, dtype=np.float64)
     h = thickness * 0.5
+    # loft signs normals by the centroid, which flips thin-plate corners; use the outline normals
+    pts, nrm = crisp_outline(outline)
     rings = []
     for x in (x_center - h, x_center + h):
-        ring = np.column_stack([np.full(len(outline), x), outline[:, 1], outline[:, 0]])
+        ring = np.column_stack([np.full(len(pts), x), pts[:, 1], pts[:, 0]])
         rings.append(np.vstack([ring, ring[0]]))
     if uv_fn_side is not None:
         side = loft(rings, uv_grid=None)
@@ -298,6 +327,11 @@ def extrude_plate_yz(outline_zy, thickness, x_center=0.0, mat_edge="carbon", mat
     else:
         side = loft(rings)
         side.uv = side.uv * edge_uv_scale
+    rows = np.zeros((len(pts) + 1, 3))
+    rows[:-1, 1] = nrm[:, 1]
+    rows[:-1, 2] = nrm[:, 0]
+    rows[-1] = rows[0]
+    side = Geo(side.pos, np.vstack([rows, rows]), side.uv, side.tri)
     builder.add(mat_edge, side)
     # caps
     for x, direction, mat, fn in (
@@ -327,8 +361,10 @@ def extrude_plate_xz(outline_xz, y0, y1, mat="carbon", builder=None, edge_mat=No
         builder.add(mat, cap_poly(pts, direction))
 
 
-def sweep(points, radii, sides=10, ratio=1.0, caps=(True, True), closed=False, uv_scale=(1.0, 1.0)):
-    """Sweeps an elliptic section along a 3D polyline using parallel-transport frames."""
+def sweep(points, radii, sides=10, ratio=1.0, caps=(True, True), closed=False, uv_scale=(1.0, 1.0),
+          plane_normal=None):
+    """Sweeps an elliptic section along a 3D polyline using parallel-transport frames.
+    For a closed planar loop pass its plane normal: the frame then stays in the plane and closes exactly."""
     pts = np.asarray(points, dtype=np.float64)
     K = len(pts)
     T = np.zeros_like(pts)
@@ -343,6 +379,8 @@ def sweep(points, radii, sides=10, ratio=1.0, caps=(True, True), closed=False, u
     n0 = np.array([0.0, 0.0, 1.0])
     if abs(np.dot(n0, T[0])) > 0.9:
         n0 = np.array([0.0, 1.0, 0.0])
+    if plane_normal is not None:
+        n0 = _norm(np.asarray(plane_normal, dtype=np.float64))
     N[0] = _norm(np.cross(T[0], n0))
     for i in range(1, K):
         v = N[i - 1] - T[i] * np.dot(N[i - 1], T[i])
@@ -680,12 +718,16 @@ def build_wheel():
         (0.352, -0.436), (0.335, -0.410), (0.322, -0.360), (0.322, 0.360),
     ])
     Mr = 16
-    ring_r = []
+    rim_pts, rim_nrm = crisp_outline(rim_prof)  # (r, y) loop with outward normals, as in the tire
+    ring_r, rim_nrms = [], []
     for th in np.linspace(0.0, TAU, Mr, endpoint=False):
         c, s = math.cos(th), math.sin(th)
-        ring = np.column_stack([rim_prof[:, 0] * c, rim_prof[:, 1], rim_prof[:, 0] * s])
+        ring = np.column_stack([rim_pts[:, 0] * c, rim_pts[:, 1], rim_pts[:, 0] * s])
         ring_r.append(np.vstack([ring, ring[0]]))
-    b.add("rim_graphite", loft(ring_r, loop_i=True))
+        nrm = np.column_stack([rim_nrm[:, 0] * c, rim_nrm[:, 1], rim_nrm[:, 0] * s])
+        rim_nrms.append(np.vstack([nrm, nrm[0]]))
+    rim = loft(ring_r, loop_i=True)
+    b.add("rim_graphite", Geo(rim.pos, np.array(rim_nrms).reshape(-1, 3), rim.uv, rim.tri))
 
     # --- outer rim lip accent rings (silver) at both ends
     for sy in (1.0, -1.0):
@@ -1097,6 +1139,25 @@ def airfoil_profile(chord, thickness, camber, slope, n_half=7, p=0.42):
     return np.array(pts), np.array(frac)
 
 
+def section_outward(zy):
+    """Outward 2D normal (z, y) at each point of an open section sequence that runs from the upper
+    trailing edge round to the lower one. The loop direction comes from the closed-loop signed area.
+    The two trailing-edge points take their own face's normal, so the sides do not mix."""
+    p = np.asarray(zy, dtype=np.float64)
+    q = np.roll(p, -1, axis=0)
+    area2 = np.sum(p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1])
+    s = 1.0 if area2 > 0 else -1.0
+    d = p[1:] - p[:-1]
+    seg_n = s * np.stack([d[:, 1], -d[:, 0]], axis=1)
+    seg_n /= np.linalg.norm(seg_n, axis=1, keepdims=True)
+    n = np.zeros_like(p)
+    n[0] = seg_n[0]
+    n[-1] = seg_n[-1]
+    inner = seg_n[:-1] + seg_n[1:]
+    n[1:-1] = inner / np.linalg.norm(inner, axis=1, keepdims=True)
+    return n
+
+
 def wing_element(b, mat, x_half, z_le, y_ref, chord, thickness, camber, slope,
                  n_span=14, n_half=7, carbon_uv=True, livery_uv=False):
     prof, frac = airfoil_profile(chord, thickness, camber, slope, n_half=n_half)
@@ -1108,25 +1169,34 @@ def wing_element(b, mat, x_half, z_le, y_ref, chord, thickness, camber, slope,
             y_ref + prof[:, 1],
             z_le - prof[:, 0],
         ]))
+    # loft signs normals by the vector to the section centroid, which flips the upper or lower
+    # surface wherever the camber pulls it past that centroid; pass the true outward section normal
+    nzy = section_outward(np.column_stack([z_le - prof[:, 0], y_ref + prof[:, 1]]))
+    ref = np.zeros((n_span, len(prof), 3))
+    ref[:, :, 1] = nzy[None, :, 1]
+    ref[:, :, 2] = nzy[None, :, 0]
     if livery_uv:
         uu = np.linspace(0.0, 1.0, n_span)[:, None] * np.ones((1, len(prof)))
         vv = np.ones((n_span, 1)) * frac[None, :]
         uvg = np.stack([uu, vv], axis=2)
-        geo = loft(rings, closed_ring=False, uv_grid=uvg)
+        geo = loft(rings, closed_ring=False, uv_grid=uvg, outward_ref=ref)
     else:
-        geo = loft(rings, closed_ring=False)
+        geo = loft(rings, closed_ring=False, outward_ref=ref)
         if carbon_uv:
             geo = Geo(geo.pos, geo.nrm, geo.uv, geo.tri)
             geo.uv[:, 0] *= 2.0 * x_half * 14.0
             geo.uv[:, 1] *= chord * 14.0
     b.add(mat, geo)
+    return geo
 
 
 def add_front_wing(b):
-    xh = 0.905
-    wing_element(b, "paint_red", xh, 2.16, -0.290, 0.30, 0.115, -0.075, 0.10, n_span=14, n_half=7, carbon_uv=False)
-    wing_element(b, "paint_red", xh, 2.01, -0.238, 0.20, 0.095, -0.085, 0.34, n_span=12, n_half=6, carbon_uv=False)
-    wing_element(b, "paint_red", xh, 1.935, -0.178, 0.145, 0.085, -0.080, 0.44, n_span=12, n_half=6, carbon_uv=False)
+    xh = 0.92  # sheet ends sit inside the endplates (inner face 0.905, outer 0.931), so no open end shows
+    sheets = [
+        wing_element(b, "paint_red", xh, 2.16, -0.290, 0.30, 0.115, -0.075, 0.10, n_span=14, n_half=7, carbon_uv=False),
+        wing_element(b, "paint_red", xh, 2.01, -0.238, 0.20, 0.095, -0.085, 0.34, n_span=12, n_half=6, carbon_uv=False),
+        wing_element(b, "paint_red", xh, 1.935, -0.178, 0.145, 0.085, -0.080, 0.44, n_span=12, n_half=6, carbon_uv=False),
+    ]
     out = rounded_rect_outline(1.765, 2.175, -0.325, -0.045, 0.045, seg=4)
     for sx in (1.0, -1.0):
         extrude_plate_yz(out, 0.026, x_center=sx * 0.918, mat_edge="carbon", mat_face="carbon",
@@ -1135,14 +1205,17 @@ def add_front_wing(b):
     for sx in (1.0, -1.0):
         extrude_plate_yz(out, 0.022, x_center=sx * 0.085, mat_edge="carbon", mat_face="carbon",
                          edge_uv_scale=8.0, builder=b)
+    return sheets
 
 
 def add_rear_wing(b):
-    xh = 0.900
-    wing_element(b, "livery_top", xh, -1.82, 0.355, 0.33, 0.105, -0.080, 0.16,
-                 n_span=16, n_half=8, livery_uv=True)
-    wing_element(b, "carbon", xh, -1.965, 0.455, 0.19, 0.085, -0.090, 0.30,
-                 n_span=12, n_half=6, carbon_uv=True)
+    xh = 0.91  # endplates span x 0.903..0.929; a 0.900 end left a 3 mm slit
+    sheets = [
+        wing_element(b, "livery_top", xh, -1.82, 0.355, 0.33, 0.105, -0.080, 0.16,
+                     n_span=16, n_half=8, livery_uv=True),
+        wing_element(b, "carbon", xh, -1.965, 0.455, 0.19, 0.085, -0.090, 0.30,
+                     n_span=12, n_half=6, carbon_uv=True),
+    ]
     zmin, zmax, ymin, ymax = -2.17, -1.74, 0.14, 0.56
     out = rounded_rect_outline(zmin, zmax, ymin, ymax, 0.062, seg=5)
 
@@ -1176,6 +1249,7 @@ def add_rear_wing(b):
     out = np.array([(-1.82, 0.30), (-1.96, 0.33), (-1.96, 0.345), (-1.82, 0.33)])
     extrude_plate_yz(out, 0.10, x_center=0.0, mat_edge="carbon", mat_face="carbon",
                      edge_uv_scale=8.0, builder=b)
+    return sheets
 
 
 def add_halo(b):
@@ -1264,7 +1338,7 @@ def add_driver(b):
     w, h, r = 0.094, 0.050, 0.022
     outline = rounded_rect_outline(-w, w, -h, h, r, seg=3)
     path = np.array([C + ax * u + ay * v for (u, v) in outline[::2]])
-    g = sweep(path, 0.0115, sides=6, caps=(False, False), closed=True)
+    g = sweep(path, 0.0115, sides=6, caps=(False, False), closed=True, plane_normal=az)
     g.uv = g.uv * 6.0
     b.add("carbon", g)
     hub_pts = np.array([C - az * 0.009 + ax * u + ay * v
