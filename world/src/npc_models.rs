@@ -23,6 +23,12 @@ const BUS_PAINT_INDEX: usize = 1;
 const HIP_MAX: f32 = 0.398;
 const SHOULDER_MAX: f32 = 25. * std::f32::consts::PI / 180.;
 const KNEE_MAX: f32 = std::f32::consts::PI / 3.;
+/// Normalized swing rate (1/s) where the forward-swing knee bend opens fully.
+/// A walker's mid-swing rate is 2π * speed / STRIDE_LENGTH (~4.9..7.2/s for 1.1..1.6 m/s).
+const KNEE_SWING_RATE: f32 = 4.0;
+/// Maximum knee angular speed (rad/s) so the knees never pop on stops, packet gaps,
+/// or direction reversals.
+const KNEE_RATE: f32 = 8.0;
 const ELBOW_MAX: f32 = FRAC_PI_2;
 /// Elbow bend held while walking (0..1).
 const ELBOW_REST_BEND: f32 = 0.2;
@@ -103,12 +109,20 @@ impl NpcModelAssets {
     }
 }
 
-/// Gait input for one person model. `swing` is -1..1, and positive swings the left leg
-/// forward (+Z), as `assets/npc/README.md` defines. `pedestrian.rs` uses the opposite
-/// sign, so `sync_person_gait` negates the walker's swing before it is written here.
+/// Gait input and knee state for one person model. `swing` is -1..1, and positive
+/// swings the left leg forward (+Z), as `assets/npc/README.md` defines. `pedestrian.rs`
+/// uses the opposite sign, so `sync_person_gait` negates the walker's swing before it is
+/// written here.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct PersonGait {
     pub swing: f32,
+    /// Last non-zero swing rate (normalized swing per second). It is kept across frames
+    /// that repeat the same swing, so packet holds do not drop the knees.
+    rate: f32,
+    /// Current knee bends (radians) for the left and right legs, slew-limited toward
+    /// the target from `knee_target`.
+    knee_l: f32,
+    knee_r: f32,
 }
 
 /// Rig joints of one person scene (GLB node entities), found after the scene is instanced.
@@ -117,8 +131,9 @@ struct PersonJoints {
     pelvis: Entity,
     /// Pelvis translation in the rest pose.
     pelvis_rest: Vec3,
-    /// Hip height above the ground. In the rest pose the soles are at y = 0, so this is also the leg length.
-    hip_height: f32,
+    /// Rest-pose thigh (hip to knee) and shin/foot (knee to sole) lengths.
+    upper_leg_len: f32,
+    lower_leg_len: f32,
     upper_arm_l: Entity,
     lower_arm_l: Entity,
     upper_arm_r: Entity,
@@ -162,7 +177,7 @@ impl Default for PersonLodSettings {
     }
 }
 
-/// Joint rotation angles (radians, about each joint's local +X) for one swing.
+/// Joint rotation angles (radians, about each joint's local +X) for one gait frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PersonAngles {
     pub upper_arm_l: f32,
@@ -175,10 +190,11 @@ pub struct PersonAngles {
     pub lower_leg_r: f32,
 }
 
-/// Angles for a synced `swing` (-1..1). The legs swing in opposite phase, each arm
-/// opposite to the leg on its side, and a knee bends while its own leg swings forward.
-/// Upper limbs use the README rule `-swing × max angle`.
-pub fn person_angles(swing: f32) -> PersonAngles {
+/// Angles for a synced `swing` (-1..1) and current knee bends `knee_l` / `knee_r`
+/// (radians). The legs swing in opposite phase, each arm opposes the leg on its side,
+/// and the knees take the gait's forward-swing bends instead of bending at the forward
+/// extreme. Upper limbs use the README rule `-swing × max angle`.
+pub fn person_angles(swing: f32, knee_l: f32, knee_r: f32) -> PersonAngles {
     let s = swing.clamp(-1., 1.);
     // Leg swing values. The right leg is in the opposite phase.
     let (left, right) = (s, -s);
@@ -188,10 +204,55 @@ pub fn person_angles(swing: f32) -> PersonAngles {
         // Each arm is opposite its leg, so arm angle = -(-leg swing) = leg swing.
         upper_arm_l: left * SHOULDER_MAX,
         upper_arm_r: right * SHOULDER_MAX,
-        lower_leg_l: left.max(0.) * KNEE_MAX,
-        lower_leg_r: right.max(0.) * KNEE_MAX,
+        lower_leg_l: knee_l.clamp(0., KNEE_MAX),
+        lower_leg_r: knee_r.clamp(0., KNEE_MAX),
         lower_arm_l: -ELBOW_REST_BEND * ELBOW_MAX,
         lower_arm_r: -ELBOW_REST_BEND * ELBOW_MAX,
+    }
+}
+
+/// Knee bend target (0..KNEE_MAX) for a leg at normalized swing `leg_swing` (-1..1)
+/// moving at `leg_rate` (swing units per second). Only the leg swinging forward
+/// (`leg_rate > 0`) bends; the bend peaks in the middle (swing 0) and closes at both
+/// extremes. The smooth gate removes the bend as motion starts or stops.
+fn knee_target(leg_swing: f32, leg_rate: f32) -> f32 {
+    if leg_rate <= 0. {
+        return 0.;
+    }
+    let x = leg_swing.clamp(-1., 1.);
+    let open = (leg_rate / KNEE_SWING_RATE).clamp(0., 1.);
+    let gate = open * open * (3. - 2. * open);
+    KNEE_MAX * (1. - x * x) * gate
+}
+
+fn approach(current: f32, target: f32, max_step: f32) -> f32 {
+    current + (target - current).clamp(-max_step, max_step)
+}
+
+impl PersonGait {
+    /// Writes a new target swing and advances both knees one frame. Repeating the same
+    /// swing keeps the last rate so packet gaps do not flicker; the rest pose (swing 0
+    /// with no change) releases the rate and settles the knees to the old rest pose.
+    fn advance(&mut self, swing: f32, dt: f32) {
+        let swing = swing.clamp(-1., 1.);
+        let delta = swing - self.swing;
+        if dt <= 0. {
+            if delta != 0. {
+                self.swing = swing;
+            }
+            return;
+        }
+        if delta != 0. {
+            self.rate = delta / dt;
+            self.swing = swing;
+        } else if self.swing == 0. {
+            self.rate = 0.;
+        }
+        let step = KNEE_RATE * dt;
+        let target_l = knee_target(self.swing, self.rate);
+        let target_r = knee_target(-self.swing, -self.rate);
+        self.knee_l = approach(self.knee_l, target_l, step);
+        self.knee_r = approach(self.knee_r, target_r, step);
     }
 }
 
@@ -199,6 +260,22 @@ pub fn person_angles(swing: f32) -> PersonAngles {
 /// vertical. Both soles then stay at the same height.
 pub fn pelvis_drop(hip_height: f32, hip_angle: f32) -> f32 {
     hip_height * (1. - hip_angle.cos())
+}
+
+/// Vertical hip-to-sole reach of a leg whose thigh is `hip_angle` from vertical and
+/// whose shin is bent `knee` from the thigh. `upper` and `lower` are the rest-pose
+/// thigh and shin/foot lengths.
+fn leg_reach(upper: f32, lower: f32, hip_angle: f32, knee: f32) -> f32 {
+    upper * hip_angle.cos() + lower * (hip_angle + knee).cos()
+}
+
+/// Pelvis drop that keeps the longer leg's sole on the ground, so the other (shorter)
+/// leg clears the ground instead of sinking through it. With both knees straight this
+/// equals `pelvis_drop(upper + lower, hip_angle)`.
+fn support_drop(upper: f32, lower: f32, a: &PersonAngles) -> f32 {
+    let reach_l = leg_reach(upper, lower, a.upper_leg_l, a.lower_leg_l);
+    let reach_r = leg_reach(upper, lower, a.upper_leg_r, a.lower_leg_r);
+    (upper + lower - reach_l.max(reach_r)).max(0.)
 }
 
 /// Entities under `root` (itself included) keyed by `Name`.
@@ -232,16 +309,20 @@ fn joints_from(
 ) -> Option<PersonJoints> {
     let pelvis = *named.get("pelvis")?;
     let pelvis_rest = transforms.get(pelvis).ok()?.translation;
+    let upper_leg_l = *named.get("upper_leg_L")?;
+    let lower_leg_l = *named.get("lower_leg_L")?;
+    let upper_leg_len = -transforms.get(lower_leg_l).ok()?.translation.y;
     Some(PersonJoints {
         pelvis,
         pelvis_rest,
-        hip_height: pelvis_rest.y,
+        upper_leg_len,
+        lower_leg_len: pelvis_rest.y - upper_leg_len,
         upper_arm_l: *named.get("upper_arm_L")?,
         lower_arm_l: *named.get("lower_arm_L")?,
         upper_arm_r: *named.get("upper_arm_R")?,
         lower_arm_r: *named.get("lower_arm_R")?,
-        upper_leg_l: *named.get("upper_leg_L")?,
-        lower_leg_l: *named.get("lower_leg_L")?,
+        upper_leg_l,
+        lower_leg_l,
         upper_leg_r: *named.get("upper_leg_R")?,
         lower_leg_r: *named.get("lower_leg_R")?,
     })
@@ -348,7 +429,8 @@ fn set_visible(visibility: &mut Query<&mut Visibility>, entity: Entity, on: bool
 
 fn apply_pose(transforms: &mut Query<&mut Transform>, j: &PersonJoints, a: &PersonAngles) {
     if let Ok(mut pelvis) = transforms.get_mut(j.pelvis) {
-        pelvis.translation = j.pelvis_rest - Vec3::Y * pelvis_drop(j.hip_height, a.upper_leg_l);
+        pelvis.translation =
+            j.pelvis_rest - Vec3::Y * support_drop(j.upper_leg_len, j.lower_leg_len, a);
     }
     let joints = [
         (j.upper_arm_l, a.upper_arm_l),
@@ -390,23 +472,28 @@ pub fn drive_people(
         }
         let joints = if near { rig.near } else { rig.far };
         if let Some(joints) = joints {
-            apply_pose(&mut transforms, &joints, &person_angles(gait.swing));
+            let angles = person_angles(gait.swing, gait.knee_l, gait.knee_r);
+            apply_pose(&mut transforms, &joints, &angles);
         }
     }
 }
 
 /// Writes the walk of every local walker and every puppet into its model's `PersonGait`.
-/// The capsule legs take `swing` as is (`pedestrian.rs`), so the model gets the negated
-/// value. With that sign, the forward swing of the model's foot matches the body's direction.
+/// Both go through the same `PersonGait::advance`, so local and remote pedestrians bend
+/// their knees by the same rule. The capsule legs take `swing` as is (`pedestrian.rs`),
+/// so the model gets the negated value. With that sign, the forward swing of the model's
+/// foot matches the body's direction.
 pub(crate) fn sync_person_gait(
+    time: Res<Time>,
     mut walkers: Query<(&PedWalker, &mut PersonGait), Without<NpcPedPose>>,
     mut puppets: Query<(&NpcPedPose, &mut PersonGait), Without<PedWalker>>,
 ) {
+    let dt = time.delta_secs().min(0.1);
     for (walker, mut gait) in &mut walkers {
-        gait.swing = -(walker.swing / LEG_SWING).clamp(-1., 1.);
+        gait.advance(-(walker.swing / LEG_SWING).clamp(-1., 1.), dt);
     }
     for (pose, mut gait) in &mut puppets {
-        gait.swing = -pose.swing.clamp(-1., 1.);
+        gait.advance(-pose.swing.clamp(-1., 1.), dt);
     }
 }
 
@@ -921,26 +1008,45 @@ mod tests {
         }
     }
 
+    const TEST_UPPER: f32 = 0.398;
+    const TEST_LOWER: f32 = 0.463;
+
+    fn test_angles(gait: &PersonGait) -> PersonAngles {
+        person_angles(gait.swing, gait.knee_l, gait.knee_r)
+    }
+
+    fn walk_frame(gait: &mut PersonGait, phase: &mut f32, speed: f32, dt: f32) -> f32 {
+        let turn = std::f32::consts::TAU;
+        *phase = (*phase + speed * dt * turn / STRIDE_LENGTH).rem_euclid(turn);
+        let swing = (*phase).sin();
+        gait.advance(swing, dt);
+        swing
+    }
+
     #[test]
     fn zero_swing_is_rest_pose_except_elbows() {
-        let a = person_angles(0.);
+        let a = person_angles(0., 0., 0.);
         assert_eq!(a.upper_leg_l, 0.);
         assert_eq!(a.upper_leg_r, 0.);
         assert_eq!(a.lower_leg_l, 0.);
+        assert_eq!(a.lower_leg_r, 0.);
         assert_eq!(a.upper_arm_l, 0.);
         assert_eq!(a.lower_arm_l, a.lower_arm_r);
     }
 
     #[test]
     fn legs_swing_in_opposite_phase_and_arms_oppose_their_leg() {
-        let a = person_angles(1.);
+        // Changed meaning from the old rule: the old gait bent the forward knee to
+        // KNEE_MAX at swing +-1. The new gait keeps both knees extended at the
+        // front/back extremes; knee timing is checked by the tests below.
+        let a = person_angles(1., 0., 0.);
         assert_eq!(a.upper_leg_l, -HIP_MAX);
         assert_eq!(a.upper_leg_r, HIP_MAX);
-        assert_eq!(a.lower_leg_l, KNEE_MAX);
+        assert_eq!(a.lower_leg_l, 0.);
         assert_eq!(a.lower_leg_r, 0.);
         assert!(a.upper_arm_l > 0. && a.upper_leg_l < 0.);
         assert!(a.upper_arm_r < 0. && a.upper_leg_r > 0.);
-        assert_eq!(person_angles(-1.).upper_leg_l, HIP_MAX);
+        assert_eq!(person_angles(-1., 0., 0.).upper_leg_l, HIP_MAX);
     }
 
     #[test]
@@ -948,9 +1054,9 @@ mod tests {
         // Knee point below the hip (rest), rotated by the left thigh angle.
         // README: +Z is forward, so a forward swing gives z > 0.
         let knee = Vec3::new(0., -0.418, 0.);
-        let forward = Quat::from_rotation_x(person_angles(1.).upper_leg_l).mul_vec3(knee);
+        let forward = Quat::from_rotation_x(person_angles(1., 0., 0.).upper_leg_l).mul_vec3(knee);
         assert!(forward.z > 0., "left knee z = {}", forward.z);
-        let back = Quat::from_rotation_x(person_angles(-1.).upper_leg_l).mul_vec3(knee);
+        let back = Quat::from_rotation_x(person_angles(-1., 0., 0.).upper_leg_l).mul_vec3(knee);
         assert!(back.z < 0.);
     }
 
@@ -969,6 +1075,275 @@ mod tests {
         // Sole height = pelvis height - leg length * cos(hip angle).
         let sole = (hip - pelvis_drop(hip, angle)) - hip * angle.cos();
         assert!(sole.abs() < 1e-5, "sole {sole}");
+    }
+
+    #[test]
+    fn knees_bend_in_mid_forward_swing_and_straighten_at_extremes() {
+        assert!((knee_target(0., 5.) - KNEE_MAX).abs() < 1e-5);
+        assert_eq!(knee_target(1., 5.), 0.);
+        assert_eq!(knee_target(-1., 5.), 0.);
+        // A leg moving backward is in stance, so it stays straight even at swing 0.
+        assert_eq!(knee_target(0., -5.), 0.);
+        assert!(knee_target(0.5, 5.) < KNEE_MAX);
+        assert!(knee_target(-0.5, 5.) < KNEE_MAX);
+
+        for fps in [60., 144.] {
+            let dt = 1. / fps;
+            let mut gait = PersonGait::default();
+            let mut phase = 0.;
+            let (mut peak_l, mut peak_l_swing, mut peak_r, mut peak_r_swing) = (0., 0., 0., 0.);
+            let mut at_extremes = 0_f32;
+            for frame in 0..(fps * 3.) as usize {
+                let swing = walk_frame(&mut gait, &mut phase, 1.3, dt);
+                if frame <= fps as usize {
+                    continue;
+                }
+                if gait.knee_l > peak_l {
+                    peak_l = gait.knee_l;
+                    peak_l_swing = swing;
+                }
+                if gait.knee_r > peak_r {
+                    peak_r = gait.knee_r;
+                    peak_r_swing = swing;
+                }
+                if swing.abs() > 0.97 {
+                    at_extremes = at_extremes.max(gait.knee_l).max(gait.knee_r);
+                }
+            }
+            assert!(
+                peak_l > 0.98 * KNEE_MAX,
+                "fps {fps}: left knee peak {peak_l}"
+            );
+            assert!(
+                peak_r > 0.98 * KNEE_MAX,
+                "fps {fps}: right knee peak {peak_r}"
+            );
+            assert!(
+                peak_l_swing.abs() < 0.2,
+                "fps {fps}: left knee peaks at swing {peak_l_swing}"
+            );
+            assert!(
+                peak_r_swing.abs() < 0.2,
+                "fps {fps}: right knee peaks at swing {peak_r_swing}"
+            );
+            assert!(
+                at_extremes < 0.12 * KNEE_MAX,
+                "fps {fps}: knee {at_extremes} while swing is near +-1"
+            );
+        }
+    }
+
+    #[test]
+    fn knee_angles_are_continuous_at_144_and_60_hz() {
+        for fps in [60., 144.] {
+            let dt = 1. / fps;
+            let limit = KNEE_RATE * dt + 1e-4;
+            let mut gait = PersonGait::default();
+            let mut phase = 0.;
+            let mut previous = test_angles(&gait);
+            let mut worst_knee = 0_f32;
+            for _ in 0..(fps * 2.5) as usize {
+                walk_frame(&mut gait, &mut phase, 1.6, dt);
+                let now = test_angles(&gait);
+                for (before, after) in [
+                    (previous.upper_leg_l, now.upper_leg_l),
+                    (previous.upper_leg_r, now.upper_leg_r),
+                    (previous.upper_arm_l, now.upper_arm_l),
+                    (previous.upper_arm_r, now.upper_arm_r),
+                    (previous.lower_arm_l, now.lower_arm_l),
+                    (previous.lower_arm_r, now.lower_arm_r),
+                    (previous.lower_leg_l, now.lower_leg_l),
+                    (previous.lower_leg_r, now.lower_leg_r),
+                ] {
+                    let step = (after - before).abs();
+                    assert!(
+                        step <= limit,
+                        "fps {fps}: angle step {step} exceeds {limit}"
+                    );
+                }
+                worst_knee = worst_knee
+                    .max((now.lower_leg_l - previous.lower_leg_l).abs())
+                    .max((now.lower_leg_r - previous.lower_leg_r).abs());
+                previous = now;
+            }
+            assert!(worst_knee > 0., "fps {fps}: knees did not move");
+        }
+    }
+
+    #[test]
+    fn knees_do_not_pop_when_stopping_or_between_packets() {
+        let turn = std::f32::consts::TAU;
+        for fps in [60., 144.] {
+            let dt = 1. / fps;
+            let limit = KNEE_RATE * dt + 1e-4;
+            let mut gait = PersonGait::default();
+            let mut phase = 0.;
+            // Walk to a steady pose with a bent knee, then mimic waiting's decay.
+            let omega = 1.3 * turn / STRIDE_LENGTH;
+            let stop_frames = ((2. * turn + 2.214) / omega * fps) as usize;
+            for _ in 0..stop_frames {
+                walk_frame(&mut gait, &mut phase, 1.3, dt);
+            }
+            assert!(
+                gait.knee_l > 0.02 || gait.knee_r > 0.02,
+                "fps {fps}: no bent knee before stopping"
+            );
+            let mut previous = test_angles(&gait);
+            for _ in 0..(fps * 2.5) as usize {
+                let mut swing = gait.swing + (0. - gait.swing) * (dt * 10.).min(1.);
+                if swing.abs() < 1e-3 {
+                    swing = 0.;
+                }
+                gait.advance(swing, dt);
+                let now = test_angles(&gait);
+                assert!((now.lower_leg_l - previous.lower_leg_l).abs() <= limit);
+                assert!((now.lower_leg_r - previous.lower_leg_r).abs() <= limit);
+                assert!((0. ..=KNEE_MAX + 1e-5).contains(&now.lower_leg_l));
+                assert!((0. ..=KNEE_MAX + 1e-5).contains(&now.lower_leg_r));
+                previous = now;
+                if gait.swing == 0. && gait.knee_l == 0. && gait.knee_r == 0. {
+                    break;
+                }
+            }
+            assert_eq!(gait.swing, 0.);
+            assert_eq!(gait.knee_l, 0.);
+            assert_eq!(gait.knee_r, 0.);
+            assert_eq!(test_angles(&gait), person_angles(0., 0., 0.));
+        }
+
+        // Packet gaps: a repeated swing keeps the rate and continues slewing smoothly.
+        let dt = 1. / 144.;
+        let limit = KNEE_RATE * dt + 1e-4;
+        let mut gait = PersonGait::default();
+        gait.advance(0.5, dt);
+        let after_change = gait.knee_l;
+        assert!(after_change > 0.);
+        let mut last = after_change;
+        for _ in 0..4 {
+            gait.advance(0.5, dt);
+            assert!((gait.knee_l - last).abs() <= limit);
+            assert!(gait.knee_l >= last - 1e-6, "held packet reverses the knee");
+            last = gait.knee_l;
+        }
+        assert!(gait.knee_l > after_change);
+
+        // Abrupt packet steps through a direction reversal stay slew-limited.
+        let mut previous_l = gait.knee_l;
+        let mut previous_r = gait.knee_r;
+        for swing in [
+            0.25_f32, 0.5, 0.75, 0.75, 0.5, 0.25, 0.0, -0.25, -0.25, -0.5,
+        ] {
+            for _ in 0..5 {
+                gait.advance(swing, dt);
+                assert!((gait.knee_l - previous_l).abs() <= limit + 1e-5);
+                assert!((gait.knee_r - previous_r).abs() <= limit + 1e-5);
+                previous_l = gait.knee_l;
+                previous_r = gait.knee_r;
+            }
+        }
+    }
+
+    #[test]
+    fn planted_sole_stays_on_the_ground_and_swing_sole_never_sinks() {
+        let (upper, lower) = (TEST_UPPER, TEST_LOWER);
+        let hip = upper + lower;
+        let straight = person_angles(1., 0., 0.);
+        let straight_drop = support_drop(upper, lower, &straight);
+        assert!((straight_drop - pelvis_drop(hip, straight.upper_leg_l)).abs() < 1e-5);
+
+        let mut gait = PersonGait::default();
+        let mut phase = 0.;
+        let dt = 1. / 60.;
+        let mut saw_mid_swing = false;
+        for frame in 0..(60. * 3.) as usize {
+            walk_frame(&mut gait, &mut phase, 1.3, dt);
+            if frame < 60 {
+                continue;
+            }
+            let a = test_angles(&gait);
+            let reach_l = leg_reach(upper, lower, a.upper_leg_l, a.lower_leg_l);
+            let reach_r = leg_reach(upper, lower, a.upper_leg_r, a.lower_leg_r);
+            let drop = support_drop(upper, lower, &a);
+            assert!((drop - (hip - reach_l.max(reach_r))).abs() < 1e-5);
+            let sole_l = hip - drop - reach_l;
+            let sole_r = hip - drop - reach_r;
+            assert!(
+                sole_l >= -1e-5 && sole_r >= -1e-5,
+                "a sole sank: left {sole_l}, right {sole_r}"
+            );
+            assert!(
+                sole_l.min(sole_r).abs() < 1e-5,
+                "planted sole left the ground: left {sole_l}, right {sole_r}"
+            );
+            if gait.knee_l > 0.95 * KNEE_MAX {
+                saw_mid_swing = true;
+                assert!(sole_l > 0.15, "swinging foot not lifted: {sole_l}");
+                assert!(sole_r.abs() < 1e-4, "planted sole floating: {sole_r}");
+            }
+        }
+        assert!(saw_mid_swing, "left knee never reached mid-swing");
+    }
+
+    #[test]
+    fn local_walker_and_remote_puppet_use_the_same_gait_rule() {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use std::time::Duration;
+        let dt = 1. / 60.;
+        let mut app = App::new();
+        app.add_plugins(TimePlugin);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+            dt,
+        )));
+        app.add_systems(Update, sync_person_gait);
+        let walker = app
+            .world_mut()
+            .spawn((
+                PedWalker {
+                    link: 0,
+                    forward: true,
+                    progress: 0.,
+                    speed: 1.3,
+                    jitter: 0.,
+                    phase: 0.,
+                    swing: 0.,
+                    next: None,
+                    waiting: false,
+                },
+                PersonGait::default(),
+            ))
+            .id();
+        let puppet = app
+            .world_mut()
+            .spawn((
+                NpcPedPose {
+                    look: 0,
+                    position: Vec3::ZERO,
+                    yaw: 0.,
+                    swing: 0.,
+                    roll: 0.,
+                },
+                PersonGait::default(),
+            ))
+            .id();
+        let mut saw_bend = false;
+        for frame in 0..=18 {
+            let target = (frame as f32 * dt * 6.).sin();
+            // Both input conventions reach PersonGait as the same positive swing.
+            if let Some(mut walker) = app.world_mut().get_mut::<PedWalker>(walker) {
+                walker.swing = -target * LEG_SWING;
+            }
+            if let Some(mut pose) = app.world_mut().get_mut::<NpcPedPose>(puppet) {
+                pose.swing = -target;
+            }
+            app.update();
+            let walker_gait = *app.world().entity(walker).get::<PersonGait>().unwrap();
+            let puppet_gait = *app.world().entity(puppet).get::<PersonGait>().unwrap();
+            assert!((walker_gait.swing - puppet_gait.swing).abs() < 1e-6);
+            assert!((walker_gait.knee_l - puppet_gait.knee_l).abs() < 1e-6);
+            assert!((walker_gait.knee_r - puppet_gait.knee_r).abs() < 1e-6);
+            saw_bend |= walker_gait.knee_l > 0.3 || walker_gait.knee_r > 0.3;
+        }
+        assert!(saw_bend, "the shared gait rule reached a bent knee");
     }
 
     #[test]
