@@ -730,7 +730,7 @@ def soften_under_chin_normals(v, nrm, neck_y, height, top_y):
 
 def drop_inverted_face_tris(v, f, nrm, neck_y, thr_deg=90.0):
     """얼굴 앞쪽에서 면 법선이 정점 법선과 thr_deg 넘게 어긋난 삼각형을 뺀다.
-    뒤집힌 작은 삼각형은 정점 법선과 반대로 보여 검은 얼룩이 된다 (정점 법선을 다시 구워도 남아서, 면 자체를 뺀다).
+    뒤집힌 작은 삼각형은 정점 법선과 반대로 보여 검은 얼룩이 된다. 기본은 면 자체만 빼고, --renorm-folded면 남은 면으로 법선도 다시 굽는다.
     """
     T = v[f]
     fn = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
@@ -740,7 +740,7 @@ def drop_inverted_face_tris(v, f, nrm, neck_y, thr_deg=90.0):
     c = T.mean(1)
     head = (c[:, 1] > neck_y - 0.08) & (np.abs(c[:, 0]) < 0.14) & (c[:, 2] > -0.02)
     bad = head & ((fn * vn).sum(1) < np.cos(np.radians(thr_deg)))
-    return f[~bad], int(bad.sum())
+    return f[~bad], int(bad.sum()), ~bad
 
 
 def build_person_glb(v_bind, nrm_bind, uv, jidx, jw, faces, J, tex_jpeg, name):
@@ -822,6 +822,7 @@ def main():
     ap.add_argument("--weight-smooth", type=int, default=60, help="관절 가중치 이웃 평균 반복 횟수")
     ap.add_argument("--min-faces", type=int, default=30, help="이보다 면이 적은 떠 있는 조각 제거")
     ap.add_argument("--min-edge", type=float, default=0.003, help="이보다 짧은 변을 가진 조각 삼각형 제거 (m)")
+    ap.add_argument("--renorm-folded", action="store_true", help="뒤집힌 면을 뺀 뒤 남은 면으로 정점 법선을 다시 굽는다 (사람 4 이마 줄용, 기본 꺼짐)")
     ap.add_argument("--web-top-y", type=float, default=0.0, help="이 높이(m) 아래에서 다리 사이를 가로지르는 웹 면을 버린다. 0이면 버리지 않음 (사람 0은 0.6)")
     ap.add_argument("--leg-gap", type=float, default=0.007, help="다리 분리에서 잘라낼 안쪽 막의 반폭 (m)")
     ap.add_argument("--crotch-max-loop", type=int, default=40, help="사타구니·골반 높이에서 메울 열린 경계 루프의 최대 정점 수")
@@ -948,7 +949,17 @@ def main():
         # 차트 분리 인덱스 재매핑 (f_split의 정점 순서는 orig 순서와 동일)
         v_bind2 = v_bind[orig]; nrm_bind2 = nrm_bind[orig]
         jidx2 = jidx[orig]; jw2 = jw[orig]
-        f_split, lower_info["inverted_face_tris"] = drop_inverted_face_tris(v_bind2, f_split, nrm_bind2, meta["neck_y"])
+        f_split, n_inv, keep = drop_inverted_face_tris(v_bind2, f_split, nrm_bind2, meta["neck_y"])
+        lower_info["inverted_face_tris"] = n_inv
+        if n_inv and args.renorm_folded:
+            # 뺀 면의 법선 기여를 없애려고 남은 면으로 정점 법선을 다시 굽고 턱 밑 보정을 다시 건다 (사람 4만 켬).
+            fc = faces[keep].copy()
+            if not np.array_equal(f_bind, faces):
+                fc = fc[:, ::-1].copy()
+            nrm_c = np.asarray(trimesh.Trimesh(vertices=v_bind, faces=fc, process=False).vertex_normals)
+            nrm_c, _ = soften_under_chin_normals(
+                v_bind, nrm_c, meta["neck_y"], args.height, float(v_bind[:, 1].max()))
+            nrm_bind2 = nrm_c[orig]
         glb_bytes = build_person_glb(v_bind2, nrm_bind2, uv, jidx2, jw2, f_split, J_bind, jpeg, suffix)
         with open(glb_path, "wb") as fh:
             fh.write(glb_bytes)
