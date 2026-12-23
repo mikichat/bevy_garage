@@ -29,7 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 from car_parts import (arch_liner_prim, box_corners, carve_arches, closest_on_mesh, ellipsoid_prim,  # noqa: E402
-                        mirror_parts, wheel_prims, wiper_prim)
+                        mirror_parts, wheel_prims)
 import car_decals  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
@@ -457,7 +457,7 @@ def shade(P, Nn, photos, L, W, H, cap=False):
 # 재질 번호 (텍셀 재질 지도의 값). 이름은 GLB 재질 이름 계약이다.
 MAT_NAMES = ["car_paint", "car_glass", "car_light_front", "car_light_rear", "car_signal_l", "car_signal_r", "car_trim"]
 MAT_PAINT, MAT_GLASS, MAT_LIGHT_F, MAT_LIGHT_R, MAT_SIG_L, MAT_SIG_R, MAT_TRIM = range(7)
-# 아틀라스 자유 영역 (u, v 중심): 흰 패치(번호판·사이드미러)와 어두운 패치(손잡이·와이퍼)
+# 아틀라스 자유 영역 (u, v 중심): 흰 패치(번호판·사이드미러)와 어두운 패치(손잡이)
 WHITE_UV = (0.57, 0.85)
 DARK_UV = (0.71, 0.85)
 AMBER_UV = (0.85, 0.85)                     # 방향지시등 타원체 (다각형이 없을 때)의 호박색 패치
@@ -549,7 +549,7 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
     if (~valid).any() and valid.any():
         ind = ndi.distance_transform_edt(~valid, return_distances=False, return_indices=True)
         out = out[ind[0], ind[1]]
-    # 자유 영역 패치: 번호판·사이드미러는 흰 패치, 손잡이·와이퍼는 어두운 패치, 방향지시등 대체 (호박색)
+    # 자유 영역 패치: 번호판·사이드미러는 흰 패치, 손잡이는 어두운 패치, 방향지시등 대체 (호박색)
     for (cu, cv), val in ((WHITE_UV, 0.92), (DARK_UV, 0.10)):
         m = (np.abs(u - cu) < 0.03) & (np.abs(v - cv) < 0.04)
         out[m] = val
@@ -559,12 +559,13 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
 
 
 PARTS = {
-    "sedan": {"mirror": (0.90, 1.05), "handles": (1.00, [0.85, -0.55]), "plate_y": 0.43, "wiper": (1.20, 1.00)},
-    "hatchback": {"mirror": (0.70, 1.05), "handles": (1.00, [0.55, -0.60]), "plate_y": 0.43, "wiper": (0.95, 1.00)},
-    "suv": {"mirror": (0.95, 1.12), "handles": (1.10, [0.95, -0.65]), "plate_y": 0.45, "wiper": (1.30, 1.15)},
-    "van": {"mirror": (1.25, 1.55), "handles": (1.20, [0.90, -0.20]), "plate_y": 0.55, "wiper": (2.00, 1.50)},
-    "bus": {"mirror": (4.70, 2.30), "handles": (1.30, [4.60]), "plate_y": 0.85, "wiper": (5.15, 2.00)},
-    "truck": {"mirror": (2.90, 2.00), "handles": (1.20, [2.10]), "plate_y": 0.60, "wiper": (3.35, 1.90)},
+    "sedan": {"mirror": (0.90, 1.05), "handles": (1.00, [0.85, -0.55]), "plate_y": 0.43},
+    "hatchback": {"mirror": (0.70, 1.05), "handles": (1.00, [0.55, -0.60]), "plate_y": 0.43},
+    "suv": {"mirror": (0.95, 1.12), "handles": (1.10, [0.95, -0.65]), "plate_y": 0.45},
+    "van": {"mirror": (1.25, 1.55), "handles": (1.20, [0.90, -0.20]), "plate_y": 0.55},
+    # 버스·트럭은 사이드미러 위치와 크기를 옆 사진 mirror 다각형에서 잡는다 (표 값은 다각형이 없을 때만 쓴다)
+    "bus": {"mirror": (4.70, 2.30), "mirror_fit": True, "handles": (1.30, [4.60]), "plate_y": 0.85},
+    "truck": {"mirror": (2.90, 2.00), "mirror_fit": True, "handles": (1.20, [2.10]), "plate_y": 0.60},
 }
 
 
@@ -831,7 +832,7 @@ def build_car(args, report):
         "car_trim": body_material("car_trim", one, 0.7, 0.0, decal_tex),
     }
     mat_paint = glb_mats["car_paint"]
-    mat_trim = body_material("car_trim", one, 0.7, 0.0)     # 부품 (번호판·손잡이·와이퍼·아치 라이너)은 차체 아틀라스를 쓴다
+    mat_trim = body_material("car_trim", one, 0.7, 0.0)     # 부품 (번호판·손잡이·아치 라이너)은 차체 아틀라스를 쓴다
     wheel_tex = glb.add_texture(glb.add_image(disc_jpeg, "image/jpeg", name="wheel_albedo"), samp)
     wheel_mat = glb.add_material({
         "name": "wheel",
@@ -878,10 +879,19 @@ def build_car(args, report):
             add_gap("arch_liner", ring)
     # 사이드미러: 앞 유리 앞 열 뒤쪽 (앞문 앞 모서리), 차체 표면에 스냅
     mz, my = pp["mirror"]
+    mrad = (0.05, 0.04, 0.075)
+    mir_poly = car_decals.load_mirrors(args.regions or REGION_FILE, kind).get("side")
+    if pp.get("mirror_fit") and mir_poly is not None:   # 옆 사진 mirror 다각형의 중심과 크기로 위치와 하우징 크기를 잡는다
+        if cfg["side_front"] == "right":
+            mir_poly = np.column_stack([rgb_s.shape[1] - 1 - mir_poly[:, 0], mir_poly[:, 1]])
+        zs_m = amap.z_of_col(mir_poly[:, 0])
+        ys_m = (ground - mir_poly[:, 1]) / hpx * H
+        mz, my = float(zs_m.mean()), float(ys_m.mean())
+        mrad = (mrad[0], 0.5 * float(np.ptp(ys_m)), 0.5 * float(np.ptp(zs_m)))
     report["mirror_z_m"] = round(float(mz), 3)
     for sx in (1.0, -1.0):
         P, _ = snap((sx * (float(wfun(my)) + 0.25), my, mz))
-        prims, pts = mirror_parts(glb, sx, P, WHITE_UV, mat_paint)
+        prims, pts = mirror_parts(glb, sx, P, WHITE_UV, mat_paint, radii=mrad)
         extra += prims
         add_gap("mirror", pts)
     # 번호판 (글자 없는 흰 판): 다각형이 있으면 그 중심과 크기를 쓴다, 없으면 표 값이다
@@ -896,13 +906,6 @@ def build_car(args, report):
             y = row_to_y(r, tr["rows"], tr["ys"])
         return (float((x.min() + x.max()) / 2), float((y.min() + y.max()) / 2),
                 float(x.max() - x.min()), float(y.max() - y.min()))
-    # 앞 와이퍼: 차체 표면에 눕힌다
-    wz, wy = pp["wiper"]
-    for sx in (1.0, -1.0):
-        Pw, Nw = snap((sx * 0.24, wy, wz))
-        ctr = Pw + Nw * 0.008
-        extra.append(wiper_prim(glb, float(ctr[0]), float(ctr[1]), float(ctr[2]), DARK_UV, mat_trim))
-        add_gap("wiper", box_corners(ctr, [0.23, 0.008, 0.012]))
     # 방향지시등 렌즈: 앞 등 상자의 바깥쪽 아래와 뒤 등 옆, 차체 표면에 스냅한 타원체
     sig_specs = []
     for x0, x1, y0_, y1_ in head3d:

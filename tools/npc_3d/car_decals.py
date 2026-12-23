@@ -30,7 +30,8 @@ SMOOTH_SIGMA = 1.5     # 부드러운 깊이 평활 (격자 칸)
 GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 + 차체 법선 0.3
 DEPTH_LIM_M = 0.08    # 이웃·부위 기준보다 이만큼 안쪽으로 꺼진 덮개 깊이 점은 고친다
 DIST_LIM_M = 0.03    # 덮개 꼭짓점은 원래 차체 표면에서 이보다 멀면 안 된다 (고정 취소 또는 삼각형 버림)
-NO_LONG_CHECK = {"windshield", "rear_window", "plate"}   # 기울어진 유리·번호판 면은 최대 변 검사에서 뺀다
+NO_LONG_CHECK = {"windshield", "rear_window", "plate"}   # 기울어진 유리·번호판 면은 긴 변 삼각형 제거에서 뺀다
+LONG_EDGE_M = 0.6   # 이보다 긴 변을 가진 덮개 삼각형은 버린다 (등화 안쪽 삼각형은 0.5 m 안팎, 본넷으로 늘어난 것은 0.6 m 넘음)
 STEEP_COS = float(np.cos(np.radians(80.0)))   # 투영 축과 이보다 작게 cos 하면 80도 넘게 기운 면
 SMALL_AREA_M2 = 0.005  # 이보다 작은 떠 있는 차체 조각은 버린다 (50 cm²)
 EDGE_FILL_PX = 8       # 덮개 다각형 밖 이 픽셀은 안쪽 색으로 채운다
@@ -40,7 +41,7 @@ PLANE = {"xy": ((0, 1), 2), "yz": ((1, 2), 0)}   # 평면: (가로·세로 좌�
 
 def load_decals(path, kind):
     """car_regions.json에서 차종의 덮개 다각형을 읽는다. 차종 항목이 없으면 ([], {})다.
-    점은 사진 원본 픽셀 좌표다 (왼쪽 위가 원점). 번호판 (plate)은 판의 위치와 크기만 준다. 미러는 쓰지 않는다."""
+    점은 사진 원본 픽셀 좌표다 (왼쪽 위가 원점). 번호판 (plate)은 판의 위치와 크기만 준다. 미러는 load_mirrors가 읽는다."""
     if not os.path.exists(path):
         return [], {}
     with open(path, encoding="utf-8") as fh:
@@ -65,6 +66,20 @@ def load_decals(path, kind):
                 raise ValueError(f"덮개 재질이 아니다: {r['material']} ({kind} {view} {name})")
             decals.append({"view": view, "mat": r["material"], "pts": pts, "name": name})
     return decals, plates
+
+
+def load_mirrors(path, kind):
+    """차종의 사이드미러 다각형 (뷰 -> 점, 사진 원본 픽셀 좌표). 없으면 {}다. 미러는 덮개가 아니라 부품 위치·크기에만 쓴다."""
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    out = {}
+    for view in VIEW_ORDER:
+        for r in data.get(kind, {}).get(view, {}).get("regions", []):
+            if r.get("name") == "mirror":
+                out[view] = np.asarray(r["points"], float)
+    return out
 
 
 def make_decal_atlas(photos):
@@ -405,6 +420,14 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
             tg = tg[~bad_t]
             if len(tg) == 0:
                 continue
+            # 가장 긴 변이 3 간격을 넘는 삼각형은 덮개로 쓰지 않는다. 자르지 않으니 그 밑 차체 색이 남는다 (등화 면이 본넷·범퍼로 늘어나는 것을 막음)
+            long_drop = 0
+            if d["name"] not in NO_LONG_CHECK:
+                long_ok = _edge_max(p3[tg]) <= LONG_EDGE_M
+                long_drop = int((~long_ok).sum())
+                tg = tg[long_ok]
+                if len(tg) == 0:
+                    continue
             dist_max = float(dist[tg].max())
             if d["mat"] == "car_glass":
                 X = p3[tg].reshape(-1, 3)
@@ -434,7 +457,7 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
                             "x0": grid["x0"], "y0": grid["y0"],
                             "xc": None if vname == "side" else float(ca[tg].mean()),
                             "fixed": nfix, "edge_max": float(edge.max()),
-                            "long": 0 if d["name"] in NO_LONG_CHECK else int((edge > 3 * spacing_m).sum()),
+                            "long": long_drop,
                             "faces": len(tg), "steep": steep, "dist_max": dist_max, "discarded": discarded})
     # 2) 차체를 덮개 경계에서 자른다 (앞·뒤 먼저, 옆은 나중)
     body = body_orig

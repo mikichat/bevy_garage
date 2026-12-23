@@ -1,4 +1,4 @@
-# 차량 작은 부품(사이드미러·번호판·문 손잡이·와이퍼), 입체 바퀴, 바퀴 아치 안쪽 라이너를 만든다
+# 차량 작은 부품(사이드미러·번호판·문 손잡이), 입체 바퀴, 바퀴 아치 안쪽 라이너를 만든다
 """차 GLB의 부품 기하. 모든 함수는 GlbBuilder와 재질 색인을 받아 primitive dict를 돌려준다.
 
 좌표: 차 중심 바닥이 원점, 정면 +Z, 왼쪽 +X (바퀴 L 노드 x > 0). 바퀴 노드 원점은 축 중심, y는 반지름이다.
@@ -94,12 +94,6 @@ def handle_prim(glb, x_sign, wall_x, y_h, z_h, uv, material):
     center = [x_sign * (wall_x + 0.01), y_h, z_h]
     axes = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])]
     return box_prim(glb, center, axes, [0.01, 0.012, 0.06], uv, material)
-
-
-def wiper_prim(glb, x_c, y_c, z_c, uv, material, length=0.46):
-    """와이퍼 팔: 앞 유리 아래 가로로 놓은 가는 상자."""
-    axes = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])]
-    return box_prim(glb, [x_c, y_c, z_c], axes, [length / 2, 0.008, 0.012], uv, material)
 
 
 def arch_liner_prim(glb, x_sign, wall_x, yc, zc, r_arch, uv, material, seg=24, depth=0.24):
