@@ -663,6 +663,10 @@ def build_car(args, report):
     tr = photo_table(msk_r, "rear", kind, H)
     # 덮개 다각형 밑 사진 색은 주변 도색으로 바꾼다 (차체 텍스처에 유리·등화·트림 색이 번지지 않게). 덮개 쪽은 원래 사진을 쓴다
     decals, plates = car_decals.load_decals(args.regions or REGION_FILE, kind)
+    if cfg["side_front"] == "right":   # 옆 사진을 뒤집었으니 옆 덮개 다각형의 열도 (너비 - 1 - 열)로 뒤집는다
+        for d in decals:
+            if d["view"] == "side":
+                d["pts"] = np.column_stack([rgb_s.shape[1] - 1 - d["pts"][:, 0], d["pts"][:, 1]])
     # 사진 좌우 중심은 짝 덮개 (등화, 방향지시등)의 중심 평균으로 두고, 반폭은 마스크 양 끝에서 재어 대칭으로 둔다
     cx_f = car_decals.photo_centre(decals, "front")
     cx_r = car_decals.photo_centre(decals, "rear")
