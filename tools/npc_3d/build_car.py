@@ -861,8 +861,8 @@ def build_car(args, report):
     tri_cz = tri_pos[:, :, 2].mean(axis=1)
     mid_side = (tri_mat == MAT_PAINT) & side_t & (np.abs(tri_n_avg[:, 0]) > 0.9) & \
         (np.abs(tri_cy - 0.5 * H) < 0.05 * H) & (np.abs(tri_cz) < 0.25 * L)
-    # 옆 벽의 윗모서리 (지붕 곡면으로 넘어가는 띠)도 옆 사진 윗부분을 받으므로 같이 고정한다
-    roof = (tri_mat == MAT_PAINT) & ((tri_n_avg[:, 1] > ROOF_NY) | side_t) & (tri_cy > ROOF_HEIGHT_FRAC * H)
+    # 옆 벽 (side_t)은 고정하지 않고 사진 텍스처를 그대로 쓴다. 옆 벽까지 넣으면 삼각형마다 다른 텍셀이 번갈아 붙어 승합차 옆면에 세로 줄무늬가 생긴다
+    roof = (tri_mat == MAT_PAINT) & (tri_n_avg[:, 1] > ROOF_NY) & (tri_cy > ROOF_HEIGHT_FRAC * H)
     # 보닛: 앞쪽 위 도색 (지붕 UV 고정 텍셀의 밝기 기준)
     hood = (tri_mat == MAT_PAINT) & (tri_n_avg[:, 1] > ROOF_NY) & (tri_cz > 0.25 * L) & (tri_cy < 0.8 * H)
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
