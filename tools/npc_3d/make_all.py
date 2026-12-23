@@ -36,7 +36,7 @@ DEFAULT_LOOKS = list(range(8))          # world/src/npc.rs PED_LOOKS = 8
 DEFAULT_KINDS = sorted(KINDS)           # sedan, hatchback, suv, van, bus, truck
 TRIPOSR_TIMEOUT = 1800
 CAR_WORKERS = 3                                   # 차종 동시 빌드 수 (PC를 다른 작업자와 나눠 쓰므로 3개까지)
-NEAR_TRIS_MAX = 14000                              # 근거리 전체 삼각형 상한 (고유 메시 기준, 막 포함)
+NEAR_TRIS_MAX = 16000                              # 근거리 전체 삼각형 상한 (고유 메시 기준, 막 포함)
 CAR_SPACING_SCALE = {"suv": 1.2, "bus": 1.35}    # 덮개 격자 간격 배율 (차종별 삼각형 수 조절). 나머지는 1.0
 
 

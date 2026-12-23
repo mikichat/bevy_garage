@@ -26,7 +26,7 @@ import build_car_far as far  # noqa: E402
 
 MEMBRANE_MAX = 600          # 막 면 수 상한
 MEMBRANE_MIN_FACES = 50     # 이보다 적은 여유면 막을 넣지 않는다 (근거리 GLB를 그대로 복사)
-NEAR_TRIS_MAX = 14000       # 근거리 차 전체 삼각형 수 상한 (고유 메시 기준, 막 포함). 넘으면 막 면을 먼저 줄인다
+NEAR_TRIS_MAX = 16000       # 근거리 차 전체 삼각형 수 상한 (고유 메시 기준, 막 포함). 넘으면 막 면을 먼저 줄인다
 INSET_STEPS = (0.015, 0.025, 0.040)   # 막을 안쪽으로 미는 거리 (m). 1.5 cm에서 시작해 실루엣 밖이 보이면 키운다
 ARCH_CLEAR = 1.25           # 바퀴 아치 제외 반지름 배수 (바퀴 반지름 x)
 ARCH_HALF_EXTRA = 0.10      # 바퀴 폭 절반에 더하는 여유 (m)
