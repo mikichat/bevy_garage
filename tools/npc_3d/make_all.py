@@ -38,7 +38,16 @@ TRIPOSR_TIMEOUT = 1800
 CAR_WORKERS = 3                                   # 차종 동시 빌드 수 (PC를 다른 작업자와 나눠 쓰므로 3개까지)
 NEAR_TRIS_MAX = 16000                              # 근거리 전체 삼각형 상한 (고유 메시 기준, 막 포함)
 CAR_SPACING_SCALE = {"suv": 1.2, "bus": 1.35}    # 덮개 격자 간격 배율 (차종별 삼각형 수 조절). 나머지는 1.0
-PERSON_EXTRA_ARGS = {4: ["--renorm-folded"]}          # 사람별 build_person 추가 인자 (기본 없음). 4번 이마 줄 수정용
+PERSON_BUILD = {                                 # 사람별 키 (m)와 build_person 추가 인자. 커밋된 assets/npc/person_N.glb를 구운 값
+    0: {"height": 1.62, "extra": ["--web-top-y", "0.6"]},   # 다리 사이 가로 웹 면 제거
+    1: {"height": 1.80, "extra": []},
+    2: {"height": 1.74, "extra": ["--head-blend", "base"]},
+    3: {"height": 1.64, "extra": ["--head-blend", "base"]},
+    4: {"height": 1.78, "extra": ["--renorm-folded"]},      # 이마 줄 수정 (뒤 법선 재굽기)
+    5: {"height": 1.58, "extra": []},
+    6: {"height": 1.76, "extra": []},
+    7: {"height": 1.66, "extra": []},
+}
 
 
 def run(cmd, dry, log=None):
@@ -59,6 +68,7 @@ def refine_file(src, dst, dry):
 
 
 def make_person(look, art, work, out, dry):
+    cfg = PERSON_BUILD[look]
     src_front = os.path.join(art, "cutouts", "people", f"look{look}_front.png")
     src_back = os.path.join(art, "cutouts", "people", f"look{look}_back.png")
     wdir = os.path.join(work, "people", f"look{look}")
@@ -73,7 +83,7 @@ def make_person(look, art, work, out, dry):
          "--raw", os.path.join(tri_dir, "raw.npz"), "--front", front, "--back", back,
          "--out", os.path.join(out, f"person_{look}.glb"),
          "--far-out", os.path.join(out, f"person_{look}_far.glb"),
-         "--work-dir", os.path.join(wdir, "build"), "--height", "1.7"] + PERSON_EXTRA_ARGS.get(look, []), dry)
+         "--work-dir", os.path.join(wdir, "build"), "--height", str(cfg["height"])] + cfg["extra"], dry)
 
 
 def car_log(kind, work, dry):

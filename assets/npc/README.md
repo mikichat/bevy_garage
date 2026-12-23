@@ -4,7 +4,7 @@
 
 - 근거리 `person_N.glb`: 3,994~4,046 삼각형, 텍스처 1024 JPEG, 약 0.26~0.30 MB.
 - 원거리 `person_N_far.glb`: 775~829 삼각형, 텍스처 512 JPEG, 약 0.07~0.08 MB.
-- 좌표계: Y-up, 정면 +Z, 발바닥 y=0, 키 약 1.70 m, 발 중심은 원점 근처.
+- 좌표계: Y-up, 정면 +Z, 발바닥 y=0, 키 약 1.58~1.80 m (사람마다 다르다), 발 중심은 원점 근처.
 - 관절 11개 (12개 이하). 스킨 메시이며 관절 노드 이름이 그대로 쓰인다.
 - 원본 생성: TripoSR (MIT 라이선스, 코드와 모델 모두 확인). 이미지 인코더 DINO ViT-B/16 (Apache-2.0).
 
@@ -36,11 +36,21 @@
 ## 재생성
 
 ```
-python tools/npc_3d/build_person.py --raw <raw.npz> --front <front 컷아웃> --back <back 컷아웃> \
-  --out assets/npc/person_0.glb --far-out assets/npc/person_0_far.glb --work-dir <작업 폴더>
+python tools/npc_3d/make_all.py --art-dir <art 폴더> --work-root <작업 폴더> --out-dir assets/npc --skip-cars
 ```
 
-컷아웃은 `tools/npc_3d/refine_cutout.py`로 먼저 정리한다 (알파 3px 깎기, 배경 halo 제거).
+사람 8명은 `make_all.py`가 굽는다 (`--skip-cars`를 빼면 차량도 굽는다). 각 사람은 컷아웃을 `refine_cutout.py`로 정리하고 (알파 3px 깎기, 배경 halo 제거), TripoSR로 원시 메시를 만든 뒤 `build_person.py`로 GLB를 만든다. 사람별 키와 추가 인자는 `make_all.py`의 `PERSON_BUILD`가 정하며 아래 표와 같다.
+
+| 사람 | `--height` (m) | 추가 인자 |
+|---|---|---|
+| 0 | 1.62 | `--web-top-y 0.6` |
+| 1 | 1.80 | 없음 |
+| 2 | 1.74 | `--head-blend base` |
+| 3 | 1.64 | `--head-blend base` |
+| 4 | 1.78 | `--renorm-folded` |
+| 5 | 1.58 | 없음 |
+| 6 | 1.76 | 없음 |
+| 7 | 1.66 | 없음 |
 
 person_2, person_3은 `--head-blend base`로 만든다. 다리 사이 가로 웹 면은 `--web-top-y 0.6`으로 사람 0에만 뺀다 (뒤에서 어둡게 보이는 원인. 옵션을 주지 않으면 이전 결과와 같다). 얼굴 앞쪽에서 면 법선이 정점 법선과 90도 넘게 어긋난 뒤집힌 삼각형은 빌드 때 뺀다 (검은 얼룩의 원인). 사람 4는 `--renorm-folded`로 만든다 (뺀 면 뒤에 정점 법선을 다시 구워 이마 줄을 없앤다. 다른 사람에게는 쓰지 않는다). 기본(z)은 옆머리와 볼에 흰 띠나 어두운 얼룩이 생겨 얼굴 3/4이 이전보다 나빠져서, 이 두 사람만 이전 머리 혼합을 쓴다.
 
