@@ -33,6 +33,7 @@ from car_parts import (arch_liner_prim, arch_span, box_corners, carve_arches, cl
 import car_decals  # noqa: E402
 import car_wheels  # noqa: E402
 import car_mirrors  # noqa: E402
+import car_paint  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
 # side_front: 옆 사진에서 앞쪽이 있는 쪽. 옆 사진 마스크는 load_side가 맡는다 (차종별 임계값 없음).
@@ -527,10 +528,14 @@ def pick_clean_uv(atlas, cand_uv, hood_uv, door_uv):
     cl, cs = lum[cr, cc], std[cr, cc]
     ok = (cl >= lo) & (cl <= hi)
     info = {"hood_median": round(ref_hood, 4), "door_median": round(ref_door, 4), "band": [round(lo, 4), round(hi, 4)]}
+    mid = 0.5 * (lo + hi)
     if not ok.any():
-        raise SystemExit(f"지붕 텍셀 후보가 없다: 보닛 중앙값 {ref_hood:.3f}, 문 중앙값 {ref_door:.3f}, 허용 구간 {lo:.3f}~{hi:.3f}")
+        # 보닛과 문의 밝기가 서로 달라 허용 구간에 텍셀이 없으면 (승합차: 보닛이 어두운 사진), 문 밝기에 가장 가까운 텍셀을 쓴다
+        ok = np.ones(cl.shape, dtype=bool)
+        mid = ref_door
+        info["fallback"] = "door_lum"
     idx = np.nonzero(ok)[0]
-    j = idx[np.argmin(cs[idx] + 1e-3 * np.abs(cl[idx] - 0.5 * (lo + hi)))]
+    j = idx[np.argmin(cs[idx] + 1e-3 * np.abs(cl[idx] - mid))]
     info.update({"texel": [int(cc[j]), int(cr[j])], "lum": round(float(cl[j]), 4), "std9": round(float(cs[j]), 4)})
     return np.array([(cc[j] + 0.5) / S, (cr[j] + 0.5) / S]), info
 
@@ -601,12 +606,13 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
 
 
 PARTS = {
-    "sedan": {"plate_y": 0.43},
-    "hatchback": {"plate_y": 0.43},
-    "suv": {"plate_y": 0.45},
-    "van": {"plate_y": 0.55},
-    "bus": {"plate_y": 0.85},
-    "truck": {"plate_y": 0.60},
+    # mirror: 도색 정리 (car_paint)가 사진 속 미러 자리를 채울 때 쓰는 (z, y) 표 값. 미러 모델은 car_mirrors가 사진 다각형에서 만든다.
+    "sedan": {"mirror": (0.90, 1.05), "plate_y": 0.43},
+    "hatchback": {"mirror": (0.70, 1.05), "plate_y": 0.43},
+    "suv": {"mirror": (0.95, 1.12), "plate_y": 0.45},
+    "van": {"mirror": (1.25, 1.55), "plate_y": 0.55},
+    "bus": {"mirror": (4.70, 2.30), "plate_y": 0.85},
+    "truck": {"mirror": (2.90, 2.00), "plate_y": 0.60},
 }
 
 
@@ -862,8 +868,9 @@ def build_car(args, report):
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
     body_rows = np.zeros(atlas.shape[:2], dtype=bool)
     body_rows[: int(round(BODY_V * atlas.shape[0]))] = True
-    atlas = car_decals.soften_dark(atlas, body_rows)
-    # 지붕 UV 고정: 최종 아틀라스에서 옆 중간 높이 도색 텍셀 하나를 고른다 (soften_dark 뒤에 골라야 밝기가 맞다)
+    mz0, my0 = PARTS[kind]["mirror"]   # 사이드미러 자리 (부품 규칙 차종은 표 값을 쓴다)
+    atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind, mirror_yz=(my0, mz0, 0.04, 0.075))
+    # 지붕 UV 고정: 최종 아틀라스(도색 정리 뒤)에서 옆 중간 높이 도색 텍셀 하나를 고른다 (정리 뒤에 골라야 밝기가 맞다)
     if mid_side.any() and roof.any() and hood.any():
         roof_uv, roof_info = pick_clean_uv(atlas, tri_uvv[mid_side].reshape(-1, 2),
                                            tri_uvv[hood].reshape(-1, 2), tri_uvv[mid_side].reshape(-1, 2))
