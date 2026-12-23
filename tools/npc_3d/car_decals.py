@@ -38,7 +38,8 @@ MIRROR_FILL_ITERS = 20000   # 라플라스 채우기 반복 상한
 MIRROR_FILL_TOL = 1e-7     # 라플라스 채우기 수렴 기준 (m)
 PROUD_STEP_M = 0.01   # 가림 검사 광선 간격 (m)
 PROUD_PUSH_M = 0.005  # 가림을 없앨 때 앞선 거리에 더해 더 안쪽으로 미는 거리 (m)
-PROUD_GAP_M = 0.005   # 차체는 덮개보다 이만큼 이상 안쪽이어야 한다 (이보다 얕은 광선도 가림으로 셈해 민다) (m)
+PROUD_GAP_M = 0.002   # 차체는 덮개보다 이만큼 이상 안쪽이어야 한다 (이보다 얕은 광선도 가림으로 셈해 민다) (m)
+PROUD_TAPER_M = 0.03  # 그 여유는 덮개 가장자리에서 0으로 시작해 이 거리 안쪽에서 PROUD_GAP_M까지 커진다 (가장자리 찢어짐 방지) (m)
 PROUD_ROUNDS = 60     # 가림을 없애는 반복 상한 (넘으면 빌드 실패)
 PRESS_ITERS = 4        # 법선 방향 누르기 되풀이 수 (목표와 가중치를 매번 다시 잰다)
 CLEAR_SMOOTH = 2       # 가림 제거 밀기를 이웃과 평균하는 횟수 (밀기 뒤 광선을 다시 쏜다)
@@ -436,11 +437,12 @@ def _proud_rays(pos, regions):
         s_b = sign * (bb * bW[tb]).sum(axis=1)
         s_d = sign * (db * dW[td]).sum(axis=1)
         # 덮개는 광선 쪽 면에 있어야 한다 (s_d > 0). 이 자리에 쪽 덮개가 없으면 반대쪽 덮개가 잡히므로 셈하지 않는다
-        ids = np.nonzero(okb & okd & (s_d > 0) & (s_b > s_d - PROUD_GAP_M))[0]
+        gap = PROUD_GAP_M * np.clip(shapely.distance(mpoly.exterior, shapely.points(q)) / PROUD_TAPER_M, 0.0, 1.0)
+        ids = np.nonzero(okb & okd & (s_d > 0) & (s_b > s_d - gap))[0]
         if len(ids) == 0:
             continue
         tri_ids.append(bsel[tb[ids]])
-        amts.append(s_b[ids] - s_d[ids] + PROUD_GAP_M)
+        amts.append(s_b[ids] - s_d[ids] + gap[ids])
         wis.append(np.full(len(ids), wi))
         signs.append(np.full(len(ids), sign))
         rids.append(np.full(len(ids), len(keys) - 1))
