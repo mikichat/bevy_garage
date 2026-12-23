@@ -1,27 +1,22 @@
-# 차 바퀴(타이어·휠) 생성기: 차종별 입체 바퀴 메시와 512 아틀라스 텍스처를 만든다
+# 차 바퀴(타이어·휠) 생성기: 차종별 입체 바퀴 메시와 타이어용 512 아틀라스 텍스처를 만든다
 """차 바퀴 생성기 (tools/npc_3d/car_wheels.py).
 
 공개 함수:
   wheel_texture_jpeg(kind) -> bytes   바퀴 알베도 JPEG (512x512, 한 장에 영역을 나눠 담는다)
   wheel_texture_image(kind) -> np.uint8 (512,512,3)  위 텍스처 배열 (검사·미리보기용)
-  wheel_prims(glb, radius, width, material, kind) -> {"L": prim, "R": prim}
+  wheel_prims(glb, radius, width, mats, kind) -> {"L": [prim...], "R": [prim...]}
+    재질별로 나눈 프리미티브 묶음. mats = {"tire": 고무 (텍스처), "metal": 은색, "dark": 어두운 안쪽, "disc": 브레이크 디스크}
 
 좌표: 바퀴 노드 원점 = 축 중심, +X = 왼쪽 바퀴 바깥쪽. 메시는 X축 둘레로 회전 대칭이고
 |X| <= width/2, 반지름 <= radius 안에 들어간다. 노드 이름·위치·재질 이름('wheel')은 build_car.py가 그대로 정한다.
 바깥 면(+X)에만 살·허브·브레이크를 상세히 만들고, 안쪽 면(-X)은 타이어 안쪽 옆면과 어두운 안쪽 캡으로 막는다.
 R 메시는 L 메시를 X로 거울 반전한 것이다 (감기 순서 반전).
 
-텍스처 한 장(512x512)에 영역을 나눠 담는다. 샘플러는 repeat이며, 트레드는 u=0..1을 한 바퀴로 쓴다.
+타이어 텍스처 한 장(512x512)만 쓴다. 샘플러는 repeat이며, 트레드는 u=0..1을 한 바퀴로 쓴다.
   TREAD     고무 트레드: 가로 홈·사이프 무늬, 둘레 홈 그늘 (무늬 텍스처)
   SIDEWALL  고무 옆면 단면 그늘 (단색에 가까운 그늘 패치)
-  ALLOY     알루미늄 살·허브 받침 브러시 무늬 (단색에 가까운 금속 패치)
-  HUBCAP    허브 캡 동심원 무늬
-  RIMLIP    림 입술 단면 그늘
-  BOLT      볼트 머리 금속 그늘
-  BRAKE     브레이크 디스크: 슬롯·드릴 구멍 무늬 (각도-반지름 좌표)
-  DARK      살 뒤 차단판·타이어 안쪽 캡 (단색 어두운 패치)
-  HUBDARK   상용차 어두운 허브 캡
-  STEEL     상용차 철제 휠 판: 구멍 둘레 그늘·단조 그늘 (각도-반지름 좌표)
+금속 부분 (살·림·허브·볼트·철제 판)은 텍스처 없이 재질 색을 쓴다. 살·림은 은색, 안쪽 통·차단판·구멍 뒤는 거의 검은색,
+브레이크 디스크는 어두운 금속이다. 재질 이름은 wheel (타이어), wheel_metal, wheel_dark, wheel_disc.
 
 차종별 모양 (옆 사진의 바퀴를 보고 정했다):
   sedan      5살 알루미늄, 볼트 5
@@ -41,12 +36,11 @@ from scipy import ndimage as ndi
 from glb_writer import make_primitive
 
 TEX = 512
-TRI_LIMIT = 1500
+TRI_LIMIT = 1600     # 바퀴 한 개 삼각형 상한 (살 반타원 단면 포함)
 
 # ---- 텍스처 팔레트 (sRGB 0..255) ----
 RUBBER = (30.0, 31.0, 33.0)
 RUBBER_DARK = (8.0, 8.0, 9.0)
-SILVER = (201.0, 205.0, 210.0)
 
 # ---- 아틀라스 영역 (x0, y0, x1, y1), y는 위에서 아래 ----
 R_TREAD = (0, 0, 512, 128)
@@ -112,8 +106,8 @@ X_BACK = 0.84            # 차단판 x / hw
 X_BRAKE = 0.875          # 브레이크 디스크 x / hw
 X_PAD = 0.950            # 허브 받침 면 x / hw
 X_CAP = 0.985            # 허브 캡 윗면 x / hw
-X_SPOKE_HUB = 0.985      # 살 능선 x (허브 쪽) / hw
-X_SPOKE_RIM = 0.924      # 살 능선 x (림 쪽) / hw
+X_SPOKE_HUB = 0.930      # 살 능선 x (허브 쪽) / hw
+X_SPOKE_RIM = 0.980      # 살 능선 x (림 쪽) / hw (림 쪽으로 갈수록 바깥으로 나온다)
 SPOKE_DROP_HUB = 0.050   # 살 능선과 살 옆면 높이 차 (허브 쪽) / hw: 단면을 V자로 만들어 입체감
 SPOKE_DROP_RIM = 0.006   # 살 능선과 살 옆면 높이 차 (림 쪽) / hw
 SPOKE_BASE = 0.030       # 살이 박히는 허브 받침 반지름 / Rr
@@ -135,6 +129,11 @@ TREAD_FRAC = 0.80        # 트레드 반폭 / hw
 GROOVE_POS = (-0.42, 0.0, 0.42)   # 둘레 홈 중심 / 트레드 반폭
 GROOVE_HALF = 0.065      # 둘레 홈 반폭 / 트레드 반폭
 DISH = 0.030             # 철제 휠 판 오목함 / hw
+SPOKE_WIDTH_SCALE = 0.575  # 살 폭 배율 (이전 폭의 55~60%)
+SPOKE_ARC_SEG = 2        # 살 단면 반타원 분할 (능선에서 옆 모서리까지). 가운데가 볼록하다
+BRAKE_RIM_FRAC = 0.65    # 브레이크 디스크 바깥 반지름 / 림 반지름 Rr
+TAG_TIRE, TAG_METAL, TAG_DARK, TAG_DISC = "tire", "metal", "dark", "disc"
+TAGS = (TAG_TIRE, TAG_METAL, TAG_DARK, TAG_DISC)   # 재질 태그 (wheel_prims가 재질별로 나눈다)
 
 
 def _style(kind):
@@ -217,153 +216,8 @@ def _paint_sidewall(arr):
     np.clip(sub, 0, 255, out=sub)
 
 
-def _paint_alloy(arr):
-    x0, y0, x1, y1 = R_ALLOY
-    h, w = y1 - y0, x1 - x0
-    sub = arr[y0:y1, x0:x1]
-    rng = np.random.default_rng(13)
-    rows = ndi.gaussian_filter1d(rng.normal(0.0, 5.0, h), 1.1)
-    grain = rng.normal(0.0, 2.2, (h, w))
-    grad = np.linspace(5.0, -5.0, h)[:, None]
-    base = np.array(SILVER, dtype=float)[None, None, :]
-    rgb = base + (rows[:, None] + grad + grain)[..., None] * np.array((0.96, 1.0, 1.04))[None, None, :]
-    sub[:] = rgb
-    np.clip(sub, 0, 255, out=sub)
-
-
-def _paint_hubcap(arr):
-    x0, y0, x1, y1 = R_HUBCAP
-    h, w = y1 - y0, x1 - x0
-    yy, xx = np.mgrid[0:h, 0:w].astype(float)
-    sx = (xx + 0.5) / w * 2.0 - 1.0
-    sy = (yy + 0.5) / h * 2.0 - 1.0
-    rad = np.hypot(sx, sy)
-    ang = np.arctan2(sy, sx)
-    val = np.interp(rad, [0.0, 0.08, 0.14, 0.18, 0.22, 0.40, 0.52, 0.58, 0.64, 0.69, 0.73, 0.80, 0.90, 1.0],
-                    [208.0, 186.0, 130.0, 112.0, 152.0, 176.0, 200.0, 226.0, 214.0, 168.0, 176.0, 190.0, 176.0, 126.0])
-    val += 4.0 * np.cos(ang - 0.8) * np.clip((rad - 0.2) / 0.55, 0.0, 1.0)
-    rng = np.random.default_rng(14)
-    val += rng.normal(0.0, 2.0, (h, w))
-    rgb = np.clip(val, 0, 255)[..., None] * np.array((0.985, 1.0, 1.035))[None, None, :]
-    arr[y0:y1, x0:x1] = np.clip(rgb, 0, 255)
-
-
-def _paint_rimlip(arr):
-    x0, y0, x1, y1 = R_RIMLIP
-    h, w = y1 - y0, x1 - x0
-    tt = (np.arange(w) + 0.5) / w
-    val = np.interp(tt, [0.0, 0.10, 0.22, 0.30, 0.38, 0.50, 0.62, 0.75, 0.88, 1.0],
-                    [142.0, 190.0, 224.0, 236.0, 228.0, 205.0, 186.0, 172.0, 166.0, 140.0])
-    rng = np.random.default_rng(15)
-    rgb = val[None, :, None] * np.array((0.985, 1.0, 1.035))[None, None, :] + rng.normal(0.0, 2.0, (h, w))[..., None]
-    arr[y0:y1, x0:x1] = np.clip(rgb, 0, 255)
-
-
-def _paint_bolt(arr):
-    x0, y0, x1, y1 = R_BOLT
-    h, w = y1 - y0, x1 - x0
-    yy, xx = np.mgrid[0:h, 0:w].astype(float)
-    sx = (xx + 0.5) / w * 2.0 - 1.0 - 0.12
-    sy = (yy + 0.5) / h * 2.0 - 1.0 + 0.12
-    rad = np.hypot(sx, sy)
-    val = np.interp(rad, [0.0, 0.15, 0.45, 0.72, 0.86, 1.0], [244.0, 238.0, 212.0, 168.0, 120.0, 62.0])
-    rgb = val[..., None] * np.array((0.985, 1.0, 1.035))[None, None, :]
-    arr[y0:y1, x0:x1] = np.clip(rgb, 0, 255)
-
-
-def _paint_dark(arr):
-    x0, y0, x1, y1 = R_DARK
-    h, w = y1 - y0, x1 - x0
-    rng = np.random.default_rng(16)
-    sub = np.full((h, w, 3), (18.0, 18.0, 20.0))
-    sub += rng.normal(0.0, 1.2, (h, w, 1))
-    arr[y0:y1, x0:x1] = np.clip(sub, 0, 255)
-
-
-def _paint_hubdark(arr):
-    x0, y0, x1, y1 = R_HUBDARK
-    h, w = y1 - y0, x1 - x0
-    yy, xx = np.mgrid[0:h, 0:w].astype(float)
-    sx = (xx + 0.5) / w * 2.0 - 1.0
-    sy = (yy + 0.5) / h * 2.0 - 1.0
-    rad = np.hypot(sx, sy)
-    ang = np.arctan2(sy, sx)
-    val = np.interp(rad, [0.0, 0.30, 0.48, 0.56, 0.64, 0.74, 0.86, 1.0],
-                    [82.0, 68.0, 60.0, 42.0, 62.0, 56.0, 44.0, 28.0])
-    val += 8.0 * np.cos(ang - 0.8) * np.clip((rad - 0.25) / 0.5, 0.0, 1.0)
-    rgb = np.clip(val, 0, 255)[..., None] * np.array((0.97, 1.0, 1.05))[None, None, :]
-    arr[y0:y1, x0:x1] = np.clip(rgb, 0, 255)
-
-
-def _paint_brake(arr):
-    """브레이크 디스크: 안쪽 허브 자리(어두움) -> 회색 마찰면 -> 바깥 테 -> 슬롯 얇게 -> 작은 드릴 구멍."""
-    x0, y0, x1, y1 = R_BRAKE
-    h, w = y1 - y0, x1 - x0
-    yy, xx = np.mgrid[0:h, 0:w].astype(float)
-    uu = (xx + 0.5) / w
-    tt = (yy + 0.5) / h          # 0 안쪽(허브 쪽) -> 1 바깥
-    val = np.interp(tt, [0.0, 0.10, 0.17, 0.24, 0.40, 0.62, 0.80, 0.88, 0.94, 0.97, 1.0],
-                    [58.0, 74.0, 92.0, 118.0, 124.0, 118.0, 114.0, 132.0, 150.0, 140.0, 92.0])
-    val += 4.0 * np.sin(tt * math.pi * 24.0)
-    # 슬롯 10개 (마찰면 중간만, 가늘게)
-    ns = 10
-    ph = uu * ns
-    ds = np.abs(ph - np.round(ph)) / ns
-    wslot = 0.007
-    m = np.clip((wslot - ds) / 0.003 + 0.5, 0.0, 1.0)
-    band = np.clip((tt - 0.30) / 0.03, 0.0, 1.0) * np.clip((0.80 - tt) / 0.03, 0.0, 1.0)
-    val = val * (1.0 - 0.55 * m * band)
-    # 작은 드릴 구멍 두 줄 (서로 떨어진 점)
-    nd = 24
-    for trow in (0.44, 0.66):
-        phd = uu * nd
-        dd = np.abs(phd - np.round(phd)) / nd
-        dot = (dd * w) ** 2 + ((tt - trow) * h) ** 2
-        rr = 1.6
-        md = np.clip((rr - np.sqrt(dot)) / 1.0 + 0.5, 0.0, 1.0)
-        val = val * (1.0 - 0.55 * md)
-    rng = np.random.default_rng(17)
-    val += rng.normal(0.0, 1.6, (h, w))
-    rgb = np.clip(val, 0, 255)[..., None] * np.array((0.97, 0.99, 1.03))[None, None, :]
-    arr[y0:y1, x0:x1] = np.clip(rgb, 0, 255)
-
-
-def _paint_steel(arr, style):
-    x0, y0, x1, y1 = R_STEEL
-    h, w = y1 - y0, x1 - x0
-    yy, xx = np.mgrid[0:h, 0:w].astype(float)
-    uu = (xx + 0.5) / w
-    rho = 1.0 - (yy + 0.5) / h          # 1 바깥 -> 0 중심
-    val = np.interp(rho, [0.0, 0.25, 0.45, 0.60, 0.74, 0.86, 0.93, 0.975, 1.0],
-                    [96.0, 126.0, 154.0, 172.0, 184.0, 196.0, 212.0, 220.0, 186.0])
-    # 동심 단조 줄
-    val += 3.5 * np.sin(rho * math.pi * 14.0)
-    holes = style.get("holes")
-    if holes:
-        r_h = style["hole_r"]
-        a = style["hole_a"]
-        rlip = R_LIP_IN
-        rho_h = (r_h / rlip)
-        a_rho = a / rlip
-        phi = math.asin(min(0.95, a / r_h))
-        rx = 1.22 * w * phi / (2.0 * math.pi)
-        ry = 1.22 * a_rho * h
-        dy = (rho - rho_h) * h
-        shadow = np.zeros_like(val)
-        for k in range(holes):
-            uk = (k + 0.5) / holes
-            dx = ((uu - uk + 0.5) % 1.0 - 0.5) * w
-            d2 = (dx / rx) ** 2 + (dy / ry) ** 2
-            shadow = np.maximum(shadow, np.clip((1.55 - d2) / 0.9, 0.0, 1.0))
-        val = val * (1.0 - 0.42 * shadow)
-    rng = np.random.default_rng(18)
-    val += rng.normal(0.0, 2.0, (h, w))
-    rgb = np.clip(val, 0, 255)[..., None] * np.array((0.985, 1.0, 1.035))[None, None, :]
-    arr[y0:y1, x0:x1] = np.clip(rgb, 0, 255)
-
-
 def wheel_texture_image(kind):
-    """바퀴 알베도 아틀라스 (512,512,3) uint8. kind에 따라 철제 휠 판 무늬가 달라진다."""
+    """타이어 알베도 아틀라스 (512,512,3) uint8. 트레드와 옆면만 그린다."""
     st = _style(kind)
     arr = np.zeros((TEX, TEX, 3), dtype=float)
     arr[:] = (20.0, 20.0, 22.0)
@@ -372,14 +226,6 @@ def wheel_texture_image(kind):
     tw = 1.0
     _paint_tread(arr, style_for_tread, tw)
     _paint_sidewall(arr)
-    _paint_alloy(arr)
-    _paint_hubcap(arr)
-    _paint_rimlip(arr)
-    _paint_bolt(arr)
-    _paint_dark(arr)
-    _paint_hubdark(arr)
-    _paint_brake(arr)
-    _paint_steel(arr, st)
     return np.clip(arr + 0.5, 0, 255).astype(np.uint8)
 
 
@@ -401,6 +247,8 @@ class _Mesh:
         self.nrm = []
         self.uv = []
         self.idx = []
+        self.tags = []      # 삼각형마다 재질 태그
+        self.cur = TAG_TIRE  # 지금 만드는 부분의 태그
 
     def vert(self, p, n, uv):
         self.pos.append((float(p[0]), float(p[1]), float(p[2])))
@@ -410,6 +258,7 @@ class _Mesh:
 
     def tri(self, a, b, c):
         self.idx.extend((a, b, c))
+        self.tags.append(self.cur)
 
     def count(self):
         return len(self.idx) // 3
@@ -573,6 +422,7 @@ def _build_wheel(radius, width, kind):
     _lathe(m, prof, TIRE_SEG, seg_uvs, crease_deg=42.0)
 
     # ---------- 안쪽(-X) 캡: 타이어 안쪽 비드를 어두운 원판으로 막는다 ----------
+    m.cur = TAG_DARK
     uv_dark = _uv_in(R_DARK, 0.5, 0.5)
     n_in = np.array([-1.0, 0.0, 0.0])
     ring_p, ring_n, ring_uv = [], [], []
@@ -590,9 +440,13 @@ def _build_wheel(radius, width, kind):
     for i in range(len(lip_prof) - 1):
         seg_uvs.append((_c(_uv_in(R_RIMLIP, lip_su[i], 0.5, 2, 8)),
                         _c(_uv_in(R_RIMLIP, lip_su[i + 1], 0.5, 2, 8))))
-    _lathe(m, lip_prof, LIP_SEG, seg_uvs, crease_deg=35.0)
+    m.cur = TAG_METAL      # 림 입술과 림 면
+    _lathe(m, lip_prof[:3], LIP_SEG, seg_uvs[:2], crease_deg=35.0)
+    m.cur = TAG_DARK       # 림 안쪽 통 (살 사이로 보인다)
+    _lathe(m, lip_prof[2:], LIP_SEG, seg_uvs[2:], crease_deg=35.0)
 
     # ---------- 차단판: 살·구멍 뒤로 배경/차체가 비치지 않게 막는 어두운 원판 (+X) ----------
+    m.cur = TAG_DARK
     n_pos = np.array([1.0, 0.0, 0.0])
     r_bk = BACK_COVER * r_lip_in
     ring_p, ring_n, ring_uv = [], [], []
@@ -614,8 +468,9 @@ def _add_alloy_face(m, st, R, hw, Rr, r_lip_in, x_rim, x_br, x_back):
     uri = np.array  # alias brevity
 
     # ---------- 브레이크 디스크: 살 뒤 어두운 원판 앞의 회색 고리 (각도-반지름 UV) ----------
+    m.cur = TAG_DISC
     r_bi = 0.28 * Rr
-    r_bo = 0.84 * Rr
+    r_bo = BRAKE_RIM_FRAC * Rr
     n_br = BRAKE_SEG
     for j in range(n_br):
         a0 = 2.0 * math.pi * j / n_br
@@ -635,6 +490,7 @@ def _add_alloy_face(m, st, R, hw, Rr, r_lip_in, x_rim, x_br, x_back):
         uv_o1, uv_i1 = buv(a1, r_bo), buv(a1, r_bi)
         _face(m, [p_i0, p_o0, p_o1, p_i1], [uv_i0, uv_o0, uv_o1, uv_i1], (1.0, 0.0, 0.0))
 
+    m.cur = TAG_METAL
     # ---------- 허브 받침 원판 ----------
     pad_r = st["pad_r"] * Rr
     r_cap = st["cap_r"] * Rr
@@ -705,18 +561,25 @@ def _add_alloy_face(m, st, R, hw, Rr, r_lip_in, x_rim, x_br, x_back):
                   [base_uv[j], base_uv[j2], top_uv[j2], top_uv[j]], ref)
     # ---------- 안쪽 허브 받침 실린더 벽: 받침 원판과 차단판 사이를 닫는다 ----------
     # (살 사이로 받침 옆면이 보이지 않게 받침 원판 아래를 어두운 벽으로 막는다)
+    m.cur = TAG_DARK
     wall_prof = [(x_back, pad_r), (x_pad, pad_r)]
     seg_uvs = [(_c(_uv_in(R_DARK, 0.5, 0.5)), _c(_uv_in(R_DARK, 0.5, 0.5)))]
     _lathe(m, wall_prof, INNER_CAP_SEG, seg_uvs, crease_deg=30.0)
 
 
 def _add_spoke(m, th, r_start, r_end, st, hw, Rr, n_ring):
+    """살 하나: 허브 쪽에서 림 쪽으로 뻗는 반타원 단면 막대. 가운데 능선이 옆 모서리보다 솟아 가운데가 볼록하다.
+    능선은 림 쪽으로 갈수록 바깥 (+X)으로 나온다. 살은 은색 (금속)이다."""
+    m.cur = TAG_METAL
     ur = np.array([0.0, math.cos(th), math.sin(th)])
     ut = np.array([0.0, -math.sin(th), math.cos(th)])
     ex = np.array([1.0, 0.0, 0.0])
-    w_hub, w_rim = st["spoke_w_hub"], st["spoke_w_rim"]
+    w_hub = st["spoke_w_hub"] * SPOKE_WIDTH_SCALE
+    w_rim = st["spoke_w_rim"] * SPOKE_WIDTH_SCALE
     power = st["spoke_power"]
     x_base = X_BACK * hw
+    K = SPOKE_ARC_SEG
+    qs = [(math.pi / 2.0) * k / K for k in range(K + 1)]   # q=0 능선, q=pi/2 옆 모서리
 
     def ring(t):
         r = r_start + (r_end - r_start) * t
@@ -724,47 +587,45 @@ def _add_spoke(m, th, r_start, r_end, st, hw, Rr, n_ring):
         xr = hw * (X_SPOKE_HUB + (X_SPOKE_RIM - X_SPOKE_HUB) * t)
         dr = hw * (SPOKE_DROP_HUB + (SPOKE_DROP_RIM - SPOKE_DROP_HUB) * t)
         xe = xr - dr
-        C = xr * ex + r * ur
-        E1 = xe * ex + r * ur + w * ut
-        E2 = xe * ex + r * ur - w * ut
+        # 반타원: x = xe + dr cos q, 옆 방향 = side * w sin q
+        top = {side: [(xe + dr * math.cos(q)) * ex + r * ur + side * w * math.sin(q) * ut for q in qs]
+               for side in (1, -1)}
         B1 = x_base * ex + r * ur + w * ut
         B2 = x_base * ex + r * ur - w * ut
-        return t, C, E1, E2, B1, B2
+        return t, dr, w, top, B1, B2
 
     ts = [k / n_ring for k in range(n_ring + 1)]
     rings = [ring(t) for t in ts]
 
-    def uv_top(t, side):
-        # side: +1 능선->+옆면, -1 능선->-옆면
-        su = 0.12 + 0.76 * t
-        sv = 0.5 + 0.30 * side
-        return _uv_in(R_ALLOY, su, sv, 2, 2)
-
-    def uv_ridge(t):
-        return _uv_in(R_ALLOY, 0.12 + 0.76 * t, 0.5, 2, 2)
+    def uv_top(t, side, k):
+        return _uv_in(R_ALLOY, 0.12 + 0.76 * t, 0.5 + 0.30 * side * k / K, 2, 2)
 
     def uv_side(t):
         return _uv_in(R_ALLOY, 0.12 + 0.76 * t, 0.12, 2, 2)
 
-    ref_top_p = _norm(ex + 0.55 * ut)
-    ref_top_n = _norm(ex - 0.55 * ut)
-    ref_side_p = _norm(ut + 0.15 * ex)
-    ref_side_n = _norm(-ut + 0.15 * ex)
     for i in range(n_ring):
-        t0, Ca, E1a, E2a, B1a, B2a = rings[i]
-        t1, Cb, E1b, E2b, B1b, B2b = rings[i + 1]
-        _face(m, [Ca, E1a, E1b, Cb], [uv_ridge(t0), uv_top(t0, 1), uv_top(t1, 1), uv_ridge(t1)], ref_top_p)
-        _face(m, [Ca, E2a, E2b, Cb], [uv_ridge(t0), uv_top(t0, -1), uv_top(t1, -1), uv_ridge(t1)], ref_top_n)
-        _face(m, [E1a, B1a, B1b, E1b], [uv_side(t0), uv_side(t0), uv_side(t1), uv_side(t1)], ref_side_p)
-        _face(m, [E2a, B2a, B2b, E2b], [uv_side(t0), uv_side(t0), uv_side(t1), uv_side(t1)], ref_side_n)
+        t0, dr0, w0, top0, B1a, B2a = rings[i]
+        t1, dr1, w1, top1, B1b, B2b = rings[i + 1]
+        for side in (1, -1):
+            for k in range(K):
+                q = (k + 0.5) * (math.pi / 2.0) / K
+                nvec = _norm(ex * (math.cos(q) / dr0) + side * ut * (math.sin(q) / w0))
+                _face(m, [top0[side][k], top0[side][k + 1], top1[side][k + 1], top1[side][k]],
+                      [uv_top(t0, side, k), uv_top(t0, side, k + 1), uv_top(t1, side, k + 1), uv_top(t1, side, k)],
+                      nvec)
+        _face(m, [top0[1][K], B1a, B1b, top1[1][K]], [uv_side(t0), uv_side(t0), uv_side(t1), uv_side(t1)],
+              _norm(ut + 0.15 * ex))
+        _face(m, [top0[-1][K], B2a, B2b, top1[-1][K]], [uv_side(t0), uv_side(t0), uv_side(t1), uv_side(t1)],
+              _norm(-ut + 0.15 * ex))
     # 허브 쪽 끝 막음 (안쪽을 향하는 오각형, 볼트·캡 뒤에 숨지만 뚫려 보이지 않게)
-    t0, C, E1, E2, B1, B2 = rings[0]
-    uvs = [uv_ridge(0.0), uv_top(0.0, 1), uv_side(0.0), uv_side(0.0), uv_top(0.0, -1)]
-    _face(m, [C, E1, B1, B2, E2], uvs, -ur)
+    t0, dr, w, top0, B1, B2 = rings[0]
+    uvs = [uv_top(0.0, 1, 0), uv_top(0.0, 1, K), uv_side(0.0), uv_side(0.0), uv_top(0.0, -1, K)]
+    _face(m, [top0[1][0], top0[1][K], B1, B2, top0[-1][K]], uvs, -ur)
 
 
 def _add_steel_face(m, st, R, hw, Rr, r_lip_in, x_rim, x_back):
     """상용차 철제 휠: 오목한 철판에 둥근 구멍을 실제로 뚫고, 뒤는 어두운 차단판이 막는다."""
+    m.cur = TAG_METAL
     ex = np.array([1.0, 0.0, 0.0])
     dish = DISH * hw
     x_plate_center = x_rim - dish
@@ -889,6 +750,7 @@ def _add_steel_face(m, st, R, hw, Rr, r_lip_in, x_rim, x_back):
              ring_p, ring_n, ring_uv, n_pos)
     else:
         # 버스·트럭: 어두운 허브 캡 + 너트
+        m.cur = TAG_DARK
         r_hub = st["hub_r"] * Rr
         x_hb = x_plate(r_hub)
         x_ht = st["hub_top"] * hw
@@ -904,6 +766,7 @@ def _add_steel_face(m, st, R, hw, Rr, r_lip_in, x_rim, x_back):
             ring_uv.append(_uv_in(R_HUBDARK, 0.5 + 0.46 * (z / r_hub), 0.5 - 0.46 * (y / r_hub), 2, 2))
         _fan(m, (x_ht, 0.0, 0.0), n_pos, _uv_in(R_HUBDARK, 0.5, 0.5), ring_p, ring_n, ring_uv, n_pos)
 
+        m.cur = TAG_METAL
         n_b = st["bolts"]
         r_bc = st["bolt_circle"] * Rr
         r_b = st["bolt_r"] * Rr
@@ -935,11 +798,24 @@ def _add_steel_face(m, st, R, hw, Rr, r_lip_in, x_rim, x_back):
 #  공개 진입점
 # =====================================================================================
 
-def _make_prim(glb, m, material, mirror=False):
+def _split(m):
+    """삼각형을 재질 태그별로 나눠 (태그, 위치, 법선, UV, 인덱스) 묶음을 돌려준다. 정점 번호는 묶음마다 다시 매긴다."""
+    tris = np.asarray(m.idx, dtype=np.int64).reshape(-1, 3)
+    tags = np.asarray(m.tags)
     pos = np.asarray(m.pos, dtype=np.float64)
     nrm = np.asarray(m.nrm, dtype=np.float64)
     uv = np.asarray(m.uv, dtype=np.float64)
-    idx = np.asarray(m.idx, dtype=np.int64)
+    out = []
+    for tag in TAGS:
+        sel = tris[tags == tag]
+        if not len(sel):
+            continue
+        used, inv = np.unique(sel.reshape(-1), return_inverse=True)
+        out.append((tag, pos[used], nrm[used], uv[used], inv.reshape(-1)))
+    return out
+
+
+def _make_prim(glb, pos, nrm, uv, idx, material, mirror=False):
     if mirror:
         pos = pos * np.array([-1.0, 1.0, 1.0])
         nrm = nrm * np.array([-1.0, 1.0, 1.0])
@@ -950,14 +826,17 @@ def _make_prim(glb, m, material, mirror=False):
     return make_primitive(glb, pos, nrm, uv, idx, material)
 
 
-def wheel_prims(glb, radius, width, material, kind="sedan"):
-    """차종 kind의 바퀴 두 개 (L, R 메시 primitive). 각 메시는 바퀴 전체를 담고 재질은 'wheel' 하나다.
-    1,500 삼각형 이하를 확인한다."""
+def wheel_prims(glb, radius, width, mats, kind="sedan"):
+    """차종 kind의 바퀴 두 개 (L, R). 재질별 프리미티브 묶음 목록: {"L": [prim...], "R": [prim...]}.
+    mats = {태그: 재질} (tire, metal, dark, disc). 전체 1,500 삼각형 이하를 확인한다."""
     m = _build_wheel(radius, width, kind)
     if m.count() > TRI_LIMIT:
         raise SystemExit(f"{kind} 바퀴 삼각형 {m.count()}개가 한도 {TRI_LIMIT}를 넘는다")
-    return {"L": _make_prim(glb, m, material, mirror=False),
-            "R": _make_prim(glb, m, material, mirror=True)}
+    out = {"L": [], "R": []}
+    for tag, pos, nrm, uv, idx in _split(m):
+        out["L"].append(_make_prim(glb, pos, nrm, uv, idx, mats[tag], mirror=False))
+        out["R"].append(_make_prim(glb, pos, nrm, uv, idx, mats[tag], mirror=True))
+    return out
 
 
 def wheel_triangles(kind, radius, width):

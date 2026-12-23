@@ -925,6 +925,17 @@ def build_car(args, report):
                                  "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
                                  "metallicFactor": 0.0, "roughnessFactor": 0.8},
     })
+    # 금속 부분 (살·림·허브·볼트·철제 판)과 어두운 부분 (안쪽 통·차단판), 브레이크 디스크는 텍스처 없는 재질이다
+    wheel_mats = {"tire": wheel_mat}
+    for tag, name, rgb, metal, rough in (("metal", "wheel_metal", 0.5, 0.6, 0.35),
+                                         ("dark", "wheel_dark", 0.03, 0.0, 0.5),
+                                         ("disc", "wheel_disc", 0.17, 0.6, 0.4)):
+        wheel_mats[tag] = glb.add_material({
+            "name": name,
+            "pbrMetallicRoughness": {"baseColorFactor": [rgb, rgb, rgb, 1.0],
+                                     "metallicFactor": metal, "roughnessFactor": rough},
+        })
+
 
     body_prims = []
     tri_by_mat = {}
@@ -1032,9 +1043,9 @@ def build_car(args, report):
     body_mesh = glb.add_mesh(body_prims + extra, "car_body_mesh")
     body_node = glb.add_node({"name": "car_body", "mesh": body_mesh})
 
-    wprims = car_wheels.wheel_prims(glb, cfg["radius"], cfg["width"], wheel_mat, kind)
-    mesh_l = glb.add_mesh([wprims["L"]], "wheel_L_mesh")
-    mesh_r = glb.add_mesh([wprims["R"]], "wheel_R_mesh")
+    wprims = car_wheels.wheel_prims(glb, cfg["radius"], cfg["width"], wheel_mats, kind)
+    mesh_l = glb.add_mesh(wprims["L"], "wheel_L_mesh")
+    mesh_r = glb.add_mesh(wprims["R"], "wheel_R_mesh")
 
     tags = ["F"] + [("R" if i == 0 else f"R{i + 1}") for i in range(len(cfg["rear_zs"]))]
     nodes = []

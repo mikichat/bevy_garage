@@ -747,10 +747,12 @@ def build(src_path, shell_path, out_path, shell_faces=SHELL_FACES):
     for m in gl["meshes"]:
         if m["name"] == "car_body_mesh":
             continue
-        p = m["primitives"][0]
-        pos = np.asarray(g.accessor(p["attributes"]["POSITION"]), dtype=np.float64)
-        colors = vertex_colors(g, gl["materials"][p.get("material", 0)], p)
-        wheels.append((m["name"],) + wheel_envelope(pos, colors))
+        # 바퀴는 재질별 프리미티브로 나뉘어 있으니 모두 모아 색을 잰다 (타이어 텍스처 평균 + 금속·어두운 재질 색)
+        pos_all, col_all = [], []
+        for p in m["primitives"]:
+            pos_all.append(np.asarray(g.accessor(p["attributes"]["POSITION"]), dtype=np.float64))
+            col_all.append(vertex_colors(g, gl["materials"][p.get("material", 0)], p))
+        wheels.append((m["name"],) + wheel_envelope(np.concatenate(pos_all), np.concatenate(col_all)))
 
     out = GlbBuilder()
     paint_img = out.add_image(jpeg, "image/jpeg", "car_paint_atlas")
