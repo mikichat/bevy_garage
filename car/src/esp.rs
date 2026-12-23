@@ -2,18 +2,57 @@ use bevy::{color::palettes::css, prelude::*};
 use bevy_rapier3d::prelude::*;
 use std::f32::consts::PI;
 
+use crate::car::{BODY_DAMPING, WHEEL_DAMPING};
+use crate::hold::{advance_hold, hold_damping, should_freeze, HOLD_LOOKAHEAD, HOLD_SPEED};
 use crate::{Car, CarSpec, CarWheels, Wheel};
+use bevy_rapier3d::plugin::{RapierContext, ReadRapierContext};
 
-pub fn aero_system(mut car_query: Query<(&Velocity, &Transform, &mut ExternalForce), With<Car>>) {
-    for (velocity, transform, mut force) in car_query.iter_mut() {
+/// 공기저항·하향력과 구름 저항을 차체 힘으로 쓴다. 이 시스템이 `force.force`를 매 프레임 대입하므로 구름 저항도 여기서 더한다.
+pub fn aero_system(
+    mut car_query: Query<
+        (
+            &Velocity,
+            &Transform,
+            &mut ExternalForce,
+            &ReadMassProperties,
+            &Car,
+        ),
+        With<Car>,
+    >,
+) {
+    for (velocity, transform, mut force, mass, car) in car_query.iter_mut() {
         let car_vector = transform.rotation.mul_vec3(Vec3::Z);
         let car_vector_norm = car_vector.normalize();
         let car_mps = velocity.linear.length();
         let f_drag = 1. / 2. * 1.2 * car_mps.powi(2) * 0.2 * 1.5;
         let f_down = car_mps.powi(2) * 2.;
         // println!("drag:{f_drag:.1} down:{f_down:.1}");
-        force.force = -Vec3::Y * f_down - car_vector_norm * f_drag;
+        force.force = -Vec3::Y * f_down - car_vector_norm * f_drag
+            + coasting_rolling_force(car, velocity.linear, mass.get().mass);
     }
+}
+
+/// 타이어 구름 저항 계수(포장 도로 승용차 대략 0.010~0.020). 차 무게에 이 비율의 힘이 속도 반대 방향으로 걸린다.
+const ROLLING_RESISTANCE_COEFF: f32 = 0.015;
+const GRAVITY: f32 = 9.81;
+/// 이 속도(m/s) 아래에서는 구름 저항이 선형으로 줄어 부호가 떨리지 않는다.
+const ROLLING_SPEED_EPS: f32 = 0.005;
+
+/// 구름 저항을 걸지 정한다. 가스나 브레이크를 밟는 동안에는 0이고, 둘 다 0일 때(관성 주행과 정지)만 건다.
+pub(crate) fn coasting_rolling_force(car: &Car, linear: Vec3, mass: f32) -> Vec3 {
+    if car.gas != 0. || car.brake != 0. {
+        return Vec3::ZERO;
+    }
+    rolling_resistance_force(linear, mass)
+}
+
+/// 구름 저항 힘(N). 차 무게 × Crr을 수평 속도 반대 방향으로 건다.
+/// `v / sqrt(|v|² + ε²)`로 부드럽게 해서 정지 근처에서 힘이 떨리지 않게 한다.
+pub(crate) fn rolling_resistance_force(linear: Vec3, mass: f32) -> Vec3 {
+    let planar = Vec3::new(linear.x, 0., linear.z);
+    let magnitude = ROLLING_RESISTANCE_COEFF * mass * GRAVITY;
+    let smooth = (planar.length_squared() + ROLLING_SPEED_EPS * ROLLING_SPEED_EPS).sqrt();
+    -planar * (magnitude / smooth)
 }
 
 // Quat::from_axis_angle(-Vec3::Y, PI / 2.) = Quat(-0.0, -0.70710677, -0.0, 0.70710677);
@@ -24,21 +63,128 @@ const WHEEL_RAY_SHIFT: Vec3 = Vec3 {
     z: 0.,
 };
 
+/// 차 둘레 `HOLD_LOOKAHEAD`(m) 안에 `HOLD_SPEED`보다 빠르게 움직이는 다른 동적 물체가 있는지.
+/// 이 차의 차체와 바퀴는 `parts`로 빼고, 땅·벽 같은 고정 물체와 정차한 차는 무시한다.
+fn moving_body_near(
+    ctx: &RapierContext,
+    parts: &[Entity],
+    transform: &Transform,
+    spec: &CarSpec,
+    bodies: &Query<(&RigidBody, &Velocity)>,
+) -> bool {
+    let m = HOLD_LOOKAHEAD;
+    let shape = Collider::cuboid(spec.size.hw + m, spec.size.hh + m, spec.size.hl + m);
+    let moving = |e: Entity, _: &bevy_rapier3d::rapier::prelude::Collider| {
+        !parts.contains(&e)
+            && bodies.get(e).is_ok_and(|(rb, v)| {
+                matches!(rb, RigidBody::Dynamic) && v.linear.length() > HOLD_SPEED
+            })
+    };
+    let mut found = false;
+    ctx.intersect_shape(
+        transform.translation,
+        transform.rotation,
+        &shape,
+        QueryFilter::default().predicate(&moving),
+        |_, _| {
+            found = true;
+            false
+        },
+    );
+    found
+}
+
+/// 차체 쿼리: 차 한 대의 입력·상태와 차체 감쇠.
+type CarBodyQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut Car,
+        &'static CarSpec,
+        &'static CarWheels,
+        &'static Velocity,
+        &'static Transform,
+        &'static mut Damping,
+    ),
+    Without<Wheel>,
+>;
+
+/// 바퀴 쿼리: 바퀴별 힘·토크, 조향 관절, 바퀴 감쇠.
+type WheelQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Wheel,
+        &'static mut ExternalForce,
+        &'static Transform,
+        &'static Velocity,
+        &'static mut ImpulseJoint,
+        &'static mut Damping,
+    ),
+    Without<Car>,
+>;
+
+#[allow(clippy::too_many_arguments)]
 pub fn esp_system(
     time: Res<Time>,
-    mut car_query: Query<(&mut Car, &CarSpec, &CarWheels, &Velocity, &Transform)>,
-    mut wheels_query: Query<(
-        &Wheel,
-        &mut ExternalForce,
-        &Transform,
-        &Velocity,
-        &mut ImpulseJoint,
-    )>,
-    #[cfg(feature = "graphics")] car_res: Res<crate::CarRes>,
-    #[cfg(feature = "graphics")] mut gizmos: Gizmos,
+    mut car_query: CarBodyQuery,
+    mut wheels_query: WheelQuery,
+    mut collisions: MessageReader<CollisionEvent>,
+    rigid_bodies: Query<(&RigidBody, &Velocity)>,
+    rapier: ReadRapierContext,
+    mut commands: Commands,
+    #[cfg(feature = "graphics")] car_res: Option<Res<crate::CarRes>>,
+    #[cfg(feature = "graphics")] mut gizmos: Option<Gizmos>,
 ) {
     let d_seconds = time.delta_secs();
-    for (mut car, spec, car_wheels, velocity, transform) in car_query.iter_mut() {
+    let started: Vec<(Entity, Entity)> = collisions
+        .read()
+        .filter_map(|event| match *event {
+            CollisionEvent::Started(a, b, _) => Some((a, b)),
+            CollisionEvent::Stopped(..) => None,
+        })
+        .collect();
+    let is_dynamic = |e: Entity| {
+        rigid_bodies
+            .get(e)
+            .is_ok_and(|(rb, _)| matches!(rb, RigidBody::Dynamic))
+    };
+    let ctx = rapier.single().ok();
+    for (entity, mut car, spec, car_wheels, velocity, transform, mut body_damping) in
+        car_query.iter_mut()
+    {
+        // 이 차의 차체와 네 바퀴. 이 차 부품끼리의 접촉은 충돌로 치지 않는다.
+        let wheels = car_wheels.entities;
+        let parts = [entity, wheels[0], wheels[1], wheels[2], wheels[3]];
+        // 다른 움직이는 물체와 새로 닿았는지. 땅·벽(고정 물체)과 닿은 것은 충돌로 치지 않는다.
+        let hit = started.iter().any(|&(a, b)| {
+            (parts.contains(&a) && !parts.contains(&b) && is_dynamic(b))
+                || (parts.contains(&b) && !parts.contains(&a) && is_dynamic(a))
+        });
+        let planar_speed = Vec2::new(velocity.linear.x, velocity.linear.z).length();
+        // 정지 유지 후보인 차에만 둘레 검사를 한다. 빠르게 다가오는 물체는 접촉 전에 감지한다.
+        let approaching = planar_speed < HOLD_SPEED
+            && ctx
+                .as_ref()
+                .is_some_and(|ctx| moving_body_near(ctx, &parts, transform, spec, &rigid_bodies));
+        advance_hold(&mut car, planar_speed, hit || approaching, d_seconds);
+        *body_damping = hold_damping(&car, BODY_DAMPING);
+        // 감쇠로 멈춘 뒤에는 차체를 고정해 떨림이 다시 올라오지 않게 하고, 풀면 동적 물체로 되돌린다.
+        let fixed = matches!(rigid_bodies.get(entity), Ok((RigidBody::Fixed, _)));
+        let speed_3d = velocity.linear.length();
+        match (should_freeze(&car, speed_3d), fixed) {
+            (true, false) => {
+                commands
+                    .entity(entity)
+                    .insert((RigidBody::Fixed, Velocity::zero()));
+            }
+            (false, true) => {
+                commands.entity(entity).insert(RigidBody::Dynamic);
+            }
+            _ => {}
+        }
+
         let car_vector = transform.rotation.mul_vec3(Vec3::Z);
         let car_vector_norm = car_vector.normalize();
         let delta = velocity.linear.normalize() - car_vector_norm;
@@ -94,7 +240,9 @@ pub fn esp_system(
         let steering_torque_vec = quat.mul_vec3(torque_vec);
 
         for wheel_entity in car_wheels.entities.iter() {
-            let (wheel, mut f, transform, v, mut j) = wheels_query.get_mut(*wheel_entity).unwrap();
+            let (wheel, mut f, transform, v, mut j, mut damping) =
+                wheels_query.get_mut(*wheel_entity).unwrap();
+            *damping = hold_damping(&car, WHEEL_DAMPING);
             let radius_vel = v.angular * wheel.radius;
             let velocity_slip = (radius_vel[0] - v.linear[2], radius_vel[2] + v.linear[0]);
             let slip_sq = (velocity_slip.0.powi(2) + velocity_slip.1.powi(2)).sqrt();
@@ -113,10 +261,12 @@ pub fn esp_system(
                 f.torque = transform.rotation.mul_vec3(wheel_torque);
 
                 #[cfg(feature = "graphics")]
-                if car_res.show_rays {
+                if car_res.as_ref().is_some_and(|r| r.show_rays) {
                     let start = transform.translation + WHEEL_RAY_SHIFT;
                     let end = start + WHEEL_RAY_END_QUAT.mul_vec3(f.torque) / 200.;
-                    gizmos.line(start, end, css::VIOLET);
+                    if let Some(g) = gizmos.as_mut() {
+                        g.line(start, end, css::VIOLET);
+                    }
                 }
 
                 j.data.as_mut().set_local_basis1(quat);
@@ -135,10 +285,12 @@ pub fn esp_system(
                 f.torque = transform.rotation.mul_vec3(wheel_torque);
 
                 #[cfg(feature = "graphics")]
-                if car_res.show_rays {
+                if car_res.as_ref().is_some_and(|r| r.show_rays) {
                     let start = transform.translation + WHEEL_RAY_SHIFT;
                     let end = start + WHEEL_RAY_END_QUAT.mul_vec3(f.torque) / 200.;
-                    gizmos.line(start, end, Color::BLACK);
+                    if let Some(g) = gizmos.as_mut() {
+                        g.line(start, end, Color::BLACK);
+                    }
                 }
             }
         }

@@ -4,8 +4,12 @@ cfg_if::cfg_if! {if #[cfg(feature = "graphics")] {
     pub use res::CarRes;
 }}
 
+pub mod drive_harness;
+#[cfg(test)]
+mod drive_tests;
 pub mod car;
 pub mod esp;
+mod hold;
 pub mod joint;
 pub mod spawn;
 pub mod spec;

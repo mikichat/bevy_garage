@@ -1,0 +1,162 @@
+// 경주차 정지 이동 회귀 테스트와 구동 지표 측정 출력
+use crate::drive_harness::{idle_drift, measure, Rig};
+use crate::CarSpec;
+use crate::{coasting_rolling_force, Car};
+use bevy::prelude::*;
+use bevy_rapier3d::prelude::{ActiveEvents, Collider, ColliderMassProperties, RigidBody, Velocity};
+
+const RACE_CAR_MASS: f32 = 1000.0;
+/// 착지 후 안정화 시간(s). 경주차는 0.5 s 안에 착지하고, 정지 유지가 1 s 판정과 0.5 s 램프로 걸리는 시간을 더 둔다.
+const SETTLE_S: f32 = 3.0;
+
+#[test]
+fn parked_race_car_stays_put_for_60s_without_input() {
+    let drift = idle_drift(CarSpec::default(), RACE_CAR_MASS, SETTLE_S);
+    assert!(
+        drift.displacement <= 0.05,
+        "입력 없이 60 s 순이동 {:.4} m",
+        drift.displacement
+    );
+    assert!(
+        drift.max_yaw_deg <= 0.5,
+        "60 s 동안 최대 yaw 변화 {:.3}도",
+        drift.max_yaw_deg
+    );
+    assert!(
+        drift.max_speed_3d < 0.05,
+        "속도계(3D) 최대 {:.4} m/s",
+        drift.max_speed_3d
+    );
+}
+
+#[test]
+fn pressing_gas_on_held_car_releases_hold_at_once() {
+    let mut rig = Rig::new(CarSpec::default(), RACE_CAR_MASS);
+    rig.run(SETTLE_S);
+    assert!(rig.holding(), "정지 유지가 걸리지 않았다");
+    rig.set_input(1.0, 0.0, 0.0);
+    rig.step();
+    assert!(
+        !rig.holding(),
+        "가스를 밟았는데 한 프레임 안에 풀리지 않았다"
+    );
+}
+
+#[test]
+fn heavy_body_hitting_held_car_releases_hold_and_moves_it() {
+    let mut rig = Rig::new(CarSpec::default(), RACE_CAR_MASS);
+    rig.run(SETTLE_S);
+    assert!(rig.holding(), "정지 유지가 걸리지 않았다");
+    rig.app.world_mut().spawn((
+        Transform::from_xyz(-6.0, 0.5, 0.0),
+        RigidBody::Dynamic,
+        Collider::ball(0.5),
+        ColliderMassProperties::Mass(800.0),
+        ActiveEvents::COLLISION_EVENTS,
+        Velocity {
+            linear: Vec3::X * 5.0,
+            angular: Vec3::ZERO,
+        },
+    ));
+    let mut released = false;
+    for _ in 0..(3.0 / crate::drive_harness::DT) as usize {
+        rig.step();
+        if !rig.holding() {
+            released = true;
+            break;
+        }
+    }
+    assert!(released, "부딪혔는데 정지 유지가 풀리지 않았다");
+    let start = rig.pos_xz();
+    rig.run(1.0);
+    let moved = (rig.pos_xz() - start).length();
+    assert!(
+        moved > 0.05,
+        "풀린 뒤에도 차가 움직이지 않았다 ({moved:.4} m)"
+    );
+}
+
+#[test]
+fn pedal_pressed_gives_exactly_zero_rolling_force() {
+    let linear = Vec3::new(0.3, 0.0, 12.0);
+    let pressed = [
+        Car {
+            gas: 1.0,
+            ..Car::default()
+        },
+        Car {
+            gas: 0.2,
+            ..Car::default()
+        },
+        Car {
+            brake: 1.0,
+            ..Car::default()
+        },
+        Car {
+            brake: 0.3,
+            ..Car::default()
+        },
+    ];
+    for car in &pressed {
+        assert_eq!(
+            coasting_rolling_force(car, linear, 1000.0),
+            Vec3::ZERO,
+            "{car:?}"
+        );
+    }
+}
+
+#[test]
+fn coasting_car_gets_rolling_force_opposing_its_velocity() {
+    let linear = Vec3::new(0.0, 0.0, 10.0);
+    let car = Car::default();
+    let force = coasting_rolling_force(&car, linear, 1000.0);
+    assert!(force.z < 0.0 && force.x == 0.0, "힘 {force:?}");
+    // Crr(0.015) × 무게(1000 kg × 9.81) = 147.15 N
+    assert!(
+        (force.length() - 147.15).abs() < 0.01,
+        "크기 {}",
+        force.length()
+    );
+}
+
+#[test]
+fn race_car_pushed_at_2mps_keeps_rolling_for_5s() {
+    let mut rig = Rig::new(CarSpec::default(), RACE_CAR_MASS);
+    rig.run(1.0);
+    rig.set_velocity(Vec3::Z * 2.0);
+    let start = rig.pos_xz();
+    rig.run(5.0);
+    let moved = (rig.pos_xz() - start).length();
+    assert!(moved > 3.0, "2 m/s로 밀었지만 5 s 동안 {moved:.3} m만 이동");
+}
+
+#[test]
+#[ignore = "구동 지표 중앙값 측정 출력용(착지 뒤 시작 시점 5회). --ignored --nocapture로 실행"]
+fn print_race_car_drive_metrics() {
+    let settles = [1.0f32, 1.25, 1.5, 1.75, 2.0];
+    let runs: Vec<_> = settles
+        .iter()
+        .map(|&s| measure(CarSpec::default, RACE_CAR_MASS, s))
+        .collect();
+    for (i, m) in runs.iter().enumerate() {
+        eprintln!("RUN race {} {}", i, m.summary());
+    }
+    eprintln!(
+        "MEDIAN race {}",
+        crate::drive_harness::median_metrics(&runs).summary()
+    );
+}
+
+#[test]
+#[ignore = "가속 시간 중앙값 측정 출력용(시작 조건 5회)"]
+fn print_race_accel_median() {
+    let settles = [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0];
+    let mut times: Vec<f32> = settles
+        .iter()
+        .map(|&settle| crate::drive_harness::accel_0_20(CarSpec::default(), RACE_CAR_MASS, settle))
+        .collect();
+    eprintln!("ACCEL_RUNS {times:?}");
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    eprintln!("ACCEL_MEDIAN {:.4}", times[times.len() / 2]);
+}

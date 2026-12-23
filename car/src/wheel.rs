@@ -1,3 +1,4 @@
+use crate::car::WHEEL_DAMPING;
 use crate::{WheelMount, CAR_TRAINING_GROUP, STATIC_GROUP};
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::*;
@@ -112,10 +113,7 @@ pub(crate) fn spawn_wheel_with_props(
                 ..default()
             }),
             CollisionGroups::new(CAR_TRAINING_GROUP, STATIC_GROUP),
-            Damping {
-                linear_damping: 0.05,
-                angular_damping: 0.05,
-            },
+            WHEEL_DAMPING,
             Friction {
                 combine_rule: CoefficientCombineRule::Average,
                 coefficient: 5.0,

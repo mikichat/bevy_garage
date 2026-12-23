@@ -4,6 +4,7 @@ use bevy_garage_car::{Car, CarWheels, Player, CAR_TRAINING_GROUP, STATIC_GROUP};
 use bevy_rapier3d::prelude::*;
 use std::f32::consts::TAU;
 
+use crate::hijack::queue_wheel_body_contacts;
 use crate::{
     chunk_of, ChunkMember, HijackRequest, NpcCar, VehicleColor, VehicleKind, ENTER_RANGE,
 };
@@ -243,6 +244,18 @@ pub struct ParkedCar {
     wheels: Option<[Entity; 4]>,
 }
 
+impl ParkedCar {
+    /// Tags a car as parked, optionally remembering its wheel entities.
+    pub fn new(wheels: Option<[Entity; 4]>) -> Self {
+        Self { wheels }
+    }
+
+    /// Wheel entities stopped while the car remains parked.
+    pub fn wheels(&self) -> Option<[Entity; 4]> {
+        self.wheels
+    }
+}
+
 /// Mesh and material handles shared by every on-foot character spawn.
 pub struct FootAssets {
     torso_mesh: Handle<Mesh>,
@@ -419,12 +432,11 @@ fn key_axis(
     }
 }
 
-/// Axes locked on a parked car: horizontal motion and rotation are held while
-/// vertical motion stays free so the car can still settle onto the ground.
-fn parked_locked_axes() -> LockedAxes {
-    LockedAxes::TRANSLATION_LOCKED_X
-        | LockedAxes::TRANSLATION_LOCKED_Z
-        | LockedAxes::ROTATION_LOCKED
+/// Axes locked on a parked car: only horizontal motion is held. Rotation and
+/// vertical motion stay free so the car settles onto its suspension; pinning the
+/// rotation instead left the car tilted and released a kick when it was re-boarded.
+pub fn parked_locked_axes() -> LockedAxes {
+    LockedAxes::TRANSLATION_LOCKED_X | LockedAxes::TRANSLATION_LOCKED_Z
 }
 
 /// Whether the driver may step out at the given horizontal car speed.
@@ -437,8 +449,9 @@ fn exit_allowed(planar_speed: f32) -> bool {
 /// The pedals are left neutral (`gas = 0, brake = 0, steering = 0`) so the car
 /// model applies no engine or brake torque while the player is on foot. The
 /// player may still exit while the car is rolling slowly, so the parked car
-/// also keeps horizontal motion/rotation locked and its residual planar,
-/// angular and wheel velocities cleared every frame until it is entered again.
+/// also keeps its horizontal motion locked and its residual planar, angular and
+/// wheel velocities cleared every frame until it is entered again. Clearing the
+/// angular velocity damps the car's rocking while it still settles.
 fn stop_parked_car(
     velocities: &mut Query<&mut Velocity>,
     car_entity: Entity,
@@ -587,6 +600,11 @@ pub fn enter_exit_car_system(
             commands.entity(car_entity).remove::<LockedAxes>();
             commands.entity(car_entity).remove::<ParkedCar>();
             commands.entity(car_entity).remove::<ChunkMember>();
+            // Driving again: the body leaves the obstacle group and wheel contacts return.
+            commands
+                .entity(car_entity)
+                .insert(CollisionGroups::new(CAR_TRAINING_GROUP, STATIC_GROUP));
+            queue_wheel_body_contacts(&mut commands, car_entity, true);
             if let Some(wheels) = wheels {
                 for wheel in wheels {
                     commands.entity(wheel).remove::<ChunkMember>();
@@ -637,7 +655,10 @@ pub fn enter_exit_car_system(
         ParkedCar { wheels },
         parked_locked_axes(),
         ChunkMember(car_chunk),
+        // A parked car is an obstacle for other cars, like a network-parked car.
+        CollisionGroups::new(STATIC_GROUP, Group::ALL),
     ));
+    queue_wheel_body_contacts(&mut commands, car_entity, false);
     if let Some(wheels) = wheels {
         // Tag the wheels with the same chunk so unloading the parked car's
         // chunk despawns the body and all four wheels together.
@@ -660,31 +681,7 @@ pub fn enter_exit_car_system(
     let foot_assets = assets.as_ref().unwrap();
     let transform = exit_transform(&car_tf, GROUND_Y);
 
-    let character = commands
-        .spawn((
-            Name::new("player_character"),
-            Player,
-            FootCharacter,
-            FootMotion::default(),
-            FootAnimation::new(transform.translation),
-            transform,
-            Visibility::Inherited,
-            RigidBody::KinematicPositionBased,
-            Collider::capsule_y(CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS),
-            CollisionGroups::new(STATIC_GROUP, Group::ALL),
-            KinematicCharacterController {
-                // The character walks into ground/buildings/NPC cars (STATIC_GROUP)
-                // and the player's physical car body (CAR_TRAINING_GROUP).
-                filter_groups: Some(CollisionGroups::new(
-                    Group::ALL,
-                    STATIC_GROUP | CAR_TRAINING_GROUP,
-                )),
-                ..default()
-            },
-        ))
-        .id();
-    let rig = spawn_foot_visuals(&mut commands, foot_assets, character);
-    commands.entity(character).insert(rig);
+    spawn_foot_player(&mut commands, foot_assets, transform);
 }
 
 /// Spawns a pivot marker child with an explicit translation and rotation.
@@ -917,6 +914,56 @@ fn spawn_foot_visuals_posed(
 /// Builds the humanoid visual hierarchy under the character root at rest.
 fn spawn_foot_visuals(commands: &mut Commands, assets: &FootAssets, character: Entity) -> FootRig {
     spawn_foot_visuals_posed(commands, assets, character, FootPose::default())
+}
+
+/// Builds the shared on-foot character mesh and material handles once.
+pub fn build_foot_assets(
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> FootAssets {
+    FootAssets::build(meshes, materials)
+}
+
+/// Spawns the playable on-foot character (kinematic capsule, Player marker,
+/// movement and animation state, humanoid visuals) at `transform`. The root is
+/// the capsule center; the exit system uses this for stepping out and the
+/// network client uses it when a rejected parked-car entry returns to walking.
+pub fn spawn_foot_player(
+    commands: &mut Commands,
+    assets: &FootAssets,
+    transform: Transform,
+) -> Entity {
+    let character = commands
+        .spawn((
+            Name::new("player_character"),
+            Player,
+            FootCharacter,
+            FootMotion::default(),
+            FootAnimation::new(transform.translation),
+            transform,
+            Visibility::Inherited,
+            RigidBody::KinematicPositionBased,
+            Collider::capsule_y(CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS),
+            CollisionGroups::new(STATIC_GROUP, Group::ALL),
+            KinematicCharacterController {
+                // The character walks into ground/buildings/NPC cars (STATIC_GROUP)
+                // and the player's physical car body (CAR_TRAINING_GROUP).
+                filter_groups: Some(CollisionGroups::new(
+                    Group::ALL,
+                    STATIC_GROUP | CAR_TRAINING_GROUP,
+                )),
+                ..default()
+            },
+        ))
+        .id();
+    let rig = spawn_foot_visuals(commands, assets, character);
+    commands.entity(character).insert(rig);
+    character
+}
+
+/// Sideways exit spot beside `car_tf` at ground height, ignoring car pitch/roll.
+pub fn foot_exit_transform(car_tf: &Transform) -> Transform {
+    exit_transform(car_tf, GROUND_Y)
 }
 
 /// Spawns only the on-foot character appearance at `transform` (character root =
@@ -1307,7 +1354,8 @@ mod tests {
         let locked = parked_locked_axes();
         assert!(locked.contains(LockedAxes::TRANSLATION_LOCKED_X));
         assert!(locked.contains(LockedAxes::TRANSLATION_LOCKED_Z));
-        assert!(locked.contains(LockedAxes::ROTATION_LOCKED));
+        // Rotation stays free so the parked car settles onto its suspension.
+        assert!(!locked.contains(LockedAxes::ROTATION_LOCKED));
         // Vertical motion stays free so a car left mid-settle can reach the ground.
         assert!(!locked.contains(LockedAxes::TRANSLATION_LOCKED_Y));
     }
@@ -2388,5 +2436,314 @@ mod tests {
         }
         jump_frame(&mut app, dt, true);
         assert!(vertical_velocity(&app, character) < 0.0);
+    }
+}
+
+#[cfg(test)]
+mod parked_physics_tests {
+    use super::*;
+    use crate::hijack::vehicle_spec;
+    use bevy::asset::AssetPlugin;
+    use bevy::ecs::system::SystemState;
+    use bevy::time::{TimePlugin, TimeUpdateStrategy};
+    use bevy::transform::TransformPlugin;
+    use bevy::world_serialization::WorldAsset;
+    use bevy_garage_car::{aero_system, esp_system, spawn_car_with_spec, CarSpec};
+    use bevy_rapier3d::plugin::{NoUserData, RapierPhysicsPlugin, ReadRapierContext, WriteRapierContext};
+    use std::time::Duration;
+
+    const DT: f32 = 1.0 / 60.0;
+    /// Frames after exit before measuring the parked car (3.5 s).
+    const PARK_FRAMES: usize = 210;
+    /// Frames parked before re-boarding (4 s).
+    const REBOARD_FRAMES: usize = 240;
+    /// Measured window after re-boarding (2 s).
+    const WINDOW_FRAMES: usize = 120;
+    /// Crash run length (3 s).
+    const CRASH_FRAMES: usize = 180;
+    /// Re-boarding acceptance: peak speed (m/s) and height change (m).
+    const MAX_REST_SPEED: f32 = 1.0;
+    const MAX_REST_RISE: f32 = 0.3;
+    /// Crash acceptance: height change (m) and speed slack over the impact speed (m/s).
+    const MAX_CRASH_RISE: f32 = 0.5;
+    const SPEED_SLACK: f32 = 0.5;
+    /// Gap between the striker and the parked car centers at the start (m).
+    const CRASH_GAP: f32 = 12.0;
+    /// Clearance added above the resting height when spawning, as in hijack.
+    const SPAWN_CLEARANCE: f32 = 0.06;
+
+    fn configure_game_rapier(mut context: WriteRapierContext) {
+        let Ok(mut context) = context.single_mut() else {
+            return;
+        };
+        let params = &mut context.simulation.integration_parameters;
+        params.num_solver_iterations = 6;
+        params.warmstart_coefficient = 0.;
+        params.contact_softness.natural_frequency = 50.;
+        params.contact_softness.damping_ratio = 50.;
+    }
+
+    /// Rapier world with the on-foot enter/exit system, the car aero and ESP
+    /// systems, and a road ground, all at the game's timestep.
+    fn physics_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            AssetPlugin::default(),
+            TransformPlugin,
+            TimePlugin,
+            RapierPhysicsPlugin::<NoUserData>::default(),
+        ))
+        .insert_resource(TimestepMode::Interpolated {
+            dt: DT,
+            time_scale: 1.0,
+            substeps: 20,
+        })
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(DT)))
+        .init_asset::<WorldAsset>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .add_message::<HijackRequest>()
+        .add_systems(Startup, configure_game_rapier)
+        .add_systems(
+            Update,
+            (enter_exit_car_system, aero_system, esp_system).chain(),
+        );
+        app.world_mut().spawn((
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            RigidBody::Fixed,
+            Collider::cuboid(1000.0, 0.5, 1000.0),
+            Friction::coefficient(3.0),
+            CollisionGroups::new(STATIC_GROUP, Group::ALL),
+        ));
+        app.finish();
+        app
+    }
+
+    /// The six vehicle kinds, then the default race car as `None`.
+    fn all_kinds() -> impl Iterator<Item = Option<VehicleKind>> {
+        std::iter::once(None).chain(VehicleKind::ALL.iter().map(|kind| Some(*kind)))
+    }
+
+    fn spec_and_mass(kind: Option<VehicleKind>) -> (CarSpec, f32) {
+        match kind {
+            Some(kind) => (vehicle_spec(kind), kind.mass()),
+            None => (CarSpec::default(), 1000.0),
+        }
+    }
+
+    /// Spawns a driven car (with `Player`) of `kind` resting on the ground at `x`/`z`.
+    fn spawn_driven(app: &mut App, kind: Option<VehicleKind>, x: f32, z: f32) -> Entity {
+        let (spec, mass) = spec_and_mass(kind);
+        let transform = Transform::from_xyz(x, spec.ground_offset() + SPAWN_CLEARANCE, z);
+        let car = {
+            let mut commands = app.world_mut().commands();
+            spawn_car_with_spec(
+                &mut commands,
+                None,
+                &Handle::<WorldAsset>::default(),
+                true,
+                transform,
+                spec,
+                mass,
+            )
+        };
+        app.world_mut().flush();
+        car
+    }
+
+    /// Simulates one frame where F was just pressed, then clears the input.
+    fn press_f(app: &mut App) {
+        {
+            let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            input.reset_all();
+            input.press(KeyCode::KeyF);
+        }
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+    }
+
+    fn run(app: &mut App, frames: usize) {
+        for _ in 0..frames {
+            app.update();
+        }
+    }
+
+    fn character(app: &mut App) -> Entity {
+        let world = app.world_mut();
+        let mut query = world.query_filtered::<Entity, With<FootCharacter>>();
+        query.iter(world).next().expect("on-foot character after exit")
+    }
+
+    fn height(app: &App, entity: Entity) -> f32 {
+        app.world().entity(entity).get::<Transform>().unwrap().translation.y
+    }
+
+    fn body_speed(app: &App, entity: Entity) -> f32 {
+        app.world()
+            .entity(entity)
+            .get::<Velocity>()
+            .unwrap()
+            .linear
+            .length()
+    }
+
+    /// Driven car of `kind` at the origin, stepped out of: it is parked locally
+    /// and the on-foot character stands beside it. Returns the parked car.
+    fn park_locally(app: &mut App, kind: Option<VehicleKind>) -> Entity {
+        let car = spawn_driven(app, kind, 0.0, 0.0);
+        run(app, 10);
+        press_f(app);
+        assert!(app.world().entity(car).get::<ParkedCar>().is_some());
+        car
+    }
+
+    /// Peak 3D speed and height change of `car` over `frames`, against its height
+    /// at the start of the window.
+    fn measure(app: &mut App, car: Entity, frames: usize) -> (f32, f32) {
+        let base_y = height(app, car);
+        let mut peak_speed = 0f32;
+        let mut peak_rise = 0f32;
+        for _ in 0..frames {
+            app.update();
+            peak_speed = peak_speed.max(body_speed(app, car));
+            peak_rise = peak_rise.max((height(app, car) - base_y).abs());
+        }
+        (peak_speed, peak_rise)
+    }
+
+    #[test]
+    fn local_parked_car_stays_still_after_reboarding_for_every_kind() {
+        for kind in all_kinds() {
+            let mut app = physics_app();
+            let car = park_locally(&mut app, kind);
+            run(&mut app, REBOARD_FRAMES);
+            press_f(&mut app);
+            assert!(app.world().entity(car).get::<Player>().is_some());
+            let (peak_speed, rise) = measure(&mut app, car, WINDOW_FRAMES);
+            assert!(
+                peak_speed <= MAX_REST_SPEED && rise <= MAX_REST_RISE,
+                "kind {kind:?}: re-boarded peak speed {peak_speed:.2} m/s, height change {rise:.3} m"
+            );
+        }
+    }
+
+    /// Drives a race car at `speed` into a locally parked car of `kind` and
+    /// returns (striker passed through, peak speeds of both, height changes).
+    struct Crash {
+        passed_through: bool,
+        peak_speed: f32,
+        peak_rise: f32,
+    }
+
+    fn crash(kind: Option<VehicleKind>, speed: f32) -> Crash {
+        let mut app = physics_app();
+        let parked = park_locally(&mut app, kind);
+        run(&mut app, PARK_FRAMES);
+        let parked_spec = spec_and_mass(kind).0;
+        let striker_spec = CarSpec::default();
+        let parked_base_y = height(&app, parked);
+
+        let striker = spawn_driven(&mut app, None, 0.0, -CRASH_GAP);
+        let striker_base_y = height(&app, striker);
+        app.world_mut()
+            .entity_mut(striker)
+            .get_mut::<Velocity>()
+            .unwrap()
+            .linear = Vec3::new(0.0, 0.0, speed);
+
+        let mut peak_speed = 0f32;
+        let mut peak_rise = 0f32;
+        for _ in 0..CRASH_FRAMES {
+            app.update();
+            peak_speed = peak_speed
+                .max(body_speed(&app, striker))
+                .max(body_speed(&app, parked));
+            peak_rise = peak_rise
+                .max((height(&app, striker) - striker_base_y).abs())
+                .max((height(&app, parked) - parked_base_y).abs());
+        }
+        // The striker's front face against the parked car's rear face (+Z forward).
+        let striker_front = app.world().entity(striker).get::<Transform>().unwrap().translation.z
+            + striker_spec.size.hl;
+        let parked_rear = app.world().entity(parked).get::<Transform>().unwrap().translation.z
+            - parked_spec.size.hl;
+        Crash {
+            passed_through: striker_front > parked_rear + SPEED_SLACK,
+            peak_speed,
+            peak_rise,
+        }
+    }
+
+    #[test]
+    fn driving_car_stops_at_local_parked_car_for_every_kind_at_5_and_15_mps() {
+        for kind in all_kinds() {
+            for speed in [5.0, 15.0] {
+                let result = crash(kind, speed);
+                assert!(
+                    !result.passed_through,
+                    "kind {kind:?} at {speed} m/s: striker passed through the parked car"
+                );
+                assert!(
+                    result.peak_speed <= speed + SPEED_SLACK,
+                    "kind {kind:?} at {speed} m/s: peak speed {:.2} m/s above impact speed",
+                    result.peak_speed
+                );
+                assert!(
+                    result.peak_rise <= MAX_CRASH_RISE,
+                    "kind {kind:?} at {speed} m/s: height change {:.3} m",
+                    result.peak_rise
+                );
+            }
+        }
+    }
+
+    /// Whether any car body or wheel overlaps the character's capsule at `character`.
+    fn car_overlaps_character(app: &mut App, character: Entity) -> bool {
+        let shape = app
+            .world()
+            .entity(character)
+            .get::<Collider>()
+            .expect("character collider")
+            .clone();
+        let pose = *app.world().entity(character).get::<Transform>().unwrap();
+        let mut state = SystemState::<ReadRapierContext>::new(app.world_mut());
+        let hits: Vec<Entity> = {
+            let read = state.get(app.world()).unwrap();
+            let context = read.single().unwrap();
+            let mut hits = Vec::new();
+            context.intersect_shape(
+                pose.translation,
+                pose.rotation,
+                &shape,
+                QueryFilter::default(),
+                |entity, _| {
+                    hits.push(entity);
+                    true
+                },
+            );
+            hits
+        };
+        hits.into_iter().filter(|entity| *entity != character).any(|entity| {
+            let world = app.world();
+            world.entity(entity).get::<Car>().is_some()
+                || world.entity(entity).get::<ImpulseJoint>().is_some()
+        })
+    }
+
+    #[test]
+    fn character_beside_parked_car_is_not_overlapped_for_every_kind() {
+        for kind in all_kinds() {
+            let mut app = physics_app();
+            park_locally(&mut app, kind);
+            run(&mut app, PARK_FRAMES);
+            let character = character(&mut app);
+            assert!(
+                !car_overlaps_character(&mut app, character),
+                "kind {kind:?}: a car overlaps the character that stepped out"
+            );
+        }
     }
 }

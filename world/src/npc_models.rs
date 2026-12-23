@@ -7,6 +7,8 @@ use bevy_rapier3d::prelude::PhysicsSet;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
+use bevy_garage_car::Player;
+
 use crate::npc::NpcPedPose;
 use crate::pedestrian::{PedLegs, PedLook, PedWalker, PedestrianAssets, LEG_SWING};
 use crate::{NpcCar, Pedestrian, VehicleColor, VehicleKind, VehicleModels, BODY_COLORS, PED_LOOKS};
@@ -36,6 +38,13 @@ const WHEEL_NODES: [&str; 6] = [
 /// NPC capsules spawned before the real scenes were ready are rebuilt this many per frame.
 const UPGRADES_PER_FRAME: usize = 8;
 
+fn car_index(kind: VehicleKind) -> usize {
+    VehicleKind::ALL
+        .iter()
+        .position(|&k| k == kind)
+        .expect("every kind is listed in ALL")
+}
+
 fn car_file(kind: VehicleKind) -> &'static str {
     match kind {
         VehicleKind::Sedan => "car_sedan",
@@ -56,6 +65,7 @@ pub struct NpcModelAssets {
     people_near: [Handle<WorldAsset>; PERSON_MODEL_COUNT],
     people_far: [Handle<WorldAsset>; PERSON_MODEL_COUNT],
     cars: [Handle<WorldAsset>; 6],
+    cars_far: [Handle<WorldAsset>; 6],
 }
 
 impl NpcModelAssets {
@@ -65,6 +75,7 @@ impl NpcModelAssets {
             people_near: std::array::from_fn(|i| scene(&format!("person_{i}"))),
             people_far: std::array::from_fn(|i| scene(&format!("person_{i}_far"))),
             cars: VehicleKind::ALL.map(|kind| scene(car_file(kind))),
+            cars_far: VehicleKind::ALL.map(|kind| scene(&format!("{}_far", car_file(kind)))),
         }
     }
 
@@ -84,11 +95,11 @@ impl NpcModelAssets {
     }
 
     fn car_scene(&self, kind: VehicleKind) -> Handle<WorldAsset> {
-        let index = VehicleKind::ALL
-            .iter()
-            .position(|&k| k == kind)
-            .expect("every kind is listed in ALL");
-        self.cars[index].clone()
+        self.cars[car_index(kind)].clone()
+    }
+
+    fn car_far_scene(&self, kind: VehicleKind) -> Handle<WorldAsset> {
+        self.cars_far[car_index(kind)].clone()
     }
 }
 
@@ -425,10 +436,7 @@ pub fn spawn_car_model(
     ground_offset: f32,
     with_wheels: bool,
 ) -> Entity {
-    let paint = match kind {
-        VehicleKind::Bus => BUS_PAINT_INDEX,
-        _ => color_index % BODY_COLORS.len(),
-    };
+    let paint = car_paint_index(kind, color_index);
     commands
         .spawn((
             Name::new("vehicle-visual"),
@@ -487,6 +495,123 @@ fn on_car_ready(
                 commands.entity(wheel).despawn();
             }
         }
+    }
+}
+
+fn car_paint_index(kind: VehicleKind, color_index: usize) -> usize {
+    match kind {
+        VehicleKind::Bus => BUS_PAINT_INDEX,
+        _ => color_index % BODY_COLORS.len(),
+    }
+}
+
+/// `BEVY_GARAGE_CAR_LOD=0` turns the far car models off. Any other value, or none, keeps them on.
+fn car_lod_enabled() -> bool {
+    std::env::var("BEVY_GARAGE_CAR_LOD").map_or(true, |v| v != "0")
+}
+
+/// Distance bands for NPC car models, in metres from the camera. Beyond `far_range` a car
+/// shows its far model (`car_<kind>_far.glb`) and returns to the near model below
+/// `far_range - hysteresis`.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct CarLodSettings {
+    pub far_range: f32,
+    pub hysteresis: f32,
+    pub enabled: bool,
+}
+
+impl Default for CarLodSettings {
+    fn default() -> Self {
+        Self {
+            far_range: 45.,
+            hysteresis: 5.,
+            enabled: car_lod_enabled(),
+        }
+    }
+}
+
+/// Links an NPC car root to its near and far visual roots.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct CarLod {
+    near: Entity,
+    far: Entity,
+    far_on: bool,
+}
+
+/// Set on a far visual root once its scene is instanced. Until then the near model stays.
+#[derive(Component)]
+struct FarSceneReady;
+
+fn mark_far_ready(ready: On<WorldInstanceReady>, mut commands: Commands) {
+    commands.entity(ready.entity).insert(FarSceneReady);
+}
+
+/// Adds the far visual of an NPC car next to its near visual `near` and links both to `parent`.
+/// Does nothing when the far models are off. The far visual uses the same paint index and
+/// ground contract as `spawn_car_model`.
+pub fn attach_car_far(
+    commands: &mut Commands,
+    parent: Entity,
+    near: Entity,
+    models: &NpcModelAssets,
+    kind: VehicleKind,
+    color_index: usize,
+    ground_offset: f32,
+) {
+    if !car_lod_enabled() {
+        return;
+    }
+    let far = commands
+        .spawn((
+            Name::new("vehicle-visual-far"),
+            WorldAssetRoot(models.car_far_scene(kind)),
+            CarSpec {
+                kind,
+                paint: car_paint_index(kind, color_index),
+                with_wheels: true,
+            },
+            Transform::from_xyz(0., -ground_offset, 0.),
+            Visibility::Hidden,
+            ChildOf(parent),
+        ))
+        .observe(on_car_ready)
+        .observe(mark_far_ready)
+        .id();
+    commands
+        .entity(parent)
+        .insert(CarLod { near, far, far_on: false });
+}
+
+/// Far-model switch: far past `far_range`, near again below `far_range - hysteresis`.
+fn car_far_state(distance: f32, was_far: bool, far_range: f32, hysteresis: f32) -> bool {
+    if was_far {
+        distance >= far_range - hysteresis
+    } else {
+        distance > far_range
+    }
+}
+
+/// Per NPC car: shows the far visual beyond the band once its far scene is instanced.
+/// Player cars always show the near visual.
+fn drive_car_lod(
+    camera: Query<&GlobalTransform, With<Camera3d>>,
+    settings: Res<CarLodSettings>,
+    mut cars: Query<(&GlobalTransform, &mut CarLod, Has<Player>)>,
+    far_ready: Query<(), With<FarSceneReady>>,
+    mut visibility: Query<&mut Visibility>,
+) {
+    let Some(camera) = camera.iter().next() else {
+        return;
+    };
+    let eye = camera.translation();
+    for (car, mut lod, is_player) in &mut cars {
+        let distance = car.translation().distance(eye);
+        let far_on = !is_player
+            && far_ready.contains(lod.far)
+            && car_far_state(distance, lod.far_on, settings.far_range, settings.hysteresis);
+        lod.far_on = far_on;
+        set_visible(&mut visibility, lod.near, !far_on);
+        set_visible(&mut visibility, lod.far, far_on);
     }
 }
 
@@ -568,7 +693,7 @@ fn upgrade_capsule_npcs(
         };
         budget -= 1;
         commands.entity(capsule).despawn();
-        spawn_car_model(
+        let visual = spawn_car_model(
             &mut commands,
             entity,
             real,
@@ -576,6 +701,15 @@ fn upgrade_capsule_npcs(
             color.0,
             kind.dims().height * 0.5,
             true,
+        );
+        attach_car_far(
+            &mut commands,
+            entity,
+            visual,
+            real,
+            *kind,
+            color.0,
+            kind.dims().height * 0.5,
         );
     }
 }
@@ -588,6 +722,7 @@ pub struct NpcModelsPlugin;
 impl Plugin for NpcModelsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PersonLodSettings>()
+            .init_resource::<CarLodSettings>()
             .init_resource::<CarPaintCache>()
             .init_resource::<crate::car_lights::CarMaterialCache>()
             .add_systems(Startup, load_npc_models)
@@ -600,6 +735,7 @@ impl Plugin for NpcModelsPlugin {
                         .after(crate::npc::npc_ped_puppet_system),
                     upgrade_capsule_npcs.after(attach_npc_models),
                     drive_people.after(sync_person_gait),
+                    drive_car_lod.after(attach_npc_models),
                     link_physical_wheel_nodes,
                 ),
             )
@@ -1081,5 +1217,20 @@ mod tests {
                 assert_eq!(*tf, Transform::IDENTITY, "mesh child was moved");
             }
         }
+    }
+
+    #[test]
+    fn car_far_switch_has_hysteresis() {
+        // 45 m를 넘으면 원거리로, 40 m 아래로 와야 근거리로 돌아간다
+        assert!(!car_far_state(44.9, false, 45.0, 5.0));
+        assert!(car_far_state(45.1, false, 45.0, 5.0));
+        assert!(car_far_state(42.0, true, 45.0, 5.0));
+        assert!(!car_far_state(39.9, true, 45.0, 5.0));
+    }
+
+    #[test]
+    fn car_paint_index_matches_spawn_rule() {
+        assert_eq!(car_paint_index(VehicleKind::Bus, 7), BUS_PAINT_INDEX);
+        assert_eq!(car_paint_index(VehicleKind::Sedan, BODY_COLORS.len() + 2), 2);
     }
 }

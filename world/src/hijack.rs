@@ -1,6 +1,7 @@
 // 도보 플레이어가 NPC 차를 탈취하면 NPC를 운전 가능한 물리 차량으로 교체하는 시스템
 use bevy::prelude::*;
 use bevy_garage_car::{spawn_car_with_spec, CarRes, CarSpec, CarWheels};
+use bevy_rapier3d::dynamics::{ImpulseJoint, TypedJoint};
 use bevy_rapier3d::prelude::Velocity;
 
 use crate::npc_models::{spawn_car_model, PhysicalWheelRig};
@@ -64,7 +65,7 @@ fn body_half_height(kind: VehicleKind) -> f32 {
 /// the per-kind maximum steering angle.
 /// The 4-wheel physical rear axle sits at the midpoint of the visual rear
 /// axles, so the 3-axle Truck gets one rear pair between its two rear axles.
-fn vehicle_spec(kind: VehicleKind) -> CarSpec {
+pub(crate) fn vehicle_spec(kind: VehicleKind) -> CarSpec {
     let dims = kind.dims();
     let wheels = kind.wheel_layout();
     let mut spec = CarSpec::with_body(
@@ -239,6 +240,123 @@ pub fn hijack_system(
             }
         }
     }
+}
+
+/// Resting world transform of a parked physical vehicle at ground x/z and yaw.
+/// `None` kind is the default race car; its resting height matches `CarSpec::default()`.
+pub fn parked_vehicle_transform(x: f32, z: f32, yaw: f32, kind: Option<VehicleKind>) -> Transform {
+    let spec = match kind {
+        Some(kind) => vehicle_spec(kind),
+        None => CarSpec::default(),
+    };
+    Transform::from_xyz(x, spec.ground_offset(), z).with_rotation(Quat::from_rotation_y(yaw))
+}
+
+/// Queues switching the contacts between a car's body and its own wheels.
+///
+/// A parked car's body uses the obstacle group `STATIC_GROUP` so other cars hit
+/// it, which also lets it touch its wheels (their filter includes
+/// `STATIC_GROUP`). Rapier joints allow contacts by default, so the wheels
+/// overlapping the body would push the car up at about 130 m/s. Contacts stay
+/// off while the car is parked and come back on when it is driven again. The
+/// command runs after the car's `CarWheels` exists and before physics steps.
+pub fn queue_wheel_body_contacts(commands: &mut Commands, car: Entity, enabled: bool) {
+    commands.queue(move |world: &mut World| {
+        let Some(wheels) = world.get::<CarWheels>(car).map(|wheels| wheels.entities) else {
+            return;
+        };
+        for wheel in wheels {
+            if let Some(mut impulse) = world.get_mut::<ImpulseJoint>(wheel) {
+                if let TypedJoint::GenericJoint(joint) = &mut impulse.data {
+                    joint.set_contacts_enabled(enabled);
+                }
+            }
+        }
+    });
+}
+
+/// Spawns a drivable physical car for a server-parked car of `kind`:
+/// `None` builds the default race car with its race scene, while a
+/// `VehicleKind` builds the same per-kind physics body and visual the hijack
+/// system uses. With `models` available the kind's car model is attached;
+/// otherwise the box vehicle visual is used. The returned body is ready for
+/// the parked-car components and becomes drivable when a player enters it.
+pub fn spawn_parked_vehicle(
+    commands: &mut Commands,
+    models: Option<&VehicleModels>,
+    car_res: Option<&CarRes>,
+    kind: Option<VehicleKind>,
+    color_index: usize,
+    transform: Transform,
+) -> Entity {
+    let Some(kind) = kind else {
+        let car_scene = car_res.and_then(|res| res.car_scene.as_ref());
+        let wheel_scene = car_res
+            .and_then(|res| res.wheel_scene.clone())
+            .unwrap_or_default();
+        // The default race car mass is 1000 kg in bevy_garage_car.
+        let car = spawn_car_with_spec(
+            commands,
+            car_scene,
+            &wheel_scene,
+            false,
+            transform,
+            CarSpec::default(),
+            1000.0,
+        );
+        queue_wheel_body_contacts(commands, car, false);
+        return car;
+    };
+    let spec = vehicle_spec(kind);
+    let ground_offset = spec.ground_offset();
+    let real = models.and_then(|models| models.real.as_ref());
+    let wheel_scene = car_res
+        .and_then(|res| res.wheel_scene.clone())
+        .unwrap_or_default();
+    let no_wheel_scene = Handle::<WorldAsset>::default();
+    let physical_wheel_scene = if real.is_some() {
+        &no_wheel_scene
+    } else {
+        &wheel_scene
+    };
+    let car = spawn_car_with_spec(
+        commands,
+        None,
+        physical_wheel_scene,
+        false,
+        transform,
+        spec,
+        kind.mass(),
+    );
+    queue_wheel_body_contacts(commands, car, false);
+    commands.entity(car).insert((kind, VehicleColor(color_index)));
+    match (real, models) {
+        (Some(real), Some(_models)) => {
+            let visual = spawn_car_model(
+                commands,
+                car,
+                real,
+                kind,
+                color_index,
+                ground_offset,
+                true,
+            );
+            commands.entity(visual).insert(PhysicalWheelRig::new(car));
+        }
+        (None, Some(models)) => {
+            spawn_vehicle_visual(
+                commands,
+                car,
+                models,
+                kind,
+                color_index,
+                ground_offset,
+                false,
+            );
+        }
+        _ => {}
+    }
+    car
 }
 
 #[cfg(test)]
