@@ -59,13 +59,9 @@ FILL_BOX_M = {   # 차종별 주변 도색 채움 범위 목록 (z0, z1, y0, y1)
     "hatchback": [(1.46, 1.68, 0.23, 0.46)],   # 앞 범퍼 아래 모서리 (앞바퀴와 안개등 사이)
 }
 STAIN_SAT = 0.35             # 승합차·버스·트럭: 채도 이하인 도색 텍셀의 색만 회색 (밝기 그대로)
-FLAT_BOX_M = {   # 부품 규칙 없는 차종: 이 (z, y) 범위 옆 도색을 둘레 도색 밝기 한 값으로 고르게 (앞 기둥 얼룩)
-    "van": [(2.02, 2.42, 0.80, 1.22)],   # 앞 유리 아래 기둥 얼룩
-    "truck": [(3.30, 3.60, 1.34, 1.68),   # 미러 밑 검은 덩어리 자리와 회색 네모 자국
-              (2.95, 3.74, 0.58, 1.04),   # 앞바퀴와 번호판 사이 계단 모양 짙은 네모와 톱니 (앞·옆 경계를 곧게)
-              (3.12, 3.42, 2.12, 2.28),   # 앞 유리 기둥 위쪽 검은 조각
-              (3.40, 3.90, 0.95, 1.20)],  # 헤드라이트 둘레 흰·회색 조각
-}
+PAINT_EVEN_RAD_M = 0.03     # 승합차·버스·트럭 도색 바탕 고르기: 중앙값 필터 반경 (m)
+PAINT_DARK_LO = 0.45         # 중앙값이 이보다 어두운 곳 (큰 검은 부품)은 사진 그대로 둔다
+PAINT_DARK_HI = 0.55         # 중앙값 0.45~0.55 사이는 부드럽게 섞는다
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
 HOUGH_MIN_LEN = 36            # Hough 최소 직선 길이 (px)
@@ -342,26 +338,24 @@ def _cap_y(rows, size, height):
     return height * (1.0 - (v - BODY_V) / (1.0 - BODY_V))
 
 
-def _flatten_boxes(img, P, boxes, rows):
-    """FLAT_BOX_M 범위 옆 텍셀을 둘레 4 cm 도색의 밝기 중앙값 한 값 (회색)으로 바꾼다. img: (S, S, 3) sRGB, P: 텍셀 3D 위치."""
+def _even_paint(img, P, rows, target=BASE[0], rad=PAINT_EVEN_RAD_M, lo=PAINT_DARK_LO, hi=PAINT_DARK_HI):
+    """옆면 띠 도색 바탕을 한 밝기로 고른다. 텍셀 밝기를 반경 rad (m) 중앙값 필터 값으로 나눈 비율 (1 넘으면 1)에 target을 곱한다.
+    중앙값 필터 값이 lo 미만인 어두운 곳 (큰 검은 부품)은 사진 그대로 두고, lo~hi 사이는 부드럽게 섞는다.
+    부품 규칙은 쓰지 않는다. img: (S, S, 3) sRGB, P: 텍셀 3D 위치."""
+    pc = float(np.nanmedian(np.linalg.norm(np.gradient(P[:rows], axis=1), axis=-1)))   # 한 텍셀의 길이 (스테이션 방향, m)
+    pr = float(np.nanmedian(np.linalg.norm(np.gradient(P[:rows], axis=0), axis=-1)))   # 한 텍셀의 길이 (단면 고리 방향, m)
+    hc = max(1, int(round(rad / pc)))
+    hr = max(1, int(round(rad / pr)))
     out = img.copy()
-    if not boxes:
-        return out
-    z, y, x = P[..., 2], P[..., 1], P[..., 0]
-    side = np.abs(x) >= 0.75 * float(np.abs(x).max())
-    side[rows:] = False
-    for z0, z1, y0, y1 in boxes:
-        inb = side & (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1)
-        ring = side & (z >= z0 - 0.04) & (z <= z1 + 0.04) & (y >= y0 - 0.04) & (y <= y1 + 0.04) & ~inb
-        if not inb.any() or not ring.any():
-            continue
-        band = out[:rows]   # 옆면 띠 (P와 같은 행 범위)
-        rgb = band[ring]
-        lum = rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
-        mx, mn = rgb.max(axis=1), rgb.min(axis=1)
-        paint = (lum > 0.55) & ((mx - mn) / np.maximum(mx, 1e-6) <= STAIN_SAT)   # 어둡거나 채도 높은 부품·얼룩은 기준에서 뺀다
-        ref = lum[paint] if paint.any() else lum
-        band[inb] = float(np.median(ref))
+    band = out[:rows]
+    lum = band @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    med = ndi.median_filter(lum, size=(2 * hr + 1, 2 * hc + 1), mode="nearest")
+    ratio = np.minimum(1.0, lum / np.maximum(med, 1e-4))
+    t = np.clip((med - lo) / (hi - lo), 0.0, 1.0)
+    w = t * t * (3.0 - 2.0 * t)
+    tgt = w * target * ratio + (1.0 - w) * lum
+    scale = (tgt / np.maximum(lum, 1e-4))[..., None]
+    band[...] = np.clip(band * scale, 0.0, 1.0)
     return out
 
 
@@ -431,7 +425,7 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
     before = car_decals.soften_dark(src, body_mask)   # 고치기 전 상태 (넓은 어두운 면만 올린 아틀라스)
     if kind not in RULE_KINDS:
         P0 = _side_positions(np.asarray(grid, dtype=np.float32), rows, size)
-        return _stain_only(_flatten_boxes(before, P0, FLAT_BOX_M.get(kind, []), rows), rows)
+        return _stain_only(_even_paint(before, P0, rows), rows)
     g = np.asarray(grid, dtype=np.float32)
     ys_all = g[..., 1]
     h_est = float(ys_all.max())                     # 지붕 높이 (m)
