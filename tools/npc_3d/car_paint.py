@@ -21,7 +21,9 @@ bake_atlas가 만든 아틀라스는 옆·앞·뒤 사진의 색을 그대로 �
 """
 import cv2
 import numpy as np
+import shapely
 from scipy import ndimage as ndi
+from shapely.geometry import Polygon
 
 import car_decals
 
@@ -42,9 +44,16 @@ PART_MARGIN_M = 0.01         # 부품 가장자리 1 cm는 원색 그대로 둔�
 LINE_MIN_LEN_M = 0.20        # 남길 선: 길이 20 cm 이상이고
 FRONT_SEAM_ZONE_M = 0.35     # 앞 모서리 (끝에서 35 cm)에서는 이음선을 긋지 않는다
 LINE_STRAIGHT = 0.15         # 폭/길이 15% 이하인 거의 곧은 선만 남긴다
+SIDE_LINE_MIN_M = 0.40       # 옆면 선: 문 틈·문 아래 몰딩은 길이 40 cm 이상
+SIDE_LINE_VERT_DEG = 20.0    # 옆면 선: 세로 (문 틈)는 세로에서 20° 이내
+SIDE_LINE_HORI_DEG = 70.0    # 옆면 선: 가로 (몰딩)는 세로에서 70° 이상 (가로에서 20° 이내)
+LAMP_SAT = 0.50              # 방향지시등 등: 채도 0.5 초과 밝은 작은 덩어리
+LAMP_MIN_AREA = 0.0001       # 등 최소 넓이 (m², 1 cm²)
 RULE_KINDS = ("sedan", "hatchback", "suv")   # 부품 규칙을 쓰는 차종 (앞·옆 사진 영역만. 뒤는 고치기 전 상태)
 REAR_ZONE_M = 0.70           # 뒤 끝에서 이 거리 안 (뒤 사진 영역)은 고치기 전 상태 그대로 둔다
-MIRROR_PAD_M = 0.05          # 사이드미러 타원체 둘레를 이만큼 넓힌 구역은 부품 규칙을 끄고 주변 도색으로 채운다
+MIRROR_PAD_M = 0.05          # 사이드미러 다각형 둘레를 이만큼 넓힌 구역은 부품 규칙을 끄고 주변 도색으로 채운다
+MIRROR_DISC_M = 0.25         # 앞 기둥 밑 모서리를 중심으로 이 반지름 안 (창·등 제외)도 주변 도색으로 채운다
+FILL_BOX_M = {"sedan": (0.4, 1.15, 0.85, 1.15)}   # 차종별 주변 도색 채움 범위 (z0, z1, y0, y1) m: 창·등 제외, 부품·선 보존 규칙을 끈다
 STAIN_SAT = 0.35             # 승합차·버스·트럭: 채도 이하인 도색 텍셀의 색만 회색 (밝기 그대로)
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
@@ -187,11 +196,26 @@ def _extents(x, y):
     proj = c @ v
     return float(np.ptp(proj[:, 1])), float(np.ptp(proj[:, 0]))
 
+def _side_line_ok(zy):
+    """옆면 선 (z, y 좌표, m)이 문 틈 (세로 40 cm 이상) 또는 문 아래 몰딩 (가로 40 cm 이상)인지 본다."""
+    if len(zy) < 2:
+        return False
+    c = zy - zy.mean(axis=0)
+    _, v = np.linalg.eigh(c.T @ c)
+    proj = c @ v
+    major, minor = float(np.ptp(proj[:, 1])), float(np.ptp(proj[:, 0]))
+    if major < SIDE_LINE_MIN_M or minor > LINE_STRAIGHT * major:
+        return False
+    axis = v[:, 1]
+    ang = np.degrees(np.arctan2(abs(axis[0]), abs(axis[1])))   # 0 = 세로, 90 = 가로
+    return ang <= SIDE_LINE_VERT_DEG or ang >= SIDE_LINE_HORI_DEG
+
+
 def _is_long_straight(x, y):
     major, minor = _extents(x, y)
     return major >= LINE_MIN_LEN_M and minor <= LINE_STRAIGHT * major
 
-def seam_alpha(region, pr, pc, suppress=None):
+def seam_alpha(region, pr, pc, suppress=None, zy=None):
     """영역에서 뽑은 이음선 중 길이 20 cm 이상이고 거의 곧은 것만 이어진 능선으로 다시 그린다.
     휘어진 선 (얼룩 경계, 등화 윤곽)은 버린다. pr·pc는 행·열 한 칸의 길이 (m). 0..1 안티앨리즈 알파 지도를 돌려준다."""
     ev, strong = _line_evidence(region, suppress)
@@ -201,13 +225,21 @@ def seam_alpha(region, pr, pc, suppress=None):
         if np.hypot(seg[2] - seg[0], seg[3] - seg[1]) < HOUGH_MIN_LEN * 0.8:
             continue
         path = _trace_line(ev, seg)
-        if path is None or not _is_long_straight(path[:, 0] * pc, path[:, 1] * pr):
+        if path is None:
             continue
+        if zy is None:
+            if not _is_long_straight(path[:, 0] * pc, path[:, 1] * pr):
+                continue
+        else:
+            rr = np.clip(np.rint(path[:, 1]).astype(int), 0, zy.shape[0] - 1)
+            cc = np.clip(np.rint(path[:, 0]).astype(int), 0, zy.shape[1] - 1)
+            if not _side_line_ok(zy[rr, cc]):
+                continue
         pts = np.round(path * LINE_DRAW_SCALE).astype(np.int32).reshape(-1, 1, 2)
         cv2.polylines(canvas, [pts], False, 255, thickness=3, lineType=cv2.LINE_AA)
     return cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
-def _part_mask(region, area, pr, pc, excl=None):
+def _part_mask(region, area, pr, pc, excl=None, zy=None):
     """사진 색 영역에서 부품을 찾는다. 도색보다 뚜렷하게 어둡거나 (Y < PART_LUM) 채도가 높은 (S > PART_SAT) 덩어리 가운데
     넓이 PART_MIN_AREA 이상인 것, 또는 길이 20 cm 이상의 거의 곧은 가는 선이다. excl은 찾지 않을 구역 (바퀴 둘레).
     area는 텍셀 넓이 (m²), pr·pc는 행·열 한 칸의 길이 (m)."""
@@ -236,7 +268,8 @@ def _part_mask(region, area, pr, pc, excl=None):
     for l in np.nonzero(small)[0]:
         idx = order[starts[l]:starts[l + 1]]
         r, c = np.divmod(idx, w)
-        if _is_long_straight(c * pc, r * pr):
+        ok = _side_line_ok(zy[r, c]) if zy is not None else _is_long_straight(c * pc, r * pr)
+        if ok:
             keep[r, c] = True
     return keep
 
@@ -314,12 +347,52 @@ def _stain_only(base, rows):
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
-def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
+def side_zone_masks(P, zones):
+    """옆 사진 다각형 (차체 z, y 좌표, m)으로 구역 마스크를 만든다. P: 옆면 띠 텍셀의 3D 위치 (rows, size, 3).
+    zones: {"windows": {"front_window": (n,2), "rear_window": ..., "quarter_window": ...}, "lamps": [(n,2), ...], "mirror": [(n,2), ...], "fill_box": (z0, z1, y0, y1) 또는 None}
+    반환: fill (주변 도색으로 채울 곳: 사이드미러 둘레, 앞 기둥 밑 25 cm, fill_box 범위; 창·등 제외), skip (창·등), base (앞 기둥 밑 모서리 (z, y))."""
+    z, y, x = P[..., 2], P[..., 1], P[..., 0]
+    shape = z.shape
+    side = np.abs(x) >= 0.75 * float(np.abs(x).max())    # 옆 벽 텍셀 (지붕 가장자리 제외)
+    def inside(geom, mask):
+        out = np.zeros(shape, dtype=bool)
+        idx = np.nonzero(mask)
+        if len(idx[0]):
+            out[idx] = shapely.contains_xy(geom, z[idx], y[idx])
+        return out
+    wins = zones.get("windows", {})
+    win_geoms = [Polygon(p).buffer(0) for p in wins.values()]
+    lamp_geoms = [Polygon(p).buffer(0) for p in zones.get("lamps", [])]
+    out_geom = shapely.union_all(win_geoms + lamp_geoms) if (win_geoms or lamp_geoms) else None
+    skip = inside(out_geom, side) if out_geom is not None else np.zeros(shape, dtype=bool)   # 창·등 (부품 규칙으로도 채우지 않는다)
+    fw = wins.get("front_window")
+    base = None
+    if fw is not None:
+        # 앞 기둥 밑 모서리: 앞 창의 아래쪽 절반 꼭짓점 가운데 가장 앞 (z 최대)
+        ym = 0.5 * (fw[:, 1].min() + fw[:, 1].max())
+        low = fw[fw[:, 1] <= ym]
+        tip = low[np.argmax(low[:, 0])]
+        base = (float(tip[0]), float(tip[1]))
+    fill = np.zeros(shape, dtype=bool)
+    if base is not None:
+        d2 = (z - base[0]) ** 2 + (y - base[1]) ** 2
+        fill |= side & (d2 <= MIRROR_DISC_M ** 2)
+    for m in zones.get("mirror", []):
+        fill |= inside(Polygon(m).buffer(MIRROR_PAD_M), side)
+    box = zones.get("fill_box")
+    if box is not None:
+        z0, z1, y0, y1 = box
+        fill |= side & (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1)
+    fill &= ~skip
+    return {"fill": fill, "skip": skip, "base": base}
+
+
+def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
     """도색 아틀라스를 정리한 새 배열을 돌려준다 (입력 atlas는 바꾸지 않는다).
     atlas: (S, S, 3) 0..1 float (sRGB 인코딩 그대로), body_mask: True인 행 (v < BODY_V) (쓰지 않는다),
     grid: 차체 단면 그리드 (nst, LOOP+1, 3) m, arch: [(z, y, r), ...] 바퀴 아치 중심과 바퀴 반지름 (m),
     kind: 차종 이름 (부품 규칙 차종인지, 주유구 표를 고를 때 쓴다).
-    mirror_yz: (y, z, ry, rz) 사이드미러 타원체 반지름 (m). 이 구역 둘레 5 cm 안은 부품 규칙을 끈다."""
+    side_zones: 옆 사진 다각형 (side_zone_masks 참고). 없으면 B필러·미러 구역을 만들지 않는다."""
     src = np.asarray(atlas, dtype=np.float32)
     size = src.shape[0]
     rows = int(round(BODY_V * size))               # 1536
@@ -337,10 +410,8 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
     # 한 칸의 실제 길이 (m): 옆면 띠는 그리드에서, 덮개는 높이·폭을 덮개 열·행 수로 나눈다
     P = _side_positions(g, rows, size)              # (rows, size, 3)
     y, z = P[..., 1], P[..., 2]
-    mir = np.zeros((rows, size), dtype=bool)
-    if mirror_yz is not None:
-        my, mz, ry, rz = mirror_yz
-        mir = (np.abs(y - my) <= ry + MIRROR_PAD_M) & (np.abs(z - mz) <= rz + MIRROR_PAD_M)
+    zm = side_zone_masks(P, side_zones or {})
+    mir = zm["fill"]   # 주변 도색 구역: 부품 규칙과 선 보존 규칙을 끈다
     dpc = np.gradient(P, axis=1)
     dpr = np.gradient(P, axis=0)
     pc_b = float(np.median(np.linalg.norm(dpc, axis=-1)))
@@ -368,7 +439,19 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
     f_cap = 1.0 - BOTTOM_DARK * (1.0 - _smoothstep((ycap / h_est) / BOTTOM_FRAC)) ** 1.2
     out[rows:, :CAP_COLS] = BASE[None, None, :] * f_cap[..., None]
     # ---- 3. 부품 보존: 어둡거나 채도 높은 큰 덩어리와 곧은 긴 선은 원색으로 둔다 (가장자리 1 cm 포함) ----
-    keep[:rows] |= _part_mask(src[:rows], area_b, pr_b, pc_b, excl=arch_zone | mir)
+    zy_b = np.stack([z, y], axis=-1)                # 옆면 선은 실제 차체 좌표 (z, y)로 본다
+    keep[:rows] |= _part_mask(src[:rows], area_b, pr_b, pc_b, excl=arch_zone | mir, zy=zy_b)
+    # 방향지시등: 채도 높은 밝은 작은 덩어리 (1 cm² 이상)는 사진 색 그대로 둔다
+    b_lum = src[:rows] @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    b_mx = src[:rows].max(axis=2)
+    b_sat = (b_mx - src[:rows].min(axis=2)) / np.maximum(b_mx, 1e-6)
+    lamp = (b_sat > LAMP_SAT) & (b_lum > 0.30)
+    lab_l, n_l = ndi.label(lamp, structure=np.ones((3, 3), dtype=bool))
+    if n_l:
+        l_area = np.bincount(lab_l.ravel(), weights=area_b.ravel(), minlength=n_l + 1)
+        l_keep = l_area >= LAMP_MIN_AREA
+        l_keep[0] = False
+        keep[:rows] |= l_keep[lab_l]
     half = CAP_COLS // 2
     area_c = np.full((size - rows, half), pr_c * pc_c, dtype=np.float32)
     for c0 in (0, half):
@@ -382,7 +465,8 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
     front_zone = z > (float(z.max()) - FRONT_SEAM_ZONE_M)   # 앞 모서리: 얼룩 경계가 선으로 남던 곳, 선을 긋지 않는다
     side_sup = arch_zone | (s_hi < BOTTOM_FRAC * 0.75) | front_zone | mir
     alpha = np.zeros((size, size), dtype=np.float32)
-    alpha[:rows] = seam_alpha(src[:rows], pr_b, pc_b, side_sup)
+    alpha[:rows] = seam_alpha(src[:rows], pr_b, pc_b, side_sup, zy=zy_b)
+    alpha[:rows][mir] = 0.0
     flap = FUEL_FLAPS.get(kind)
     if flap is not None:
         cx, cy, w, h, ang = flap

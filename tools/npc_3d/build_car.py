@@ -22,7 +22,7 @@ import os
 import sys
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from scipy import ndimage as ndi
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -502,6 +502,47 @@ def photo_px(view, P, photos, W, H):
     return rows, cols
 
 
+B_PILLAR_LINEAR = 0.02   # B필러 덮개 색: 선형 0.02 하나 (사진의 밝은 도색·문 틈 픽셀을 모두 이 색으로 바꾼다)
+
+
+def paint_b_pillar_dark(rgb, pts_list):
+    """B필러 덮개 다각형 안 사진 색을 어두운 색 하나 (선형 0.02)로 바꾼다. rgb: (H, W, 3) sRGB 0..1 (새 배열을 돌려준다)."""
+    srgb = 1.055 * B_PILLAR_LINEAR ** (1 / 2.4) - 0.055
+    out = rgb.copy()
+    for pts in pts_list:
+        m = Image.new("L", (out.shape[1], out.shape[0]), 0)
+        ImageDraw.Draw(m).polygon([(float(x), float(y)) for x, y in pts], fill=1)
+        out[np.asarray(m, dtype=bool)] = srgb
+    return out
+
+
+def side_zones_from_regions(path, kind, rgb_s, amap, ground, hpx, H):
+    """옆 사진의 창·등·사이드미러 다각형을 차체 (z, y) 좌표 (m)로 바꾼다 (car_paint의 채움·선 구역). 뒤집힌 옆 사진 (side_front right)은 열을 뒤집는다.
+    반환에 차종의 채움 범위 (car_paint.FILL_BOX_M, 없으면 None)를 넣는다."""
+    fill_box = car_paint.FILL_BOX_M.get(kind)
+    if not os.path.exists(path):
+        return {"windows": {}, "lamps": [], "mirror": [], "fill_box": fill_box}
+    with open(path, encoding="utf-8") as fh:
+        regs = json.load(fh).get(kind, {}).get("side", {}).get("regions", [])
+    flip = KINDS[kind]["side_front"] == "right"
+    wpx = rgb_s.shape[1]
+    def to_zy(pts):
+        p = np.asarray(pts, dtype=np.float64)
+        if flip:
+            p = np.column_stack([wpx - 1 - p[:, 0], p[:, 1]])
+        return np.column_stack([amap.z_of_col(p[:, 0]), (ground - p[:, 1]) / hpx * H])
+    zones = {"windows": {}, "lamps": [], "mirror": [], "fill_box": fill_box}
+    for r in regs:
+        name = r["name"]
+        if name in ("front_window", "rear_window", "quarter_window"):
+            zones["windows"][name] = to_zy(r["points"])
+        elif name.startswith(("headlight", "taillight", "signal")):
+            zones["lamps"].append(to_zy(r["points"]))
+        elif name == "mirror":
+            zones["mirror"].append(to_zy(r["points"]))
+    return zones
+
+
 def pick_clean_uv(atlas, cand_uv, hood_uv, door_uv):
     """최종 아틀라스에서 지붕에 쓸 도색 텍셀을 고른다. 후보는 옆 중간 높이 문 삼각형의 UV 상자 안 텍셀이다.
     밝기가 보닛 중앙값과 문 중앙값에서 모두 ROOF_TOL 안인 텍셀 가운데 주변 9x9 밝기 편차가 가장 작은 것을 고른다.
@@ -835,7 +876,7 @@ def build_car(args, report):
     shapes = {"front": rgb_f_n.shape[:2], "side": rgb_s_n.shape[:2], "rear": rgb_r_n.shape[:2]}
     dimg, dlayout, DW, DH = car_decals.make_decal_atlas(
         {"front": (car_decals.edge_fill(rgb_f_n, polys["front"]), msk_f),
-         "side": (car_decals.edge_fill(rgb_s_n, polys["side"]), msk_s),
+         "side": (car_decals.edge_fill(paint_b_pillar_dark(rgb_s_n, [d["pts"] for d in decals if d["view"] == "side" and d["name"] == "b_pillar"]), polys["side"]), msk_s),
          "rear": (car_decals.edge_fill(rgb_r_n, polys["rear"]), msk_r)})
     # 덮개 경계에서 차체 삼각형을 자른다 (덮개 밑 차체 조각은 띠에 든 것만 버린다)
     car_decals.SPACING_SCALE = args.spacing_scale
@@ -868,8 +909,8 @@ def build_car(args, report):
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
     body_rows = np.zeros(atlas.shape[:2], dtype=bool)
     body_rows[: int(round(BODY_V * atlas.shape[0]))] = True
-    mz0, my0 = PARTS[kind]["mirror"]   # 사이드미러 자리 (부품 규칙 차종은 표 값을 쓴다)
-    atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind, mirror_yz=(my0, mz0, 0.04, 0.075))
+    side_zones = side_zones_from_regions(args.regions or REGION_FILE, kind, rgb_s, amap, ground, hpx, H)
+    atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind, side_zones=side_zones)
     # 지붕 UV 고정: 최종 아틀라스(도색 정리 뒤)에서 옆 중간 높이 도색 텍셀 하나를 고른다 (정리 뒤에 골라야 밝기가 맞다)
     if mid_side.any() and roof.any() and hood.any():
         roof_uv, roof_info = pick_clean_uv(atlas, tri_uvv[mid_side].reshape(-1, 2),
