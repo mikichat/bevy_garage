@@ -38,9 +38,14 @@ CAR_KINDS = ["sedan", "hatchback", "suv", "bus", "truck", "van"]
 SHELL_FACES = 760        # 껍데기 목표 면 수. 차체 전체 (껍데기 + 부품)는 600~900 면 안에 든다
 PART_TRIS = 100          # 껍데기 밖 부품 (거울 등)의 목표 면 수
 PART_DIST_M = 0.015      # 껍데기 표면에서 이보다 멀리 떨어진 차체 삼각형은 부품이다
+LIGHT_OFFSET_M = 0.01    # 번호판 사각형을 껍데기 바깥으로 띄우는 거리
 LIGHT_TOL_M = 0.015     # 등이 차체 앞면보다 이 깊이 안쪽이면 보이는 것으로 본다
 LIGHT_LIFT_M = 0.008    # 등 면 (껍데기 면 복사)을 법선 방향으로 띄우는 거리
 BODY_LIGHT_RGB = 0.25   # 차체 텍스처에서 등 자리 색 (sRGB, 어두운 회색)
+PLATE_VIEWS = {"sedan": (0, 180), "hatchback": (0, 180), "suv": (0,), "van": (0,), "bus": (0, 180), "truck": (180,)}   # 번호판 다각형이 있는 뷰 (0 앞, 180 뒤)
+PLATE_BRIGHT = 0.35     # 번호판 텍셀 밝기 하한 (sRGB 평균)
+PLATE_X_MAX = 0.2       # 번호판 중심의 |x| 상한 (m)
+TRIM_RGB = np.array([0xF2, 0xF2, 0xF2]) / 255.0   # car_lights.rs TRIM_COLOR (sRGB): 게임이 텍스처 있는 car_trim에 곱한다
 WHEEL_SEGS = 10          # 바퀴 원통의 분할 수
 ATLAS = 512              # 텍스처 한 변 (픽셀)
 CELL = 170               # 방향 한 칸 (픽셀). 3열 x 2행, 여섯째 칸은 아래면 (어두운 색)
@@ -537,6 +542,58 @@ def light_copies(alpha_k, tri, uv, nrm):
     return pos, nrm[sel].reshape(-1, 3), uv[sel].reshape(-1, 2), np.arange(3 * len(sel)).reshape(-1, 3)
 
 
+def plate_quads(body, pos_s, faces_s, kind):
+    """번호판: car_trim 덮개 중 밝은 (텍셀 평균 PLATE_BRIGHT 이상) 가운데 (|x| < PLATE_X_MAX) 가장 큰 연결 영역의 경계 상자로
+    사각형을 만들고, 모서리 깊이는 그 영역의 근거리 깊이 버퍼에서 읽는다. 사각형은 껍데기 위 LIGHT_OFFSET_M에 놓인다.
+    PLATE_VIEWS에 적힌 뷰에서 영역을 못 찾으면 ValueError. 반환: (위치 (4,3), 면 (2,3), 판 색 = TRIM_LIN x 텍셀 평균 선형색) 목록."""
+    views = PLATE_VIEWS.get(kind, ())
+    trim = [p for p in body if p["name"] == "car_trim"]
+    trim_tris = np.concatenate([p["tris"] for p in trim])
+    body_tris = np.concatenate([p["tris"] for p in body])
+    pts = np.concatenate([p["tris"].reshape(-1, 3) for p in body])
+    tris_s = pos_s[faces_s]
+    tree_s = cKDTree(tris_s.mean(axis=1))
+    out = []
+    for az in views:
+        d, r, u = view_basis(az, 0)
+        W = H = RENDER_PX
+        frame = make_frame(pts, d, r, u, W, H)
+        _, _, zb_body = rasterize(body_tris, d, r, u, frame, W, H)
+        tid, bary, zt = rasterize(trim_tris, d, r, u, frame, W, H)
+        val = shade(trim, tid, bary, far=False)
+        xmin, ymax, s, ox, oy = frame
+        iy, ix = np.mgrid[0:H, 0:W]
+        X = (ix + 0.5 - ox) / s + xmin
+        # 덮개가 차체 앞면에 보이는 곳만 (차체 깊이 차이 LIGHT_TOL_M 안)
+        mid = (tid >= 0) & (zt >= zb_body - LIGHT_TOL_M) & (val.mean(axis=2) >= PLATE_BRIGHT)
+        lab, n = ndi.label(mid)
+        best, best_n = None, 0
+        for k in range(1, n + 1):
+            mk = lab == k
+            if abs(X[mk].mean()) >= PLATE_X_MAX:
+                continue
+            if mk.sum() > best_n:
+                best, best_n = k, int(mk.sum())
+        if best is None:
+            raise ValueError(f"{kind} 뷰 {az}: 번호판 영역을 못 찾았다")
+        m = lab == best
+        zb = zt
+        ys, xs = np.nonzero(m)
+        x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+        corner_px = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        corners = []
+        for cx, cy in corner_px:
+            j = int(np.argmin((xs + 0.5 - cx) ** 2 + (ys + 0.5 - cy) ** 2))
+            Xc = (cx - ox) / s + xmin
+            Yc = ymax - (cy - oy) / s
+            corners.append(Xc * r + Yc * u + zb[ys[j], xs[j]] * d)
+        q, quad = quad_on_shell(np.asarray(corners), tris_s, tree_s)
+        color = srgb_to_lin(TRIM_RGB) * srgb_to_lin(val[m]).mean(axis=0)
+        print(f"  번호판 뷰 {az}: 폭 {(x1 - x0) / s:.3f} m 높이 {(y1 - y0) / s:.3f} m, 픽셀 {int(m.sum())}", flush=True)
+        out.append((q, quad, color))
+    return out
+
+
 def encode_atlas(atlas):
     """JPEG로 쓴다. 80 KB 이하가 되는 가장 높은 품질을 고른다."""
     for q in JPEG_QUALITY:
@@ -655,7 +712,7 @@ def wheel_envelope(pos, colors, segs=WHEEL_SEGS):
 
 
 def build(src_path, shell_path, out_path, shell_faces=SHELL_FACES):
-    """원거리 모델을 쓴다. 반환: (전체 면 수, 차체 면 수, 차체 텍스처 바이트, 등 텍스처 바이트, 등 면 수)."""
+    """원거리 모델을 쓴다. 반환: (전체 면 수, 차체 면 수, 차체 텍스처 바이트, 등 텍스처 바이트, 등 면 수, 번호판 면 수)."""
     g = Glb(src_path)
     gl = g.gltf
     body = mesh_prims(g, "car_body_mesh")
@@ -684,6 +741,8 @@ def build(src_path, shell_path, out_path, shell_faces=SHELL_FACES):
     body_nrm = vertex_normals(all_pos, all_faces)[all_faces]
     body_faces = len(all_faces)
     copies = {k: light_copies(alpha[k], tri[:n_shell], body_uv[:n_shell], body_nrm[:n_shell]) for k in LIGHT_NAMES}
+    kind = os.path.basename(src_path)[len("car_"):-len(".glb")]
+    plates = plate_quads(body, pos_s, faces_s, kind)
     wheels = []
     for m in gl["meshes"]:
         if m["name"] == "car_body_mesh":
@@ -713,6 +772,14 @@ def build(src_path, shell_path, out_path, shell_faces=SHELL_FACES):
             mat["alphaCutoff"] = 0.5
         mat_index[name] = out.add_material(mat)
 
+    plate_mat = None
+    if plates:
+        plate_rgb = np.mean([c for (_, _, c) in plates], axis=0)
+        plate_src = next((m for m in gl["materials"] if m.get("name") == "car_trim"), {})
+        plate_pbr = {k: v for k, v in dict(plate_src.get("pbrMetallicRoughness", {})).items() if k != "baseColorTexture"}
+        plate_pbr["baseColorFactor"] = [round(float(v), 4) for v in plate_rgb] + [1.0]
+        plate_mat = out.add_material({"name": "car_trim", "pbrMetallicRoughness": plate_pbr})
+
     def prim_of(pos, nrm, uv, idx, mat_idx, cols):
         rgba = np.ones((len(pos), 4))
         rgba[:, :3] = np.clip(cols, 0.0, 1.0)
@@ -729,6 +796,11 @@ def build(src_path, shell_path, out_path, shell_faces=SHELL_FACES):
         pos, nrm, uv, idx = copies[k]
         light_faces += len(idx)
         body_prims.append(prim_of(pos, nrm, uv, idx, mat_index[k], np.ones((len(pos), 3))))
+    plate_faces = 0
+    for q, quad, _ in plates:
+        body_prims.append(prim_of(q, vertex_normals(q, quad), np.zeros((len(q), 2)), quad, plate_mat,
+                                  np.ones((len(q), 3))))
+        plate_faces += len(quad)
     out.add_mesh(body_prims, "car_body_mesh")
     for name, v, n, f, cols in wheels:
         out.add_mesh([prim_of(v, n, np.zeros((len(v), 2)), f, mat_index["car_trim"], cols)], name)
@@ -739,8 +811,8 @@ def build(src_path, shell_path, out_path, shell_faces=SHELL_FACES):
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "wb") as fh:
         fh.write(out.build())
-    total = body_faces + light_faces + sum(len(f) for (_, _, _, f, _) in wheels)
-    return total, body_faces, len(jpeg), len(png), light_faces
+    total = body_faces + light_faces + plate_faces + sum(len(f) for (_, _, _, f, _) in wheels)
+    return total, body_faces, len(jpeg), len(png), light_faces, plate_faces
 
 
 def render_check(src_path, dst_path, review_dir=None, name=""):
@@ -861,12 +933,17 @@ def main():
             failed.append(kind)
             continue
         dst = os.path.join(args.out_dir, f"car_{kind}_far.glb")
-        total, body_faces, jpeg_bytes, png_bytes, light_faces = build(src, shell, dst, args.shell_faces)
+        try:
+            total, body_faces, jpeg_bytes, png_bytes, light_faces, plate_faces = build(src, shell, dst, args.shell_faces)
+        except ValueError as e:
+            print(f"{kind}: 실패 ({e})")
+            failed.append(kind)
+            continue
         rows, ok_render = render_check(src, dst, args.review_dir, kind)
         parts, worst_sil = silhouette_check(src, dst)
         attrs = attribute_counts(dst)
         ok_attr = len(attrs) == 1
-        print(f"car_{kind}_far.glb 면 전체 {total} (차체 {body_faces}, 등 {light_faces}) 텍스처 {jpeg_bytes} 바이트, 등 텍스처 {png_bytes} 바이트, GLB {os.path.getsize(dst)} 바이트")
+        print(f"car_{kind}_far.glb 면 전체 {total} (차체 {body_faces}, 등 {light_faces}, 번호판 {plate_faces}) 텍스처 {jpeg_bytes} 바이트, 등 텍스처 {png_bytes} 바이트, GLB {os.path.getsize(dst)} 바이트")
         print("  실루엣 근거리/원거리 " + " ".join(parts) + f" 최대 차이 {worst_sil * 100:.1f}%")
         print(f"  정점 속성 개수 {attrs} {'정상' if ok_attr else '실패: 프리미티브마다 속성 수가 다르다'}")
         for row in rows:
