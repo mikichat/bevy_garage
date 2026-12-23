@@ -21,7 +21,9 @@ bake_atlas가 만든 아틀라스는 옆·앞·뒤 사진의 색을 그대로 �
 """
 import cv2
 import numpy as np
+import shapely
 from scipy import ndimage as ndi
+from shapely.geometry import LineString, Polygon
 
 import car_decals
 
@@ -49,7 +51,9 @@ LAMP_SAT = 0.50              # 방향지시등 등: 채도 0.5 초과 밝은 작
 LAMP_MIN_AREA = 0.0001       # 등 최소 넓이 (m², 1 cm²)
 RULE_KINDS = ("sedan", "hatchback", "suv")   # 부품 규칙을 쓰는 차종 (앞·옆 사진 영역만. 뒤는 고치기 전 상태)
 REAR_ZONE_M = 0.70           # 뒤 끝에서 이 거리 안 (뒤 사진 영역)은 고치기 전 상태 그대로 둔다
-MIRROR_PAD_M = 0.05          # 사이드미러 타원체 둘레를 이만큼 넓힌 구역은 부품 규칙을 끄고 주변 도색으로 채운다
+MIRROR_PAD_M = 0.05          # 사이드미러 다각형 둘레를 이만큼 넓힌 구역은 부품 규칙을 끄고 주변 도색으로 채운다
+MIRROR_DISC_M = 0.25         # 앞 기둥 밑 모서리를 중심으로 이 반지름 안 (창·등 제외)도 주변 도색으로 채운다
+PILLAR_SRGB = 0.17           # B필러 검은색 한 가지: sRGB 0.17 = 선형 약 0.025
 STAIN_SAT = 0.35             # 승합차·버스·트럭: 채도 이하인 도색 텍셀의 색만 회색 (밝기 그대로)
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
@@ -343,12 +347,74 @@ def _stain_only(base, rows):
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
-def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
+def _pillar_gap(z, y, rw, fw):
+    """두 창 사이 띠 (B필러). 뒤 창의 앞 가장자리와 앞 창의 뒤 가장자리 사이를, 두 창의 위끝 중 낮은 쪽과 아래끝 중 높은 쪽 사이로 자른다.
+    각 높이에서 두 창 다각형을 가로질러 안쪽 가장자리 z를 잰다. z, y: 텍셀 좌표 (차체 z, y), rw·fw: 창 다각형 (n, 2) (z, y)."""
+    rp, fp = Polygon(rw).buffer(0), Polygon(fw).buffer(0)
+    y_hi = min(rp.bounds[3], fp.bounds[3])
+    y_lo = max(rp.bounds[1], fp.bounds[1])
+    levels, zr, zf = [], [], []
+    for yv in np.linspace(y_lo, y_hi, 64):
+        ln = LineString([(-10.0, yv), (10.0, yv)])
+        a, b = rp.intersection(ln), fp.intersection(ln)
+        if a.is_empty or b.is_empty:
+            continue
+        levels.append(yv); zr.append(a.bounds[2]); zf.append(b.bounds[0])
+    out = np.zeros(z.shape, dtype=bool)
+    if len(levels) < 2:
+        return out
+    in_band = (y >= levels[0]) & (y <= levels[-1])
+    zr_t = np.interp(y.ravel(), levels, zr).reshape(y.shape)
+    zf_t = np.interp(y.ravel(), levels, zf).reshape(y.shape)
+    return in_band & (z > zr_t) & (z < zf_t)
+
+
+def side_zone_masks(P, zones):
+    """옆 사진 다각형 (차체 z, y 좌표, m)으로 구역 마스크를 만든다. P: 옆면 띠 텍셀의 3D 위치 (rows, size, 3).
+    zones: {"windows": {"front_window": (n,2), "rear_window": ..., "quarter_window": ...}, "lamps": [(n,2), ...], "mirror": [(n,2), ...]}
+    반환: pillar (B필러: 앞·뒤 창 사이 띠), fill (주변 도색으로 채울 곳: 사이드미러 둘레와 앞 기둥 밑 25 cm, 창·등 제외), base (앞 기둥 밑 모서리 (z, y))."""
+    z, y, x = P[..., 2], P[..., 1], P[..., 0]
+    shape = z.shape
+    side = np.abs(x) >= 0.75 * float(np.abs(x).max())    # 옆 벽 텍셀 (지붕 가장자리 제외)
+    def inside(geom, mask):
+        out = np.zeros(shape, dtype=bool)
+        idx = np.nonzero(mask)
+        if len(idx[0]):
+            out[idx] = shapely.contains_xy(geom, z[idx], y[idx])
+        return out
+    wins = zones.get("windows", {})
+    win_geoms = [Polygon(p).buffer(0) for p in wins.values()]
+    lamp_geoms = [Polygon(p).buffer(0) for p in zones.get("lamps", [])]
+    out_geom = shapely.union_all(win_geoms + lamp_geoms) if (win_geoms or lamp_geoms) else None
+    skip = inside(out_geom, side) if out_geom is not None else np.zeros(shape, dtype=bool)   # 창·등 (부품 규칙으로도 채우지 않는다)
+    pillar = np.zeros(shape, dtype=bool)
+    rw, fw = wins.get("rear_window"), wins.get("front_window")
+    base = None
+    if rw is not None and fw is not None:
+        if fw[:, 0].min() > rw[:, 0].max():
+            pillar = _pillar_gap(z, y, rw, fw) & ~skip
+    if fw is not None:
+        # 앞 기둥 밑 모서리: 앞 창의 아래쪽 절반 꼭짓점 가운데 가장 앞 (z 최대)
+        ym = 0.5 * (fw[:, 1].min() + fw[:, 1].max())
+        low = fw[fw[:, 1] <= ym]
+        tip = low[np.argmax(low[:, 0])]
+        base = (float(tip[0]), float(tip[1]))
+    fill = np.zeros(shape, dtype=bool)
+    if base is not None:
+        d2 = (z - base[0]) ** 2 + (y - base[1]) ** 2
+        fill |= side & (d2 <= MIRROR_DISC_M ** 2)
+    for m in zones.get("mirror", []):
+        fill |= inside(Polygon(m).buffer(MIRROR_PAD_M), side)
+    fill &= ~skip
+    return {"pillar": pillar, "fill": fill, "skip": skip, "base": base}
+
+
+def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
     """도색 아틀라스를 정리한 새 배열을 돌려준다 (입력 atlas는 바꾸지 않는다).
     atlas: (S, S, 3) 0..1 float (sRGB 인코딩 그대로), body_mask: True인 행 (v < BODY_V) (쓰지 않는다),
     grid: 차체 단면 그리드 (nst, LOOP+1, 3) m, arch: [(z, y, r), ...] 바퀴 아치 중심과 바퀴 반지름 (m),
     kind: 차종 이름 (부품 규칙 차종인지, 주유구 표를 고를 때 쓴다).
-    mirror_yz: (y, z, ry, rz) 사이드미러 타원체 반지름 (m). 이 구역 둘레 5 cm 안은 부품 규칙을 끈다."""
+    side_zones: 옆 사진 다각형 (side_zone_masks 참고). 없으면 B필러·미러 구역을 만들지 않는다."""
     src = np.asarray(atlas, dtype=np.float32)
     size = src.shape[0]
     rows = int(round(BODY_V * size))               # 1536
@@ -366,10 +432,8 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
     # 한 칸의 실제 길이 (m): 옆면 띠는 그리드에서, 덮개는 높이·폭을 덮개 열·행 수로 나눈다
     P = _side_positions(g, rows, size)              # (rows, size, 3)
     y, z = P[..., 1], P[..., 2]
-    mir = np.zeros((rows, size), dtype=bool)
-    if mirror_yz is not None:
-        my, mz, ry, rz = mirror_yz
-        mir = (np.abs(y - my) <= ry + MIRROR_PAD_M) & (np.abs(z - mz) <= rz + MIRROR_PAD_M)
+    zm = side_zone_masks(P, side_zones or {})
+    mir = zm["fill"]   # 주변 도색 구역: 부품 규칙과 선 보존 규칙을 끈다
     dpc = np.gradient(P, axis=1)
     dpr = np.gradient(P, axis=0)
     pc_b = float(np.median(np.linalg.norm(dpc, axis=-1)))
@@ -424,6 +488,7 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
     side_sup = arch_zone | (s_hi < BOTTOM_FRAC * 0.75) | front_zone | mir
     alpha = np.zeros((size, size), dtype=np.float32)
     alpha[:rows] = seam_alpha(src[:rows], pr_b, pc_b, side_sup, zy=zy_b)
+    alpha[:rows][mir] = 0.0
     flap = FUEL_FLAPS.get(kind)
     if flap is not None:
         cx, cy, w, h, ang = flap
@@ -436,6 +501,7 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
     alpha[rows:, :CAP_COLS] = seam_alpha(src[rows:, :CAP_COLS], pr_c, pc_c, cap_sup)
     out = out * (1.0 - LINE_DARK * alpha[..., None])
     out = np.where(keep[..., None], src, out)
+    out[:rows][zm["pillar"]] = PILLAR_SRGB   # B필러: 두 창 사이 띠는 검은색 한 가지
     # ---- 5. 뒤: 고치기 전 상태 그대로 (뒤 끝 REAR_ZONE_M 옆면 띠와 뒤 덮개) ----
     rear_b = z < float(z.min()) + REAR_ZONE_M
     out[:rows][rear_b] = before[:rows][rear_b]
