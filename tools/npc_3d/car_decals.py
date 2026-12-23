@@ -12,6 +12,7 @@ import os
 import numpy as np
 import shapely
 from scipy.spatial import cKDTree
+from car_parts import closest_on_mesh
 from scipy import ndimage as ndi
 from scipy.spatial import Delaunay
 from shapely.geometry import Polygon
@@ -28,9 +29,12 @@ GRID_PX = 4            # 부드러운 깊이 격자 간격 (사진 px)
 SMOOTH_SIGMA = 1.5     # 부드러운 깊이 평활 (격자 칸)
 GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 + 차체 법선 0.3
 DEPTH_LIM_M = 0.08    # 이웃·부위 기준보다 이만큼 안쪽으로 꺼진 덮개 깊이 점은 고친다
+DIST_LIM_M = 0.03    # 덮개 꼭짓점은 원래 차체 표면에서 이보다 멀면 안 된다 (고정 취소 또는 삼각형 버림)
+NO_LONG_CHECK = {"windshield", "rear_window", "plate"}   # 기울어진 유리·번호판 면은 최대 변 검사에서 뺀다
 STEEP_COS = float(np.cos(np.radians(80.0)))   # 투영 축과 이보다 작게 cos 하면 80도 넘게 기운 면
 SMALL_AREA_M2 = 0.005  # 이보다 작은 떠 있는 차체 조각은 버린다 (50 cm²)
 EDGE_FILL_PX = 8       # 덮개 다각형 밖 이 픽셀은 안쪽 색으로 채운다
+SPACING_SCALE = 1.0      # 덮개 격자 배율 (build_car --spacing-scale로 바꾼다)
 PLANE = {"xy": ((0, 1), 2), "yz": ((1, 2), 0)}   # 평면: (가로·세로 좌표 열), 깊이 열
 
 
@@ -354,7 +358,7 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
         w3 = pos[:, :, wi]
         inner = Polygon(d["pts"]).buffer(0)
         region = inner.buffer(MARGIN_M * view["ppm"], quad_segs=4)
-        spacing_m = SPACING_M.get(d["mat"], SPACING_DEFAULT_M)
+        spacing_m = SPACING_M.get(d["mat"], SPACING_DEFAULT_M) * SPACING_SCALE
         spacing = spacing_m * view["ppm"]
         inner_mask = _poly_mask(d["pts"], (h, w))
         for sign, direction in view["sides"]:
@@ -385,6 +389,23 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
             else:
                 s1, nfix = _fill_bad(s0, P, s0 < _local_median(P, s0) - DEPTH_LIM_M)
             p3 = _to_xyz(pname, ca, cb, sign * s1)
+            # 원래 표면에서 DIST_LIM_M 넘게 떨어진 꼭짓점은 같은 축의 표면 깊이로 고친다. 축에 표면이 없으면 가장 가까운 표면 점의 깊이를 쓴다
+            dist, qpt, _ = closest_on_mesh(p3, pos)
+            far = np.nonzero(dist > DIST_LIM_M)[0]
+            if len(far):
+                ti_f, bary_f, ok_f = cast(np.stack([ca[far], cb[far]], axis=1), tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
+                s_ax = sign * (bary_f * w3[ti_f]).sum(axis=1)
+                s1[far[ok_f]] = s_ax[ok_f] + OFFSET_M[vname]
+                miss = far[~ok_f]
+                s1[miss] = sign * qpt[miss, wi] + OFFSET_M[vname]
+                p3 = _to_xyz(pname, ca, cb, sign * s1)
+                dist, qpt, _ = closest_on_mesh(p3, pos)
+            bad_t = (dist[tg] > DIST_LIM_M).any(axis=1)
+            discarded = int(bad_t.sum())
+            tg = tg[~bad_t]
+            if len(tg) == 0:
+                continue
+            dist_max = float(dist[tg].max())
             if d["mat"] == "car_glass":
                 X = p3[tg].reshape(-1, 3)
                 Xc = X - X.mean(axis=0)
@@ -413,7 +434,8 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
                             "x0": grid["x0"], "y0": grid["y0"],
                             "xc": None if vname == "side" else float(ca[tg].mean()),
                             "fixed": nfix, "edge_max": float(edge.max()),
-                            "long": int((edge > 3 * spacing_m).sum()), "faces": len(tg), "steep": steep})
+                            "long": 0 if d["name"] in NO_LONG_CHECK else int((edge > 3 * spacing_m).sum()),
+                            "faces": len(tg), "steep": steep, "dist_max": dist_max, "discarded": discarded})
     # 2) 차체를 덮개 경계에서 자른다 (앞·뒤 먼저, 옆은 나중)
     body = body_orig
     for key in sorted(groups, key=lambda k: (k[0] == "side", k[0], k[1])):
@@ -468,7 +490,10 @@ def _drop_small(body):
 def decal_summary(regions):
     """덮개 검사: 고친 깊이 점 수, 가장 긴 변 (m), 격자 3배 넘는 면 수, 부위별 80도 넘게 기운 면 수 / 전체 면 수."""
     steep, long_k, faces, long_f, fixed, emax = {}, {}, 0, 0, 0, 0.0
+    dmax, discarded = {}, 0
     for r in regions:
+        dmax[r["key"]] = max(dmax.get(r["key"], 0.0), r["dist_max"])
+        discarded += r["discarded"]
         a, b = steep.get(r["key"], [0, 0])
         steep[r["key"]] = [a + r["steep"], b + r["faces"]]
         long_k[r["key"]] = long_k.get(r["key"], 0) + r["long"]
@@ -477,7 +502,8 @@ def decal_summary(regions):
         fixed += r["fixed"]
         emax = max(emax, r["edge_max"])
     return {"fixed_points": fixed, "edge_max_m": round(emax, 3), "long_faces": long_f, "faces": faces,
-            "steep_faces": steep, "long_by_key": {k: v for k, v in long_k.items() if v}}
+            "steep_faces": steep, "long_by_key": {k: v for k, v in long_k.items() if v},
+            "dist_max_mm": {k: round(1000 * v, 1) for k, v in dmax.items()}, "discarded_faces": discarded}
 
 
 CENTRE_NAMES = {"windshield", "rear_window", "grille", "plate", "intake_center"}

@@ -771,6 +771,7 @@ def build_car(args, report):
          "side": (car_decals.edge_fill(rgb_s_n, polys["side"]), msk_s),
          "rear": (car_decals.edge_fill(rgb_r_n, polys["rear"]), msk_r)})
     # 덮개 경계에서 차체 삼각형을 자른다 (덮개 밑 차체 조각은 띠에 든 것만 버린다)
+    car_decals.SPACING_SCALE = args.spacing_scale
     decal_geo, (tri_pos, tri_nrm, tri_uvv, tri_mat, side_t), regions = car_decals.project_decals(
         decals, views, shapes, lambda view, c, r: car_decals.decal_uv(dlayout, DW, DH, view, c, r),
         tri_pos, tri_nrm, tri_uvv, tri_mat, side_t)
@@ -984,6 +985,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--regions", default=None, help="재질 다각형 JSON (기본: tools/npc_3d/car_regions.json, 차종 항목이 없으면 휴리스틱)")
+    ap.add_argument("--spacing-scale", type=float, default=1.0, help="덮개 격자 간격 배율 (삼각형 수 조절)")
     ap.add_argument("--paint", default=",".join(str(x) for x in PAINT_DEFAULT),
                     help="도색 baseColorFactor RGB (선형, 쉼표 구분). 흰 차체는 이 색이 된다.")
     args = ap.parse_args()
