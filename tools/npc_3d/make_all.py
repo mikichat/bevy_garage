@@ -2,7 +2,8 @@
 """NPC 에셋 일괄 생성.
 
 입력 (art-dir, 읽기 전용):
-  cutouts/people/look{N}_{front,back}.png    사람 N번 앞·뒤 컷아웃 (RGBA)
+  people_final/look{N}/front.png, back.png    사람 N번 빌드 앞·뒤 컷아웃 (RGBA)
+  people_final/look{N}/raw.npz                사람 N번 TripoSR 원시 메시 (TripoSR은 다시 돌리지 않는다)
   vehicles/{kind}_{side,front,rear}.png      차종 옆·앞·뒤 사진 (34는 쓰지 않는다)
 출력:
   out-dir/person_{N}.glb, person_{N}_far.glb  사람 (근거리·원거리 LOD)
@@ -10,7 +11,7 @@
   out-dir/car_{kind}_far.glb                  차량 원거리 (텍스처 한 장, 껍데기 760면)
 차량 순서: build_car.py (근거리, 차체는 자르지 않고 덮개 아래로 누른다, 누른 뒤 닫힌 껍데기 npz를 저장) -> build_car_far.py (원거리).
   덮개 간격 배율: CAR_SPACING_SCALE (suv 1.2, bus 1.35). 차종은 CAR_WORKERS개씩 병렬로 빌드하고 차종마다 로그를 work-root/logs/car_<차종>.log에 쓴다.
-작업 파일은 work-root 아래에 만든다 (TripoSR 원시 메시, 정리된 컷아웃, 텍스처, 보고서, 껍데기 npz).
+작업 파일은 work-root 아래에 만든다 (텍스처, 보고서, 껍데기 npz).
 
 예:
   python tools/npc_3d/make_all.py --art-dir C:/Users/cmy/bevy_garage/target/npc_art ^
@@ -24,12 +25,8 @@ import shutil
 import subprocess
 import sys
 
-import numpy as np
-from PIL import Image
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from refine_cutout import refine  # noqa: E402
 from build_car import KINDS  # noqa: E402
 
 DEFAULT_LOOKS = list(range(8))          # world/src/npc.rs PED_LOOKS = 8
@@ -57,30 +54,19 @@ def run(cmd, dry, log=None):
         subprocess.run(cmd, check=True, timeout=TRIPOSR_TIMEOUT, stdout=log, stderr=subprocess.STDOUT if log else None)
 
 
-def refine_file(src, dst, dry):
-    if dry:
-        return
-    img = np.asarray(Image.open(src).convert("RGBA")).astype(np.float64) / 255.0
-    out, stats = refine(img)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    Image.fromarray(out, "RGBA").save(dst)
-    print("  refined", dst, stats, flush=True)
-
-
 def make_person(look, art, work, out, dry):
     cfg = PERSON_BUILD[look]
-    src_front = os.path.join(art, "cutouts", "people", f"look{look}_front.png")
-    src_back = os.path.join(art, "cutouts", "people", f"look{look}_back.png")
+    pdir = os.path.join(art, "people_final", f"look{look}")
+    raw = os.path.join(pdir, "raw.npz")
+    front = os.path.join(pdir, "front.png")
+    back = os.path.join(pdir, "back.png")
+    if not dry:
+        missing = [p for p in (raw, front, back) if not os.path.exists(p)]
+        if missing:
+            raise SystemExit(f"사람 {look} 입력이 없다: {missing}")
     wdir = os.path.join(work, "people", f"look{look}")
-    front = os.path.join(wdir, "front.png")
-    back = os.path.join(wdir, "back.png")
-    refine_file(src_front, front, dry)
-    refine_file(src_back, back, dry)
-    tri_dir = os.path.join(wdir, "triposr")
-    run([sys.executable, os.path.join(HERE, "run_triposr.py"), "--image", front,
-         "--out-dir", tri_dir, "--label", f"person_{look}"], dry)
     run([sys.executable, os.path.join(HERE, "build_person.py"),
-         "--raw", os.path.join(tri_dir, "raw.npz"), "--front", front, "--back", back,
+         "--raw", raw, "--front", front, "--back", back,
          "--out", os.path.join(out, f"person_{look}.glb"),
          "--far-out", os.path.join(out, f"person_{look}_far.glb"),
          "--work-dir", os.path.join(wdir, "build"), "--height", str(cfg["height"])] + cfg["extra"], dry)
