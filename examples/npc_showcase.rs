@@ -21,11 +21,12 @@ use bevy::{
     window::{PresentMode, Window, WindowPlugin, WindowResolution},
 };
 use bevy_garage::fps_limit::{limit_fps_system, FpsLimit, FpsLimitPlugin, TEST_FPS};
+use bevy_garage_car::Car;
 use bevy_garage_light::light_start_system;
 use bevy_garage_world::{
-    spawn_car_model, spawn_person_model, spawn_vehicle_visual, vehicle_models_start_system,
-    CarLightsPlugin, NpcModelAssets, NpcModelsPlugin, PersonGait, PersonLodSettings, VehicleKind,
-    VehicleModels,
+    signal_blink_on, spawn_car_model, spawn_person_model, spawn_vehicle_visual,
+    vehicle_models_start_system, CarLightsPlugin, NpcModelAssets, NpcModelsPlugin, PersonGait,
+    PersonLodSettings, VehicleKind, VehicleModels,
 };
 use std::{f32::consts::TAU, time::Instant};
 
@@ -57,8 +58,6 @@ const CAR_LINEUP_GAP: f32 = 1.5;
 const SHOT_PEOPLE: &str = "target/npc_showcase_people.png";
 const SHOT_PEOPLE_CLOSE: &str = "target/npc_showcase_people_close.png";
 const SHOT_CARS: &str = "target/npc_showcase_cars.png";
-const SHOT_CAR_FRONT_CLOSE: &str = "target/npc_showcase_car_front_close.png";
-const SHOT_CAR_REAR_CLOSE: &str = "target/npc_showcase_car_rear_close.png";
 const SETTLE_SECS: f32 = 2.0;
 const SHOT_GAP_SECS: f32 = 1.0;
 
@@ -150,10 +149,15 @@ fn mark_frame_start(mut start: ResMut<FrameStart>) {
 #[derive(Default)]
 struct ShowStage {
     spawned: bool,
+    shots: Vec<ShotSpec>,
     shot: usize,
     camera_set: bool,
     next_at: f32,
 }
+
+/// Marks the showcase sedan in the first row; its `Car` input drives the sedan's lights.
+#[derive(Component)]
+struct ShowcaseSedan;
 
 fn main() {
     let bench = std::env::args().any(|arg| arg == "--bench");
@@ -468,26 +472,87 @@ fn percentile(sorted: &[f32], q: f32) -> f32 {
     sorted[idx]
 }
 
-/// One screenshot: the camera view to set, then the file to save.
-type Shot = (fn() -> Transform, &'static str);
+/// Light state of the showcase sedan during one still frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SedanLight {
+    Idle,
+    Brake,
+    /// Steering left: the left signal blinks.
+    TurnLeft,
+}
 
-/// Shots in order: the wide views, then the sedan close-ups at eye height (1.6 m).
-const SHOTS: [Shot; 5] = [
-    (people_wide_camera, SHOT_PEOPLE),
-    (people_close_camera, SHOT_PEOPLE_CLOSE),
-    (cars_camera, SHOT_CARS),
-    (car_front_close_camera, SHOT_CAR_FRONT_CLOSE),
-    (car_rear_close_camera, SHOT_CAR_REAR_CLOSE),
-];
+/// One still frame: the camera, the sedan's light state, the blink phase to wait for
+/// (`Some(true)` = lit half) and the file to save.
+#[derive(Clone, Debug)]
+struct ShotSpec {
+    camera: Transform,
+    light: SedanLight,
+    blink_lit: Option<bool>,
+    path: String,
+}
+
+fn still(camera: Transform, path: &str) -> ShotSpec {
+    ShotSpec {
+        camera,
+        light: SedanLight::Idle,
+        blink_lit: None,
+        path: path.to_string(),
+    }
+}
+
+/// Shots in order: the wide views, then each kind at eye height from the front-left and
+/// the rear-left (3/4 views), then the sedan's brake and turn signal off and on from the
+/// same rear 3/4 view as the sedan's rear close-up.
+fn showcase_shots() -> Vec<ShotSpec> {
+    let mut shots = vec![
+        still(people_wide_camera(), SHOT_PEOPLE),
+        still(people_close_camera(), SHOT_PEOPLE_CLOSE),
+        still(cars_camera(), SHOT_CARS),
+    ];
+    for (index, kind) in VehicleKind::ALL.iter().enumerate() {
+        let name = format!("{kind:?}").to_lowercase();
+        shots.push(still(
+            kind_close_camera(index, false),
+            &format!("target/npc_showcase_{name}_front_close.png"),
+        ));
+        shots.push(still(
+            kind_close_camera(index, true),
+            &format!("target/npc_showcase_{name}_rear_close.png"),
+        ));
+    }
+    let rear = kind_close_camera(0, true);
+    let sedan_shot = |light, blink_lit, name: &str| ShotSpec {
+        camera: rear,
+        light,
+        blink_lit,
+        path: format!("target/npc_showcase_sedan_{name}.png"),
+    };
+    shots.push(sedan_shot(SedanLight::Idle, None, "brake_off"));
+    shots.push(sedan_shot(SedanLight::Brake, None, "brake_on"));
+    shots.push(sedan_shot(SedanLight::TurnLeft, Some(false), "signal_off"));
+    shots.push(sedan_shot(SedanLight::TurnLeft, Some(true), "signal_on"));
+    shots
+}
+
+/// Sets the showcase sedan's pedal and steering input, which drives its lights.
+fn set_sedan_light(car: &mut Car, light: SedanLight) {
+    (car.brake, car.steering) = match light {
+        SedanLight::Idle => (0., 0.),
+        SedanLight::Brake => (1., 0.),
+        SedanLight::TurnLeft => (0., -0.5),
+    };
+}
 
 /// Lineup for the screenshots. Spawns once the models are ready, then for each shot
-/// moves the camera, waits, and saves the frame.
+/// sets the camera and the sedan's light, waits, and saves the frame.
+#[allow(clippy::too_many_arguments)]
 fn showcase_system(
     mut commands: Commands,
     time: Res<Time>,
     server: Res<AssetServer>,
     npc: Option<Res<NpcModelAssets>>,
     mut camera: Query<&mut Transform, With<Camera3d>>,
+    mut sedan: Query<&mut Car, With<ShowcaseSedan>>,
     mut show: Local<ShowStage>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -500,6 +565,7 @@ fn showcase_system(
             return;
         }
         spawn_showcase(&mut commands, &npc);
+        show.shots = showcase_shots();
         show.spawned = true;
         show.next_at = now + SETTLE_SECS;
         return;
@@ -507,22 +573,30 @@ fn showcase_system(
     if now < show.next_at {
         return;
     }
-    let Some(&(view, path)) = SHOTS.get(show.shot) else {
+    let Some(shot) = show.shots.get(show.shot).cloned() else {
         exit.write(AppExit::Success);
         return;
     };
     if !show.camera_set {
         if let Ok(mut tf) = camera.single_mut() {
-            *tf = view();
+            *tf = shot.camera;
+        }
+        if let Ok(mut car) = sedan.single_mut() {
+            set_sedan_light(&mut car, shot.light);
         }
         show.camera_set = true;
         show.next_at = now + SHOT_GAP_SECS;
         return;
     }
-    println!("SCREENSHOT {path}");
+    if let Some(lit) = shot.blink_lit {
+        if signal_blink_on(now) != lit {
+            return;
+        }
+    }
+    println!("SCREENSHOT {}", shot.path);
     commands
         .spawn(Screenshot::primary_window())
-        .observe(save_to_disk(path));
+        .observe(save_to_disk(shot.path));
     show.shot += 1;
     show.camera_set = false;
     show.next_at = now + SHOT_GAP_SECS;
@@ -542,23 +616,16 @@ fn cars_camera() -> Transform {
     Transform::from_xyz(4.2, 13.5, -4.).looking_at(Vec3::new(0.5, 1.8, -40.), Vec3::Y)
 }
 
-/// Eye-height view of the sedan from its front-left, 3/4 front. The sedan is the
-/// leftmost car in its row, so the left side is free of neighbours.
-fn car_front_close_camera() -> Transform {
-    car_close_camera(Vec3::new(-3.0, 1.6, 4.6))
-}
-
-/// Eye-height view of the sedan from its rear-left, 3/4 rear.
-fn car_rear_close_camera() -> Transform {
-    car_close_camera(Vec3::new(-3.0, 1.6, -4.6))
-}
-
-/// `local_eye` is in the sedan's own frame (front +Z). It is rotated by the lineup yaw.
-fn car_close_camera(local_eye: Vec3) -> Transform {
+/// Eye-height 3/4 view of one kind in its lineup slot. The camera stands on the
+/// front-left (`rear == false`) or rear-left side, at a distance from the body size.
+fn kind_close_camera(index: usize, rear: bool) -> Transform {
+    let dims = VehicleKind::ALL[index].dims();
+    let center = Vec3::new(lineup_x()[index], 0., CAR_ROW_Z[0]);
+    let z = dims.length * 0.5 + 1.8;
+    let local_eye = Vec3::new(-(dims.width * 0.5 + 1.8), 1.6, if rear { -z } else { z });
     let yaw = Quat::from_rotation_y(CAR_LINEUP_YAW);
-    let center = Vec3::new(lineup_x()[0], 0., CAR_ROW_Z[0]);
     let eye = center + yaw * local_eye;
-    Transform::from_translation(eye).looking_at(center + Vec3::Y * 0.8, Vec3::Y)
+    Transform::from_translation(eye).looking_at(center + Vec3::Y * dims.height * 0.45, Vec3::Y)
 }
 
 fn person_x(i: usize) -> f32 {
@@ -597,13 +664,15 @@ fn spawn_showcase(commands: &mut Commands, npc: &NpcModelAssets) {
         let paint = CAR_ROW_PAINT[row];
         for (kind, &x) in VehicleKind::ALL.iter().zip(&xs) {
             let dims = kind.dims();
-            let parent = commands
-                .spawn((
-                    Name::new(format!("showcase-{kind:?}")),
-                    Transform::from_xyz(x, dims.height * 0.5, z).with_rotation(yaw),
-                    Visibility::Inherited,
-                ))
-                .id();
+            let mut spawned = commands.spawn((
+                Name::new(format!("showcase-{kind:?}")),
+                Transform::from_xyz(x, dims.height * 0.5, z).with_rotation(yaw),
+                Visibility::Inherited,
+            ));
+            if *kind == VehicleKind::Sedan && row == 0 {
+                spawned.insert((ShowcaseSedan, Car::default()));
+            }
+            let parent = spawned.id();
             spawn_car_model(commands, parent, npc, *kind, paint, dims.height * 0.5, true);
         }
     }
