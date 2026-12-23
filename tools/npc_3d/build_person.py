@@ -165,275 +165,65 @@ def detect_joints(v, height):
     return J, arms, {"hip_y": hip_y, "waist_y": waist_y, "neck_y": neck_y, "sh_y": sh_y, "sh_x": sh_x}
 
 
-def split_legs_geometry(v, f, cut_y, half_width=0.014, clip_membrane=True):
+def split_legs_geometry(v, f, cut_y, half_width=0.014):
     """아래쪽 면을 좌/우 다리로 나눠 좌우 다리가 서로 늘어나지 않게 분리한다.
 
     예전에는 cut_y 아래 정점을 모두 (정점, 쪽) 키로 복제해 골반-다리 연결까지 끊었고,
     그 열린 이음매를 fill_open_boundaries 평면 삼각분할로 막았다. 그 막이 걷기 자세에서
     골반 옆 삼각형과 가랑이 구멍의 원인이었다.
     이제 아래쪽 면은 무게중심 x 부호로 쪽을 주되, 왼/오른쪽 아래 면에 모두 쓰이는
-    접합부 정점만 복제하고 나머지는 원래 정점을 그대로 쓴다. 골반-다리 연결이 유지된다.
-    clip_membrane이면 x=0을 가로지르는 면 중 발목~종아리 띠(다리 두 개가 x=0에서 맞붙은
-    닫힌 고리)만 x=0 평면으로 잘라 좌/우 조각을 각 다리에 나눠 준다. 삭제도, 통째 유지도
-    하지 않아 걷기 자세에서 종아리 윤곽에 가시가 생기지 않고 안쪽 벽도 막힌다
-    (열린 절단 고리는 close_leg_cut_caps가 다리별 평면 캡으로 막는다).
-    허벅지 위쪽 막(5be99e3에서 합격한 골반·가랑이 모양)은 그대로 둔다.
-    반환값 마지막은 절단으로 새로 생긴 면 표시(조각 삼각형 제거에서 뺀다).
+    접합부 정점만 복제하고 나머지는 원래 정점을 그대로 쓴다. 골반-다리 연결이 유지되고
+    각 다리 안쪽 벽은 자기 쪽 절반을 그대로 가져가 걷기 자세에서도 찢어지지 않는다.
     """
     f = np.asarray(f, dtype=np.int64)
-    n = len(v)
-    n_faces0 = len(f)
     trip = v[f]
     mean_y = trip[:, :, 1].mean(1)
     cx = trip[:, :, 0].mean(1)
     lower = mean_y < cut_y
-    lab0 = np.where(lower, np.where(cx >= 0, 1, -1), 0)
-    has_l0 = np.zeros(n, dtype=bool)
-    has_r0 = np.zeros(n, dtype=bool)
-    has_u0 = np.zeros(n, dtype=bool)
+    lab = np.where(lower, np.where(cx >= 0, 1, -1), 0)
+    n = len(v)
+    has_l = np.zeros(n, dtype=bool)
+    has_r = np.zeros(n, dtype=bool)
+    has_u = np.zeros(n, dtype=bool)
     for c in range(3):
         vi = f[:, c]
-        np.logical_or.at(has_l0, vi, lab0 == 1)
-        np.logical_or.at(has_r0, vi, lab0 == -1)
-        np.logical_or.at(has_u0, vi, lab0 == 0)
-    # 가랑이 접합부: 좌우 아래 면에 모두 쓰이고 위(골반) 면에도 붙은 정점.
-    # x=0 절단 전에 찾아야 가랑이 막 위치가 그대로 유지된다.
-    seam_orig = np.where(has_l0 & has_r0)[0]
-    seam_info = {"pos": v[seam_orig], "attach": has_u0[seam_orig]}
-    xmin_c = trip[:, :, 0].min(1); xmax_c = trip[:, :, 0].max(1)
-    eps = 1e-9
-    cross = lower & (xmin_c < -eps) & (xmax_c > eps)
-    # x=0을 가로지르는 면 중 발목~종아리 띠만 자른다. 이 띠는 x=0 단면에서 혼자 떨어진 닫힌 고리라
-    # x=0 평면 캡으로 깔끔히 막힌다. 허벅지 위쪽 막은 예전처럼 무게중심 쪽에 통째로 둔다
-    # (골반·가랑이 연결과 모양을 그대로 유지). 두 띠는 x=0을 가로지르는 변을 공유하지 않아
-    # 교차 변 연결만 따라가면 발목~종아리 띠가 정확히 갈린다.
-    k_h = (cut_y + 0.10) / 0.93
-    seeds = cross & (mean_y < 0.37 * k_h)
-    clip_mask = np.zeros(len(f), dtype=bool)
-    if not clip_membrane:
-        seeds = np.zeros(0, dtype=bool)
-    if seeds.any() and cross.any():
-        edge_faces = {}
-        for fi in np.where(cross)[0]:
-            fa = f[fi]
-            for a_, b_ in ((0, 1), (1, 2), (2, 0)):
-                ia, ib = int(fa[a_]), int(fa[b_])
-                if (v[ia, 0] < -eps and v[ib, 0] > eps) or (v[ia, 0] > eps and v[ib, 0] < -eps):
-                    edge_faces.setdefault((min(ia, ib), max(ia, ib)), []).append(int(fi))
-        stack = [int(i) for i in np.where(seeds)[0]]
-        clip_mask[stack] = True
-        while stack:
-            fi = stack.pop()
-            fa = f[fi]
-            for a_, b_ in ((0, 1), (1, 2), (2, 0)):
-                ia, ib = int(fa[a_]), int(fa[b_])
-                if (v[ia, 0] < -eps and v[ib, 0] > eps) or (v[ia, 0] > eps and v[ib, 0] < -eps):
-                    for gj in edge_faces.get((min(ia, ib), max(ia, ib)), []):
-                        if not clip_mask[gj]:
-                            clip_mask[gj] = True
-                            stack.append(gj)
-    pos = {}
-    for i in range(n):
-        pos[("v", int(i))] = v[i]
-    clip_cache = {}
-
-    def edge_key(a, b):
-        ia, ib = int(a), int(b)
-        if v[ia, 0] == 0.0:
-            return ("v", ia)
-        if v[ib, 0] == 0.0:
-            return ("v", ib)
-        key = ("i", min(ia, ib), max(ia, ib))
-        if key not in clip_cache:
-            t = -v[ia, 0] / (v[ib, 0] - v[ia, 0])
-            p = v[ia] + t * (v[ib] - v[ia])
-            p[0] = 0.0
-            clip_cache[key] = p
-            pos[key] = p
-        return key
-
-    def clip_tri(face, side):
-        out = []
-        for c in range(3):
-            a = int(face[c]); b = int(face[(c + 1) % 3])
-            xa = v[a, 0]; xb = v[b, 0]
-            ina = (xa >= 0.0) if side > 0 else (xa <= 0.0)
-            inb = (xb >= 0.0) if side > 0 else (xb <= 0.0)
-            if ina:
-                out.append(("v", a))
-            if ina != inb:
-                out.append(edge_key(a, b))
-        if len(out) > 1:
-            ded = [out[0]]
-            for k in out[1:]:
-                if k != ded[-1]:
-                    ded.append(k)
-            if len(ded) > 1 and ded[0] == ded[-1]:
-                ded.pop()
-            out = ded
-        if len(out) < 3:
-            return []
-        return [[out[0], out[i], out[i + 1]] for i in range(1, len(out) - 1)]
-
-    face_keys = []
-    face_lab = []
-    face_clip = []
-    for fi in range(len(f)):
-        if clip_mask[fi]:
-            for side in (1, -1):
-                for tri in clip_tri(f[fi], side):
-                    face_keys.append(tri)
-                    face_lab.append(side)
-                    face_clip.append(True)
-        else:
-            s = int(lab0[fi])
-            face_keys.append([("v", int(f[fi, 0])), ("v", int(f[fi, 1])), ("v", int(f[fi, 2]))])
-            face_lab.append(s)
-            face_clip.append(False)
-    face_lab = np.array(face_lab, dtype=np.int8)
-    # 잘라낸 면의 x=0 교점 정점과 원래 x=0에 있던 정점은 항상 쪽별로 복제한다.
-    forced = set()
-    for tri in face_keys:
-        for k in tri:
-            if k[0] == "i":
-                forced.add(k)
-            elif k[0] == "v" and v[k[1], 0] == 0.0:
-                forced.add(k)
-    has_l = {}
-    has_r = {}
-    for tri, s in zip(face_keys, face_lab):
-        if s == 0:
-            continue
-        d = has_l if s > 0 else has_r
-        for k in tri:
-            d[k] = True
+        np.logical_or.at(has_l, vi, lab == 1)
+        np.logical_or.at(has_r, vi, lab == -1)
+        np.logical_or.at(has_u, vi, lab == 0)
+    both = has_l & has_r
     keys = {}
-    src = []  # (key, side)
-    protect = []  # x=0 절단으로 새로 생긴 면(조각 삼각형 제거 대상에서 뺀다)
-    src_pos = []
-    new_faces = []
-    for tri, s, is_clip in zip(face_keys, face_lab, face_clip):
-        ridx = []
-        for k in tri:
-            both = (k in has_l) and (k in has_r)
-            use_side = int(s) if (both or (k in forced and s != 0)) else 0
-            kk = (k, use_side)
-            if kk not in keys:
-                keys[kk] = len(src)
-                src.append(kk)
-                src_pos.append(pos[k])
-            ridx.append(keys[kk])
-        a_, b_, c_ = ridx
-        p0, p1, p2 = src_pos[a_], src_pos[b_], src_pos[c_]
-        if np.linalg.norm(np.cross(p1 - p0, p2 - p0)) < 1e-12:
-            continue
-        new_faces.append(ridx)
-        protect.append(is_clip)
-    v2 = np.array(src_pos, dtype=np.float64)
-    f2 = np.array(new_faces, dtype=np.int64)
-    side_hint = np.array([kk[1] for kk in src], dtype=np.int8)
-    protect = np.array(protect, dtype=bool)
-    stats = {"clipped_membrane_faces": int(clip_mask.sum()),
-             "kept_cross_faces": int(cross.sum() - clip_mask.sum()),
-             "split_vertices": int(len(v2) - n),
+    src = []
+    f2 = np.zeros_like(f)
+
+    def get_idx(vi, s):
+        k = (int(vi), int(s) if both[vi] else 0)
+        if k not in keys:
+            keys[k] = len(src)
+            src.append(k)
+        return keys[k]
+
+    for fi in range(len(f)):
+        s = int(lab[fi])
+        for c in range(3):
+            f2[fi, c] = get_idx(f[fi, c], s)
+    src = np.array(src, dtype=np.int64)
+    v2 = v[src[:, 0]]
+    # 접합부 복제 정점만 쪽을 지정하고 나머지는 0(정점 x 부호 사용)
+    side_hint = np.array([k[1] for k in src], dtype=np.int8)
+    seam_map = {}
+    for k, idx in keys.items():
+        if k[1] != 0:
+            seam_map.setdefault(int(k[0]), {})[k[1]] = idx
+    seam_orig = np.array(sorted(seam_map.keys()), dtype=np.int64)
+    left_idx = np.array([seam_map[int(o)][1] for o in seam_orig], dtype=np.int64)
+    right_idx = np.array([seam_map[int(o)][-1] for o in seam_orig], dtype=np.int64)
+    attach = has_u[seam_orig] if len(seam_orig) else np.zeros(0, dtype=bool)
+    seam_info = {"orig": seam_orig, "left": left_idx, "right": right_idx,
+                 "pos": v[seam_orig], "attach": attach}
+    stats = {"removed_membrane_faces": 0, "split_vertices": int(len(v2) - n),
              "seam_vertices": int(len(seam_orig)),
-             "faces_before": int(n_faces0), "faces_after": int(len(f2))}
-    return v2, f2, side_hint, stats, seam_info, protect
-
-
-
-    stats = {"removed_membrane_faces": int(membrane.sum()), "split_vertices": int(len(v2) - n),
-             "seam_vertices": int(len(seam_orig)),
-             "faces_before": int(n_faces0), "faces_after": int(len(f2))}
+             "faces_before": int(len(f)), "faces_after": int(len(f2))}
     return v2, f2, side_hint, stats, seam_info
-
-
-
-def close_leg_cut_caps(v, f, side_hint, tol=1e-6):
-    """x=0 절단으로 열린 다리 안쪽 경계를 x=0 평면 캡으로 막는다.
-
-    다리별 경계 반변 중 x=0 위에 있는 것만 모아 (y,z) 평면 다각형으로 삼각분할한다.
-    각 캡은 자기 쪽 다리 정점(side_hint)만 쓴다. 반환: (v, f, side_hint, info).
-    """
-    from shapely.geometry import LineString, Polygon
-    from shapely.ops import polygonize, triangulate
-    v2 = np.asarray(v, dtype=np.float64)
-    f2 = np.asarray(f, dtype=np.int64)
-    sh2 = np.asarray(side_hint, dtype=np.int8)
-    he = set()
-    for a, b, c in f2:
-        he.add((int(a), int(b))); he.add((int(b), int(c))); he.add((int(c), int(a)))
-    cut0 = v2[:, 0]
-    info = {"cap_tris": 0, "cap_new_verts": 0, "cap_sides": {}}
-    new_pts = []
-    new_sides = []
-    new_faces = []
-    for side in (1, -1):
-        edges = []
-        for (u, w) in he:
-            if (w, u) in he:
-                continue
-            if abs(cut0[u]) > tol or abs(cut0[w]) > tol:
-                continue
-            su = int(sh2[u]); sw = int(sh2[w])
-            if (su != 0 and su != side) or (sw != 0 and sw != side):
-                continue
-            if su != side and sw != side:
-                continue
-            edges.append((u, w))
-        if len(edges) < 3:
-            continue
-        lines = [LineString([(float(v2[u, 1]), float(v2[u, 2])), (float(v2[w, 1]), float(v2[w, 2]))]) for u, w in edges]
-        polys = [p for p in polygonize(lines) if p.area > 1e-9]
-        if not polys:
-            continue
-        pt_map = {}
-        for i in np.where(np.abs(cut0) <= tol)[0]:
-            s_i = int(sh2[i])
-            if s_i == side:
-                pt_map.setdefault((round(float(v2[i, 1]), 6), round(float(v2[i, 2]), 6)), int(i))
-        count = 0
-        for poly in polys:
-            if not poly.is_valid:
-                poly = poly.buffer(0)
-            if poly.geom_type != "Polygon" or poly.area <= 1e-9:
-                continue
-            for t in triangulate(poly):
-                if not poly.contains(t.representative_point()):
-                    continue
-                cs = list(t.exterior.coords)[:3]
-                idx = []
-                for cy, cz in cs:
-                    key = (round(float(cy), 6), round(float(cz), 6))
-                    if key not in pt_map:
-                        pt_map[key] = len(v2) + len(new_pts)
-                        new_pts.append([0.0, float(cy), float(cz)])
-                        new_sides.append(int(side))
-                        info["cap_new_verts"] += 1
-                    idx.append(pt_map[key])
-                if len(set(idx)) < 3:
-                    continue
-                p0, p1, p2 = [v2[i] if i < len(v2) else np.array(new_pts[i - len(v2)]) for i in idx]
-                nrm = np.cross(p1 - p0, p2 - p0)
-                if np.linalg.norm(nrm) < 1e-12:
-                    continue
-                want = -1.0 if side > 0 else 1.0
-                if nrm[0] * want < 0.0:
-                    idx = [idx[0], idx[2], idx[1]]
-                new_faces.append(idx)
-                count += 1
-        info["cap_sides"][int(side)] = int(count)
-        info["cap_tris"] += count
-    if not new_faces:
-        return v2, f2, sh2, info
-    if new_pts:
-        v3 = np.vstack([v2, np.array(new_pts, dtype=np.float64)])
-        sh3 = np.concatenate([sh2, np.array(new_sides, dtype=np.int8)])
-    else:
-        v3 = v2
-        sh3 = sh2
-    f3 = np.vstack([f2, np.array(new_faces, dtype=np.int64)])
-    return v3, f3, sh3, info
 
 
 def mesh_graph(v, faces):
@@ -666,6 +456,17 @@ def bilinear_sample(img, alpha, col, row):
     return rgb, al
 
 
+def sample_photo_rgb(photo, x, y, xmin, xmax, ymax, ymin):
+    """정점의 (x, y)를 사진 컷아웃에 정사영해 색/알파를 읽는다 (경계 분류용)."""
+    x0b, y0b, x1b, y1b = photo["bbox"]
+    h, w = photo["alpha"].shape
+    fx = np.clip((x - xmin) / max(xmax - xmin, 1e-9), 0.0, 1.0)
+    fy = np.clip((ymax - y) / max(ymax - ymin, 1e-9), 0.0, 1.0)
+    col = np.clip(np.rint(x0b + fx * (x1b - x0b)).astype(np.int64), 0, w - 1)
+    row = np.clip(np.rint(y0b + fy * (y1b - y0b)).astype(np.int64), 0, h - 1)
+    return photo["rgb"][row, col], photo["alpha"][row, col]
+
+
 def add_crotch_gusset(v, f, seam_info, height, drop=0.040, width=0.024):
     """가랑이 맨 위 경계를 잇는 작은 면을 아래로 4 cm 처지게 만든다.
 
@@ -693,6 +494,29 @@ def add_crotch_gusset(v, f, seam_info, height, drop=0.040, width=0.024):
     info = {"verts": int(len(new_v)), "tris": int(len(faces)), "v_start": int(base), "f_start": int(len(f)),
             "drop": round(float(d), 4), "width": round(float(2 * hw), 4), "y_top": round(y_top, 4), "z": round(z_c, 4)}
     return v2, f2, info
+
+
+def relax_leg_spikes(v, f, thr=0.03, lo=0.20, hi=0.34, xlim=0.14):
+    """무릎·종아리 대역에서 이웃 평균보다 thr(m) 넘게 튀어나온 정점만 이웃 평균 위치로 옮긴다.
+
+    대역은 다리 정점만 고른다 (팔·손·발·얼굴 제외). 반환: (정점, 옮긴 정점 수).
+    1 cm 기준은 대역의 절반 넘게를 움직여서 3 cm(대역 95% 분위수 근처)로 잡았다.
+    """
+    v = np.asarray(v, dtype=np.float64).copy()
+    f = np.asarray(f, dtype=np.int64)
+    n = len(v)
+    e = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    A = csr_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n))
+    A = ((A + A.T) > 0).astype(np.float64).tocsr()
+    deg = np.asarray(A.sum(1)).ravel()
+    mean = (A @ v) / np.maximum(deg, 1)[:, None]
+    dev = np.linalg.norm(v - mean, axis=1)
+    h = float(v[:, 1].max())
+    band = (v[:, 1] > lo * h) & (v[:, 1] < hi * h) & (np.abs(v[:, 0]) < xlim) & (deg > 0)
+    spike = band & (dev > thr)
+    v[spike] = mean[spike]
+    return v, int(spike.sum())
+
 
 def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend="z", gusset_faces=None):
     """uv(정점별, 차트 분리됨)로 텍셀별 3D 위치/노멀을 래스터라이즈해 사진을 투영한다."""
@@ -1019,14 +843,9 @@ def main():
     def build_lod(tris, tex_size, jpeg_quality, glb_path, tex_path, suffix):
         v_s, f_s = simplify(v_norm, f, tris)
         # 다리 안쪽 벽을 좌/우 다리로 나눈다 (골반-다리 연결은 유지).
-        # 근거리 모델만 발목~종아리 x=0 막을 잘라 캡으로 막는다. 원거리(512 텍스처, 먼 거리)는
-        # 예전처럼 막을 통째로 두어 삼각형 수와 모양을 그대로 유지한다.
-        v_s, f_s, side_hint, leg_stats, seam_info, clip_protect = split_legs_geometry(
-            v_s, f_s, meta["hip_y"] - 0.10, half_width=args.leg_gap, clip_membrane=(tris >= 1500))
-        # x=0 절단으로 생긴 면은 조각 삼각형 제거 대상에서 뺀다 (다리 안쪽 절단 경계가 찢어지지 않게).
-        f_plain = f_s[~clip_protect]
-        f_plain, leg_stats["slivers_removed"] = drop_slivers(v_s, f_plain, args.min_edge)
-        f_s = np.vstack([f_plain, f_s[clip_protect]]) if clip_protect.any() else f_plain
+        v_s, f_s, side_hint, leg_stats, seam_info = split_legs_geometry(
+            v_s, f_s, meta["hip_y"] - 0.10, half_width=args.leg_gap)
+        f_s, leg_stats["slivers_removed"] = drop_slivers(v_s, f_s, args.min_edge)
         f_s, leg_stats["islands_removed"] = drop_islands(v_s, f_s, args.min_faces)
         f_s, leg_stats["foot_outliers_removed"] = drop_foot_outliers(v_s, f_s, 0.10 * meta["hip_y"] / 0.93 + 0.02)
         fw = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
@@ -1039,9 +858,6 @@ def main():
         leg_stats["crotch_apex_filled"] = 0
         if len(v_s) > n_before:
             side_hint = np.concatenate([side_hint, np.zeros(len(v_s) - n_before, dtype=side_hint.dtype)])
-        # 다리 안쪽 x=0 절단면을 다리별 평면 캡으로 막는다.
-        v_s, f_s, side_hint, cap_info = close_leg_cut_caps(v_s, f_s, side_hint)
-        leg_stats["leg_cut_caps"] = cap_info
         n_open = 0
         if args.close_open:
             n_open = len(v_s)
@@ -1054,6 +870,8 @@ def main():
         leg_stats["crotch_gusset"] = gusset_info
         if gusset_info is not None:
             side_hint = np.concatenate([side_hint, np.zeros(gusset_info["verts"], dtype=side_hint.dtype)])
+        v_s, n_spike = relax_leg_spikes(v_s, f_s)
+        leg_stats["leg_spikes_relaxed"] = n_spike
         fw = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
         trimesh.repair.fix_winding(fw)
         f_s = np.asarray(fw.faces, dtype=np.int64)
