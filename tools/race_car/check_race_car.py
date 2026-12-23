@@ -43,21 +43,50 @@ def glb_problems(path):
     return problems
 
 
-def tire_flip_count(wheel_b):
-    """타이어(rubber)에서 인접한 두 면의 법선이 서로 반대인 모서리 수. 뒤집힌 면이 있으면 0이 아니다."""
+def flipped_face_pairs(pos, tri):
+    """Adjacent triangle pairs whose face normals point opposite ways (dot < -0.9).
+    Sharp corners turn by at most about 150 degrees, so this only catches inside-out sheets."""
     import collections
+    p = np.asarray(pos, dtype=np.float64)
+    t = np.asarray(tri, dtype=np.int64).reshape(-1, 3)
+    fn = np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]])
+    fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-15)
+    edges = collections.defaultdict(list)
+    for ti, (a, b, c) in enumerate(t):
+        for u, v in ((a, b), (b, c), (c, a)):
+            edges[(min(u, v), max(u, v))].append(ti)
+    return sum(1 for lst in edges.values()
+               if len(lst) == 2 and np.dot(fn[lst[0]], fn[lst[1]]) < -0.9)
+
+
+def glb_flip_count(path):
+    """Flipped-face pairs over every primitive of a GLB file, read from its index buffer."""
+    if not os.path.exists(path):
+        return 0
+    glb = Glb(path)
     bad = 0
-    for geo in wheel_b.parts.get("rubber", []):
-        t = B.fix_winding(geo.pos, geo.nrm, geo.tri)
-        p = geo.pos
-        fn = np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]])
-        fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
-        edges = collections.defaultdict(list)
-        for ti, tri in enumerate(t):
-            for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
-                edges[(min(a, b), max(a, b))].append(ti)
-        bad += sum(1 for lst in edges.values() if len(lst) == 2 and np.dot(fn[lst[0]], fn[lst[1]]) < -0.5)
+    for mesh in glb.gltf["meshes"]:
+        for prim in mesh["primitives"]:
+            pos = glb.accessor(prim["attributes"]["POSITION"])
+            tri = glb.accessor(prim["indices"]).reshape(-1, 3)
+            bad += flipped_face_pairs(pos, tri)
     return bad
+
+
+def wing_balance_problems():
+    """Each wing sheet must have upward and downward facing area within 10 percent."""
+    problems = []
+    sheets = B.add_front_wing(B.Builder()) + B.add_rear_wing(B.Builder())
+    for i, geo in enumerate(sheets):
+        p = geo.pos
+        cr = np.cross(p[geo.tri[:, 1]] - p[geo.tri[:, 0]], p[geo.tri[:, 2]] - p[geo.tri[:, 0]])
+        area = 0.5 * np.linalg.norm(cr, axis=1)
+        ny = cr[:, 1] / np.maximum(np.linalg.norm(cr, axis=1), 1e-15)
+        up, down = area[ny > 0].sum(), area[ny < 0].sum()
+        gap = abs(up - down) / max((up + down) / 2.0, 1e-15)
+        if gap > 0.10:
+            problems.append(f"wing sheet {i}: up {up:.4f} vs down {down:.4f} m2 ({gap * 100:.0f}% apart)")
+    return problems
 
 
 def glb_check():
@@ -188,11 +217,15 @@ def min_vertex_gap(body_tris, wheel_t, label):
 
 def main():
     glb_bad = glb_check()
-    flips = tire_flip_count(B.build_wheel())
-    print(f"== tire faces: {flips} shared edges with opposite normals ({'FAIL' if flips else 'OK'})")
-    glb_bad += flips
+    flips = sum(glb_flip_count(os.path.join(B.ASSETS, f"{n}.glb")) for n in ("race_car", "race_wheel"))
+    print(f"== flipped faces in GLB: {flips} adjacent pairs with opposite normals ({'FAIL' if flips else 'OK'})")
+    wing = wing_balance_problems()
+    for w in wing:
+        print(f"  {w}")
+    print(f"== wing up/down area balance: {'FAIL' if wing else 'OK'} ({len(wing)} unbalanced sheets)")
+    glb_bad += flips + len(wing)
     if "--glb-only" in sys.argv:
-        print("RESULT:", "FAIL" if glb_bad else "PASS", f"({glb_bad} GLB/tire problems)")
+        print("RESULT:", "FAIL" if glb_bad else "PASS", f"({glb_bad} GLB, flip and wing problems)")
         return 1 if glb_bad else 0
     print("== builder counts ==")
     wb = B.build_wheel()
