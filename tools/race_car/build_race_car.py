@@ -72,6 +72,8 @@ class Builder:
     def add(self, material, geo):
         if geo is None or len(geo.tri) == 0:
             return
+        if not (len(geo.nrm) == len(geo.uv) == len(geo.pos)):
+            raise ValueError(f"{material}: pos/nrm/uv counts differ {len(geo.pos)}/{len(geo.nrm)}/{len(geo.uv)}")
         geo.tri = fix_winding(geo.pos, geo.nrm, geo.tri)
         self.parts.setdefault(material, []).append(geo)
 
@@ -660,7 +662,7 @@ def build_wheel():
         ring = np.column_stack([prof[:, 0] * c, prof[:, 1], prof[:, 0] * s])
         ring = np.vstack([ring, ring[0]])
         rings.append(ring)
-    tire = loft(rings, loop_i=True, v=prof[:, 1], u=np.linspace(0, 1, len(prof) + 1))
+    tire = loft(rings, loop_i=True)
     # tire normals via centroid ring works (profile loop is star-shaped around its centre)
     b.add("rubber", tire)
 

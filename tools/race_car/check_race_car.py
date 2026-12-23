@@ -17,9 +17,42 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import build_race_car as B  # noqa: E402
+from glb_reader import Glb  # noqa: E402
 
 WHEEL_X, WHEEL_Y, WHEEL_Z = 0.73, -0.06, 1.35
 DIAMETER, WIDTH = 0.70, 0.34
+
+
+def glb_problems(path):
+    """GLB의 모든 프리미티브에서 속성 개수 일치와 최대 색인 범위를 검사하고 문제 목록을 돌려준다."""
+    if not os.path.exists(path):
+        return [f"missing {path}"]
+    glb = Glb(path)
+    problems = []
+    for mesh in glb.gltf["meshes"]:
+        for pi, prim in enumerate(mesh["primitives"]):
+            label = f"{mesh.get('name', '?')}[{pi}]"
+            counts = {attr: glb.gltf["accessors"][acc]["count"] for attr, acc in prim["attributes"].items()}
+            if len(set(counts.values())) != 1:
+                problems.append(f"{label} attribute counts differ {counts}")
+            if "indices" in prim:
+                idx = glb.accessor(prim["indices"]).reshape(-1)
+                n = min(counts.values())
+                if int(idx.max()) >= n:
+                    problems.append(f"{label} max index {int(idx.max())} >= vertex count {n}")
+    return problems
+
+
+def glb_check():
+    bad = 0
+    print("== GLB attribute counts and index range ==")
+    for name in ("race_car", "race_wheel"):
+        probs = glb_problems(os.path.join(B.ASSETS, f"{name}.glb"))
+        for p in probs:
+            print(f"  {name}: {p}")
+        print(f"  {name}: {'FAIL' if probs else 'OK'} ({len(probs)} problems)")
+        bad += len(probs)
+    return bad
 
 
 def rot_z(a):
@@ -137,6 +170,10 @@ def min_vertex_gap(body_tris, wheel_t, label):
 
 
 def main():
+    glb_bad = glb_check()
+    if "--glb-only" in sys.argv:
+        print("RESULT:", "FAIL" if glb_bad else "PASS", f"({glb_bad} GLB problems)")
+        return 1 if glb_bad else 0
     print("== builder counts ==")
     wb = B.build_wheel()
     cb = B.build_car()
@@ -209,8 +246,9 @@ def main():
             # test full body vs wheel and report separately
             intersections(body_all, w, f"{name} steer {steer:+.0f} (all body parts)")
 
-    print("RESULT:", "FAIL" if bad else "PASS", f"({bad} straight/wing/body intersection pairs)")
-    return 1 if bad else 0
+    print("RESULT:", "FAIL" if bad or glb_bad else "PASS",
+          f"({glb_bad} GLB problems, {bad} straight/wing/body intersection pairs)")
+    return 1 if bad or glb_bad else 0
 
 
 if __name__ == "__main__":
