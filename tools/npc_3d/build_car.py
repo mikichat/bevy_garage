@@ -789,9 +789,6 @@ def build_car(args, report):
     # 감김 방향: 삼각형 면 법선이 정점 법선 평균과 같은 쪽을 보게 한다 (중심 기준 판정은 지붕 모서리에서 뒤집혔다)
     flip = np.einsum("ij,ij->i", n_, (all_n[tri_view[:, 0]] + all_n[tri_view[:, 1]] + all_n[tri_view[:, 2]])) < 0
     tri_view[flip] = tri_view[flip][:, [0, 2, 1]]
-    # 원거리 모델의 바탕: 아치·덮개를 자르기 전의 닫힌 차체 껍데기 (정점 공유, 바깥쪽 감김). build_car_far.py가 읽는다
-    np.savez(os.path.join(args.work_dir, f"{args.kind}_shell.npz"), verts=all_v.astype(np.float64),
-             faces=tri_view.astype(np.int64))
     tri_mat = np.zeros(len(tri_view), dtype=np.int64)     # 모든 삼각형은 도색에서 시작한다. 재질은 아래 경계 분할로 정한다
     tri_pos = all_v[tri_view]
     tri_nrm = all_n[tri_view]
@@ -842,9 +839,14 @@ def build_car(args, report):
          "rear": (car_decals.edge_fill(rgb_r_n, polys["rear"]), msk_r)})
     # 덮개 경계에서 차체 삼각형을 자른다 (덮개 밑 차체 조각은 띠에 든 것만 버린다)
     car_decals.SPACING_SCALE = args.spacing_scale
-    decal_geo, (tri_pos, tri_nrm, tri_uvv, tri_mat, side_t), regions, covered = car_decals.project_decals(
+    decal_geo, (tri_pos, tri_nrm, tri_uvv, tri_mat, side_t), regions, covered, pre_body = car_decals.project_decals(
         decals, views, shapes, lambda view, c, r: car_decals.decal_uv(dlayout, DW, DH, view, c, r),
         tri_pos, tri_nrm, tri_uvv, tri_mat, side_t, mirror=mirror_px)
+    # 원거리 모델의 바탕: 누른 뒤 닫힌 차체 껍데기 (자르기 전 껍데기 정점마다 누르기 전후 가장 가까운 차체 정점의 이동을 옮긴다).
+    # build_car_far.py가 읽는다
+    np.savez(os.path.join(args.work_dir, f"{args.kind}_shell.npz"),
+             verts=car_decals.transfer_shell(all_v, pre_body[0], tri_pos).astype(np.float64),
+             faces=tri_view.astype(np.int64))
     # 방향지시등 면은 제 쪽에만 둔다 (car_signal_l은 x > 0, car_signal_r은 x < 0). 반대쪽 헤드라이트 자리에 섞인 삼각형은 뺀다
     for sig_mat, sig_sx in SIGNAL_SIDE.items():
         if sig_mat not in decal_geo:
@@ -880,8 +882,7 @@ def build_car(args, report):
                                            tri_uvv[hood].reshape(-1, 2), tri_uvv[mid_side].reshape(-1, 2))
         tri_uvv[roof] = roof_uv
         report["roof_uv"] = roof_info
-    dpos = np.concatenate([v[0] for v in decal_geo.values()]) if decal_geo else np.zeros((0, 3, 3))
-    report["decal_cover_pct"] = car_decals.cover_check(regions, tri_pos, dpos)
+    report["decal_cover_pct"] = car_decals.cover_check(regions, tri_pos)
     report["decal_check"] = car_decals.decal_summary(regions)
     report["symmetry_mm"] = car_decals.pair_check(regions)
     report["photo_cols"] = {"front": [float(v) for v in tf["cols"]], "rear": [float(v) for v in tr["cols"]]}

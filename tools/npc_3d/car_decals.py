@@ -33,6 +33,12 @@ PRESS_SIMPLIFY_M = 0.02  # 누르기 경계 다각형의 허용 오차 (분할 �
 PRESS_GROW_M = 0.01    # 누르기 경계는 덮개 다각형보다 이만큼 넓다 (가장자리 proud 방지)
 MIRROR_FADE_M = 0.05   # 사이드미러 자리 혹을 펴는 범위: 다각형 안은 전부, 바깥 이 거리에서 0 (m)
 MIRROR_REF_M = (0.05, 0.12)   # 주변 높이 기준 띠 (미러 다각형 바깥 거리 범위, m)
+MIRROR_FILL_M = 0.06   # 사이드미러 자리를 다시 채우는 범위: 미러 다각형을 이만큼 넓힌 안 (m)
+MIRROR_FILL_ITERS = 20000   # 라플라스 채우기 반복 상한
+MIRROR_FILL_TOL = 1e-7     # 라플라스 채우기 수렴 기준 (m)
+PROUD_STEP_M = 0.01   # 가림 검사 광선 간격 (m)
+PROUD_PUSH_M = 0.005  # 가림을 없앨 때 앞선 거리에 더해 더 안쪽으로 미는 거리 (m)
+PROUD_ROUNDS = 60     # 가림을 없애는 반복 상한 (넘으면 빌드 실패)
 GRID_PX = 4           # 부드러운 깊이 격자 간격 (사진 px)
 SMOOTH_SIGMA = 1.5     # 부드러운 깊이 평활 (격자 칸)
 GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 + 차체 법선 0.3
@@ -325,28 +331,167 @@ def _split_body(body, pname, pm):
             np.concatenate([side[keep], side[src]]))
 
 
-def _flatten_mirror(body, mirror_model):
-    """사이드미러 자리의 차체 혹을 주변 차체 면 높이로 편다. 옆 뷰 (yz)의 미러 다각형 mirror_model (모델 좌표) 안은 주변 높이까지 누르고,
-    그 바깥 MIRROR_FADE_M 동안 이동량을 0으로 줄인다. 주변 높이는 미러 바깥 MIRROR_REF_M 사이 정점의 깊이 중앙값이다 (부호마다 따로)."""
+def _unique_index(pos):
+    """정점 (K,3,3)을 같은 위치끼리 묶는다. 반환: 고유 위치 (U,3), 각 정점 (K*3)의 고유 번호, 인접 정점 행렬 (U,U)."""
+    from scipy.sparse import coo_matrix
+    flat = pos.reshape(-1, 3)
+    q = np.round(flat * 1e5).astype(np.int64)
+    uq, inv = np.unique(q, axis=0, return_inverse=True)
+    inv = np.asarray(inv).reshape(-1)
+    upos = np.zeros((len(uq), 3))
+    upos[inv] = flat
+    tri = inv.reshape(-1, 3)
+    e = np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]])
+    adj = coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(len(uq), len(uq))).tocsr()
+    adj = ((adj + adj.T) > 0).astype(float).tocsr()
+    return upos, inv, adj
+
+
+def _fill_mirror(body, mirror_model):
+    """사이드미러 자리 (미러 다각형을 MIRROR_FILL_M 넓힌 범위)의 차체 정점을 라플라스 방정식으로 다시 채운다.
+    테두리 정점 (범위 밖 이웃이 있는 정점)은 고정하고, 안쪽 정점은 이웃 평균을 수렴할 때까지 되풀이한다.
+    가로 좌표 (x)만 바꾸고 법선은 인접 면의 면적 평균으로 다시 구한다. mirror_model: 옆 뷰 모델 좌표 (y, z)."""
     pos, nrm, uv, mat, side = body
     mp = Polygon(mirror_model).buffer(0)
-    a = pos[:, :, 1]
-    b = pos[:, :, 2]
-    dist = shapely.distance(mp, shapely.points(a.ravel(), b.ravel())).reshape(a.shape)
-    weight = np.clip((MIRROR_FADE_M - dist) / MIRROR_FADE_M, 0.0, 1.0)
-    ring = (dist >= MIRROR_REF_M[0]) & (dist <= MIRROR_REF_M[1])
-    out = pos.copy()
-    for sign in (1.0, -1.0):
-        d = sign * out[:, :, 0]
-        outer = d > 0.3
-        ref_m = ring & outer
-        if not ref_m.any():
+    if mp.is_empty or len(pos) == 0:
+        return body
+    upos, inv, adj = _unique_index(pos)
+    region = shapely.distance(mp, shapely.points(upos[:, 1], upos[:, 2])) <= MIRROR_FILL_M
+    if not region.any():
+        return body
+    outside = (~region).astype(float)
+    fixed = (~region) | ((adj @ outside) > 0)
+    free = region & ~fixed
+    if not free.any():
+        return body
+    deg = np.maximum(np.asarray(adj.sum(axis=1)).ravel(), 1.0)
+    x = upos[:, 0].copy()
+    for _ in range(MIRROR_FILL_ITERS):
+        xn = np.where(free, (adj @ x) / deg, x)
+        delta = float(np.abs(xn - x).max())
+        x = xn
+        if delta < MIRROR_FILL_TOL:
+            break
+    flat = pos.reshape(-1, 3).copy()
+    c_free = free[inv]
+    flat[c_free, 0] = x[inv][c_free]
+    new_pos = flat.reshape(pos.shape)
+    # 법선: 같은 위치를 쓰는 면들의 면적 평균 (원래 법선과 같은 쪽)
+    fn = np.cross(new_pos[:, 1] - new_pos[:, 0], new_pos[:, 2] - new_pos[:, 0])
+    acc = np.zeros((int(inv.max()) + 1, 3))
+    np.add.at(acc, inv, np.repeat(fn, 3, axis=0))
+    new_n = acc[inv]
+    new_n = new_n / np.maximum(np.linalg.norm(new_n, axis=1, keepdims=True), 1e-12)
+    old_n = nrm.reshape(-1, 3)
+    new_n = np.where((np.einsum("ij,ij->i", new_n, old_n) < 0)[:, None], -new_n, new_n)
+    nrm_out = np.where(c_free[:, None], new_n, old_n).reshape(nrm.shape)
+    return new_pos, nrm_out, uv, mat, side
+
+
+def _proud_rays(pos, regions):
+    """덮개마다 1 cm 간격 (모델 좌표) 광선을 축 방향으로 쏜다. 차체의 가장 바깥 면이 같은 광선의 덮개 면보다 바깥이면 가림이다.
+    덮개 면은 그 영역의 삼각형만 쓴다 (다른 영역의 덮개가 같은 광선에 잡히면 엉뚱한 깊이와 비교한다).
+    반환: 가림 광선마다 (차체 삼각형 번호, 앞선 거리, 축 번호, 부호), 덮개 키 번호, 덮개별 광선 수 (키 목록)."""
+    tri_ids, amts, wis, signs, rids = [], [], [], [], []
+    keys, counts = [], []
+    for rid, r in enumerate(regions):
+        pname, sign = r["plane"], r["sign"]
+        ab, wi = PLANE[pname]
+        ext = np.asarray(r["inner"].exterior.coords)
+        mpoly = Polygon(np.column_stack(r["to_model"](ext[:, 0], ext[:, 1]))).buffer(0)
+        if mpoly.is_empty:
             continue
-        d_ref = float(np.median(d[ref_m]))
-        hit = (weight > 0) & outer
-        new_d = np.where(hit, d - weight * np.maximum(0.0, d - d_ref), d)
-        out[:, :, 0] = sign * new_d
-    return out, nrm, uv, mat, side
+        x0, y0, x1, y1 = mpoly.bounds
+        gx, gy = np.meshgrid(np.arange(x0, x1 + PROUD_STEP_M, PROUD_STEP_M), np.arange(y0, y1 + PROUD_STEP_M, PROUD_STEP_M))
+        inside = shapely.contains_xy(mpoly, gx.ravel(), gy.ravel())
+        if not inside.any():
+            continue
+        q = np.stack([gx.ravel()[inside], gy.ravel()[inside]], axis=1)
+        keys.append(r["key"])
+        counts.append(len(q))
+        bp = pos[:, :, list(ab)]
+        bsel = np.nonzero((bp.max(axis=1)[:, 0] >= x0) & (bp.min(axis=1)[:, 0] <= x1) &
+                          (bp.max(axis=1)[:, 1] >= y0) & (bp.min(axis=1)[:, 1] <= y1))[0]
+        dpos = r["deco"]
+        dp = dpos[:, :, list(ab)]
+        dsel = np.nonzero((dp.max(axis=1)[:, 0] >= x0) & (dp.min(axis=1)[:, 0] <= x1) &
+                          (dp.max(axis=1)[:, 1] >= y0) & (dp.min(axis=1)[:, 1] <= y1))[0]
+        if len(bsel) == 0 or len(dsel) == 0:
+            continue
+        bW = pos[bsel][:, :, wi]
+        dW = dpos[dsel][:, :, wi]
+        tb, bb, okb = cast(q, bp[bsel, 0], bp[bsel, 1], bp[bsel, 2], bW, sign)
+        td, db, okd = cast(q, dp[dsel, 0], dp[dsel, 1], dp[dsel, 2], dW, sign)
+        s_b = sign * (bb * bW[tb]).sum(axis=1)
+        s_d = sign * (db * dW[td]).sum(axis=1)
+        # 덮개는 광선 쪽 면에 있어야 한다 (s_d > 0). 이 자리에 쪽 덮개가 없으면 반대쪽 덮개가 잡히므로 셈하지 않는다
+        ids = np.nonzero(okb & okd & (s_d > 0) & (s_b > s_d))[0]
+        if len(ids) == 0:
+            continue
+        tri_ids.append(bsel[tb[ids]])
+        amts.append(s_b[ids] - s_d[ids])
+        wis.append(np.full(len(ids), wi))
+        signs.append(np.full(len(ids), sign))
+        rids.append(np.full(len(ids), len(keys) - 1))
+    if not tri_ids:
+        return (np.zeros(0, int), np.zeros(0), np.zeros(0, int), np.zeros(0), np.zeros(0, int), keys, counts)
+    return (np.concatenate(tri_ids), np.concatenate(amts), np.concatenate(wis), np.concatenate(signs),
+            np.concatenate(rids), keys, counts)
+
+
+def _clear_proud(body, regions):
+    """가림 광선이 0이 될 때까지 차체 정점을 안쪽으로 민다. 삼각형마다 가장 큰 앞선 거리 + PROUD_PUSH_M만큼 가림 축 방향 안쪽으로
+    민다. 같은 위치의 정점은 항상 같이 움직인다 (틈이 생기지 않는다). 끝까지 0이 되지 않으면 빌드를 실패시킨다."""
+    for _ in range(PROUD_ROUNDS):
+        tri, amt, wi, sgn, _, _, _ = _proud_rays(body[0], regions)
+        if len(tri) == 0:
+            return body
+        pos, nrm, uv, mat, side = body
+        K = len(pos)
+        idx = np.lexsort((amt, tri))
+        ts = tri[idx]
+        last = np.r_[ts[1:] != ts[:-1], True]
+        sel = idx[last]
+        off_t = tri[sel]
+        need_t = amt[sel] + PROUD_PUSH_M
+        ax_t = wi[sel]
+        dir_t = -sgn[sel]
+        upos_idx = _unique_index(pos)[1]
+        corner_u = upos_idx.reshape(K, 3)[off_t].reshape(-1)
+        sh = np.repeat(need_t, 3)
+        ax = np.repeat(ax_t, 3)
+        dr = np.repeat(dir_t, 3)
+        o2 = np.lexsort((sh, corner_u))
+        uu = corner_u[o2]
+        last2 = np.r_[uu[1:] != uu[:-1], True]
+        pick = o2[last2]
+        n_u = int(upos_idx.max()) + 1
+        U_sh, U_ax, U_dr = np.zeros(n_u), np.zeros(n_u, dtype=int), np.zeros(n_u)
+        U_sh[corner_u[pick]] = sh[pick]
+        U_ax[corner_u[pick]] = ax[pick]
+        U_dr[corner_u[pick]] = dr[pick]
+        flat = pos.reshape(-1, 3).copy()
+        cu = upos_idx
+        ax_c = U_ax[cu]
+        dr_c = U_dr[cu]
+        w_c = flat[np.arange(len(flat)), ax_c]
+        # 광선 쪽 면의 정점만 민다 (반대쪽 면의 정점을 밀면 그 면이 바깥으로 나가 두 면이 번갈아 밀린다)
+        ok = (-dr_c * w_c) >= -1e-6
+        rows = np.arange(len(flat))[ok]
+        flat[rows, ax_c[ok]] += dr_c[ok] * U_sh[cu][ok]
+        body = (flat.reshape(pos.shape), nrm, uv, mat, side)
+    tri, amt, _, _, _, keys, counts = _proud_rays(body[0], regions)
+    if len(tri):
+        raise SystemExit(f"덮개 위로 나온 차체가 {PROUD_ROUNDS}번 밀어도 남았다 ({len(tri)} 광선, 최대 {float(amt.max()):.4f} m)")
+    return body
+
+
+def transfer_shell(shell_v, pre_pos, post_pos):
+    """자르기 전 껍데기 정점을 누르기 전후 차체 정점의 이동으로 옮긴다. 가장 가까운 차체 정점 (같은 위치면 그 정점)의 이동을 쓴다."""
+    pre = pre_pos.reshape(-1, 3)
+    post = post_pos.reshape(-1, 3)
+    _, idx = cKDTree(pre).query(shell_v)
+    return shell_v + (post - pre)[idx]
 
 
 def _press_weight(pm):
@@ -464,7 +609,8 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side, mirror
     깊이 규칙 (안쪽으로 DEPTH_LIM_M 넘게 꺼진 점은 고친다):
       옆 유리: 유리 평면 맞춤에서, 옆 다른 덮개: 부위의 깊이 중앙값에서, 정면·후면: 이웃 8점 중앙값에서 판정.
       고친 점은 가장 가까운 정상 점의 깊이로 바꾼다 (옆 유리는 평면 값).
-    반환: (재질 -> (위치, 법선, UV) 덮개 삼각형, 누른 차체 (pos, nrm, uv, mat, side), 영역 목록 (검사용), 덮개 밑 차체 마스크)."""
+    반환: (재질 -> (위치, 법선, UV) 덮개 삼각형, 누른 차체 (pos, nrm, uv, mat, side), 영역 목록 (검사용), 덮개 밑 차체 마스크,
+    누르기 전 차체 (원거리 껍데기 이동 전달용))."""
     body_orig = (pos, nrm, uv, mat, side)
     regions = []
     press_polys = {}
@@ -569,7 +715,7 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side, mirror
             deco.setdefault(d["mat"], []).append((P3, N3, U3))
             press_polys.setdefault(vname, {})[id(d)] = d["pts"]
             regions.append({"key": f"{vname}/{d['name'] or d['mat']}", "plane": pname, "sign": sign,
-                            "inner": inner, "to_model": view["to_model"], "S": S,
+                            "inner": inner, "to_model": view["to_model"], "S": S, "deco": P3,
                             "x0": grid["x0"], "y0": grid["y0"],
                             "xc": None if vname == "side" else float(ca[tg].mean()),
                             "fixed": nfix, "edge_max": float(edge.max()),
@@ -593,8 +739,9 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side, mirror
     for vname in order:
         pm = pms[vname]
         body = _split_body(body, views[vname]["plane"], pm)
-    if mirror is not None:   # 사이드미러 자리 혹은 주변 높이로 편다 (옆 뷰 mirror 다각형, 사진 픽셀)
-        body = _flatten_mirror(body, np.column_stack(views["side"]["to_model"](mirror[:, 0], mirror[:, 1])))
+    pre_body = body   # 누르기 전 차체 (정점 번호가 누른 뒤와 같다): 원거리 껍데기의 이동을 옮길 때 쓴다
+    if mirror is not None:   # 사이드미러 자리를 라플라스 방정식으로 다시 채운다 (옆 뷰 mirror 다각형, 사진 픽셀)
+        body = _fill_mirror(body, np.column_stack(views["side"]["to_model"](mirror[:, 0], mirror[:, 1])))
     covered = _covered(body, views, pms, order)
     for vname in order:
         view = views[vname]
@@ -605,8 +752,9 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side, mirror
             pts = np.concatenate([q for q, _ in src])
             vals = np.concatenate([s for _, s in src])
             body = _press_body(body, view["plane"], sign, _press_weight(pms[vname]), _press_target(pts, vals))
+    body = _clear_proud(body, regions)   # 덮개 위로 나온 차체를 0이 될 때까지 안쪽으로 민다
     deco_out = {m: tuple(np.concatenate([part[i] for part in parts]) for i in range(3)) for m, parts in deco.items()}
-    return deco_out, body, regions, covered
+    return deco_out, body, regions, covered, pre_body
 
 
 def _covered(body, views, pms, order):
@@ -731,40 +879,13 @@ def soften_dark(atlas, body_mask, frac=0.75, radius=6):
     return out
 
 
-def cover_check(regions, body_pos, decal_pos, step=4):
-    """영역 안을 축 방향으로 쏘아 재는 가림 검사 (%). 가장 바깥에 맞는 면이 덮개여야 정상이다.
-    반환: 키 -> {decal (덮개가 보임), proud (덮개 삼각형이 있는데 차체가 덮개보다 바깥: 가림, 0이어야 한다),
-    bare (덮개 구멍이라 차체가 보임), none (맞는 면 없음: 원래 차체 구멍), rays}."""
-    allpos = np.concatenate([body_pos, decal_pos])
-    is_dec = np.r_[np.zeros(len(body_pos), dtype=bool), np.ones(len(decal_pos), dtype=bool)]
-    nd = len(body_pos)
-    planes = {}
-    stats = {}
-    for r in regions:
-        pname = r["plane"]
-        if pname not in planes:
-            ab, wi = PLANE[pname]
-            planes[pname] = (allpos[:, :, list(ab)], allpos[:, :, wi])
-        tri2, w3 = planes[pname]
-        inner = r["inner"]
-        x0, y0, x1, y1 = inner.bounds
-        gx, gy = np.meshgrid(np.arange(np.floor(x0), np.ceil(x1) + 1, step, dtype=float),
-                             np.arange(np.floor(y0), np.ceil(y1) + 1, step, dtype=float))
-        inside = shapely.contains_xy(inner, gx.ravel(), gy.ravel())
-        if not inside.any():
-            continue
-        px = gx.ravel()[inside]
-        py = gy.ravel()[inside]
-        ca, cb = r["to_model"](px, py)
-        q = np.stack([ca, cb], axis=1)
-        ti, _, ok = cast(q, tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, r["sign"])
-        _, _, dok = cast(q, tri2[nd:, 0], tri2[nd:, 1], tri2[nd:, 2], w3[nd:], r["sign"])
-        body_out = ok & ~is_dec[ti]
-        c = stats.setdefault(r["key"], np.zeros(5, dtype=np.int64))
-        c += np.array([len(px), (ok & is_dec[ti]).sum(), (body_out & dok).sum(), (body_out & ~dok).sum(), (~ok).sum()])
-    out = {}
-    for k, (n, dec, proud, bare, none) in stats.items():
-        den = max(int(n), 1)
-        out[k] = {"decal": round(100.0 * dec / den, 2), "proud": round(100.0 * proud / den, 2),
-                  "bare": round(100.0 * bare / den, 2), "none": round(100.0 * none / den, 2), "rays": int(n)}
-    return out
+def cover_check(regions, body_pos):
+    """가림 검사 (_proud_rays와 같은 1 cm 광선 정의). 키별 덮개 광선 중 차체가 덮개보다 바깥인 비율 (%). 0이어야 한다."""
+    tri, amt, _, _, rids, keys, counts = _proud_rays(body_pos, regions)
+    proud_n, rays_n = {}, {}
+    per = np.bincount(rids, minlength=len(keys)) if len(rids) else np.zeros(len(keys), dtype=int)
+    for i, k in enumerate(keys):
+        proud_n[k] = proud_n.get(k, 0) + int(per[i])
+        rays_n[k] = rays_n.get(k, 0) + int(counts[i])
+    return {k: {"proud": round(100.0 * proud_n[k] / max(rays_n[k], 1), 3), "proud_rays": proud_n[k], "rays": rays_n[k]}
+            for k in rays_n}
