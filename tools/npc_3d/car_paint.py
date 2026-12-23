@@ -53,7 +53,11 @@ RULE_KINDS = ("sedan", "hatchback", "suv")   # 부품 규칙을 쓰는 차종 (�
 REAR_ZONE_M = 0.70           # 뒤 끝에서 이 거리 안 (뒤 사진 영역)은 고치기 전 상태 그대로 둔다
 MIRROR_PAD_M = 0.05          # 사이드미러 다각형 둘레를 이만큼 넓힌 구역은 부품 규칙을 끄고 주변 도색으로 채운다
 MIRROR_DISC_M = 0.25         # 앞 기둥 밑 모서리를 중심으로 이 반지름 안 (창·등 제외)도 주변 도색으로 채운다
-FILL_BOX_M = {"sedan": (0.4, 1.15, 0.85, 1.15)}   # 차종별 주변 도색 채움 범위 (z0, z1, y0, y1) m: 창·등 제외, 부품·선 보존 규칙을 끈다
+FILL_BOX_M = {   # 차종별 주변 도색 채움 범위 목록 (z0, z1, y0, y1) m: 창·등 제외, 부품·선 보존 규칙을 끈다
+    "sedan": [(0.4, 1.15, 0.85, 1.15),     # 앞 펜더 (미러 아래 검은 삼각형)
+              (1.76, 2.0, 0.26, 0.42)],    # 앞 범퍼 아래 모서리 (앞바퀴와 안개등 사이)
+    "hatchback": [(1.46, 1.68, 0.23, 0.46)],   # 앞 범퍼 아래 모서리 (앞바퀴와 안개등 사이)
+}
 STAIN_SAT = 0.35             # 승합차·버스·트럭: 채도 이하인 도색 텍셀의 색만 회색 (밝기 그대로)
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
@@ -379,9 +383,7 @@ def side_zone_masks(P, zones):
         fill |= side & (d2 <= MIRROR_DISC_M ** 2)
     for m in zones.get("mirror", []):
         fill |= inside(Polygon(m).buffer(MIRROR_PAD_M), side)
-    box = zones.get("fill_box")
-    if box is not None:
-        z0, z1, y0, y1 = box
+    for z0, z1, y0, y1 in zones.get("fill_boxes", []):
         fill |= side & (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1)
     fill &= ~skip
     return {"fill": fill, "skip": skip, "base": base}
