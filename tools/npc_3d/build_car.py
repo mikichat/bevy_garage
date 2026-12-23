@@ -926,13 +926,17 @@ def build_car(args, report):
                                  "metallicFactor": 0.0, "roughnessFactor": 0.8},
     })
     # 금속 부분 (살·림·허브·볼트·철제 판)과 어두운 부분 (안쪽 통·차단판), 브레이크 디스크는 텍스처 없는 재질이다
+    # 장면에 환경 반사가 없어 금속도가 높으면 어두운 회색이 된다. 그래서 승용차 알로이는 밝은 은색을 금속도 낮게 준다
+    alloy = car_wheels.STYLES[kind]["type"] == "alloy"
+    metal_rgb, metal_m, metal_r = (((0.80, 0.81, 0.83), 0.15, 0.30) if alloy
+                                   else ((0.55, 0.55, 0.55), 0.10, 0.45))
     wheel_mats = {"tire": wheel_mat}
-    for tag, name, rgb, metal, rough in (("metal", "wheel_metal", 0.5, 0.6, 0.35),
-                                         ("dark", "wheel_dark", 0.03, 0.0, 0.5),
-                                         ("disc", "wheel_disc", 0.17, 0.6, 0.4)):
+    for tag, name, rgb, metal, rough in (("metal", "wheel_metal", metal_rgb, metal_m, metal_r),
+                                         ("dark", "wheel_dark", (0.006, 0.006, 0.006), 0.0, 0.9),
+                                         ("disc", "wheel_disc", (0.06, 0.06, 0.06), 0.2, 0.5)):
         wheel_mats[tag] = glb.add_material({
             "name": name,
-            "pbrMetallicRoughness": {"baseColorFactor": [rgb, rgb, rgb, 1.0],
+            "pbrMetallicRoughness": {"baseColorFactor": [rgb[0], rgb[1], rgb[2], 1.0],
                                      "metallicFactor": metal, "roughnessFactor": rough},
         })
 
