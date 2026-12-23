@@ -5,7 +5,7 @@ use bevy_garage_car::Car;
 use std::collections::HashMap;
 
 use crate::npc_models::{subtree, CarPaintCache};
-use crate::{NpcCar, NpcCarPose, VehicleKind, BODY_COLORS};
+use crate::{NpcCar, NpcCarPose, BODY_COLORS};
 
 /// Material names the car GLB splits its parts into (contract with the model builder).
 pub const CAR_PAINT_MATERIAL: &str = "car_paint";
@@ -24,10 +24,10 @@ pub const LIGHT_UPDATE_RANGE: f32 = 90.0;
 pub const SIGNAL_HALF_PERIOD: f32 = 0.35;
 
 /// Light glass tint (sRGB hex): the photo texture shows through, dimmed.
-const GLASS_COLOR: &str = "b4b4b4";
-const GLASS_ROUGHNESS: f32 = 0.4;
+const GLASS_COLOR: &str = "a6a6a6";
+const GLASS_ROUGHNESS: f32 = 0.08;
 const GLASS_METALLIC: f32 = 0.0;
-const GLASS_REFLECTANCE: f32 = 1.0;
+const GLASS_REFLECTANCE: f32 = 0.5;
 
 /// Near-white trim tint (sRGB hex): the photo texture shows through, plate stays bright.
 const TRIM_COLOR: &str = "f2f2f2";
@@ -39,7 +39,12 @@ const TRIM_REFLECTANCE: f32 = 0.25;
 const FRONT_EMISSIVE: LinearRgba = LinearRgba::rgb(0.35, 0.32, 0.26);
 const REAR_DIM_EMISSIVE: LinearRgba = LinearRgba::rgb(0.12, 0.012, 0.008);
 const REAR_BRIGHT_EMISSIVE: LinearRgba = LinearRgba::rgb(3.2, 0.16, 0.08);
-const SIGNAL_ON_EMISSIVE: LinearRgba = LinearRgba::rgb(3.0, 1.15, 0.06);
+/// Plain amber glow for the turn signal. It is not multiplied by the lens photo, so it stays
+/// amber instead of clipping to white.
+const SIGNAL_ON_EMISSIVE: LinearRgba = LinearRgba::rgb(1.6, 0.85, 0.03);
+/// Brake light of a source without a lens texture (far models). The lens photo of the
+/// textured brake light averages about 0.39 of its factor, so this lands at the same red.
+const UNTEXTURED_REAR_BRIGHT_EMISSIVE: LinearRgba = LinearRgba::rgb(1.26, 0.063, 0.032);
 /// Lit turn-signal lens colour (sRGB hex). Off keeps the photo pattern of the lens.
 const SIGNAL_ON_COLOR: &str = "ff8c1f";
 const SIGNAL_OFF_EMISSIVE: LinearRgba = LinearRgba::BLACK;
@@ -72,23 +77,25 @@ enum LightVariant {
 }
 
 impl LightVariant {
-    fn emissive(self) -> LinearRgba {
+    fn emissive(self, textured: bool) -> LinearRgba {
         match self {
             LightVariant::FrontDim => FRONT_EMISSIVE,
             LightVariant::RearDim => REAR_DIM_EMISSIVE,
-            LightVariant::RearBright => REAR_BRIGHT_EMISSIVE,
+            LightVariant::RearBright if textured => REAR_BRIGHT_EMISSIVE,
+            LightVariant::RearBright => UNTEXTURED_REAR_BRIGHT_EMISSIVE,
             LightVariant::SignalOn => SIGNAL_ON_EMISSIVE,
             LightVariant::SignalOff => SIGNAL_OFF_EMISSIVE,
         }
     }
 }
 
-/// Shared material handles created for car parts. Every car reuses the same handle
-/// per (source GLB material, state), so no material is cloned per car.
+/// Shared material handles created for car parts. Each source GLB material (keyed by its
+/// asset id) gets its own derived handle per kind of part and state, so cars of one GLB
+/// share handles while parts from different GLBs or atlases keep their own textures.
 #[derive(Resource, Default)]
 pub(crate) struct CarMaterialCache {
-    glass: Option<Handle<StandardMaterial>>,
-    trim: Option<Handle<StandardMaterial>>,
+    glass: HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>,
+    trim: HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>,
     variants: HashMap<(AssetId<StandardMaterial>, LightVariant), Handle<StandardMaterial>>,
 }
 
@@ -98,18 +105,21 @@ impl CarMaterialCache {
         materials: &mut Assets<StandardMaterial>,
         base: &Handle<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
-        if let Some(handle) = &self.glass {
+        if let Some(handle) = self.glass.get(&base.id()) {
             return handle.clone();
         }
         let mut material = materials.get(base).cloned().unwrap_or_default();
-        material.base_color = Srgba::hex(GLASS_COLOR).expect("glass hex is valid").into();
+        // The tint multiplies the texture. Without one, the GLB colour is kept as it is.
+        if material.base_color_texture.is_some() {
+            material.base_color = Srgba::hex(GLASS_COLOR).expect("glass hex is valid").into();
+        }
         material.perceptual_roughness = GLASS_ROUGHNESS;
         material.metallic = GLASS_METALLIC;
         material.reflectance = GLASS_REFLECTANCE;
         material.emissive = LinearRgba::BLACK;
         material.emissive_texture = None;
         let handle = materials.add(material);
-        self.glass = Some(handle.clone());
+        self.glass.insert(base.id(), handle.clone());
         handle
     }
 
@@ -118,18 +128,21 @@ impl CarMaterialCache {
         materials: &mut Assets<StandardMaterial>,
         base: &Handle<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
-        if let Some(handle) = &self.trim {
+        if let Some(handle) = self.trim.get(&base.id()) {
             return handle.clone();
         }
         let mut material = materials.get(base).cloned().unwrap_or_default();
-        material.base_color = Srgba::hex(TRIM_COLOR).expect("trim hex is valid").into();
+        // The tint multiplies the texture. Without one, the GLB colour is kept as it is.
+        if material.base_color_texture.is_some() {
+            material.base_color = Srgba::hex(TRIM_COLOR).expect("trim hex is valid").into();
+        }
         material.perceptual_roughness = TRIM_ROUGHNESS;
         material.metallic = TRIM_METALLIC;
         material.reflectance = TRIM_REFLECTANCE;
         material.emissive = LinearRgba::BLACK;
         material.emissive_texture = None;
         let handle = materials.add(material);
-        self.trim = Some(handle.clone());
+        self.trim.insert(base.id(), handle.clone());
         handle
     }
 
@@ -144,12 +157,17 @@ impl CarMaterialCache {
             return handle.clone();
         }
         let mut material = materials.get(base).cloned().unwrap_or_default();
-        material.emissive = variant.emissive();
-        if variant == LightVariant::SignalOn {
+        let textured = material.base_color_texture.is_some();
+        material.emissive = variant.emissive(textured);
+        if textured && variant == LightVariant::SignalOn {
             material.base_color = Srgba::hex(SIGNAL_ON_COLOR).expect("signal hex is valid").into();
         }
-        // The emissive factor must read directly as the state color, without a source map.
-        material.emissive_texture = None;
+        // The lens photo drives the head and brake emission, so a textured lens shows its
+        // pattern lit. The turn signal is a plain amber glow and takes no lens texture.
+        material.emissive_texture = match variant {
+            LightVariant::SignalOn => None,
+            _ => material.base_color_texture.clone(),
+        };
         let handle = materials.add(material);
         self.variants.insert(key, handle.clone());
         handle
@@ -186,11 +204,17 @@ fn material_kind(entity_name: &str) -> Option<MaterialKind> {
     }
 }
 
+/// One mesh of a light channel with the off/on materials derived from its own source.
 #[derive(Clone, Debug)]
-struct LightChannel {
-    entities: Vec<Entity>,
+struct LightPart {
+    entity: Entity,
     off: Handle<StandardMaterial>,
     on: Handle<StandardMaterial>,
+}
+
+#[derive(Clone, Debug)]
+struct LightChannel {
+    parts: Vec<LightPart>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,10 +296,11 @@ impl MotionTracker {
                 let alpha = 1.0 - (-dt / YAW_SMOOTH_TAU).exp();
                 self.yaw_rate += (rate - self.yaw_rate) * alpha;
             }
+            // Yaw grows when the heading turns from +Z towards +X, which is the car's left.
             if self.yaw_rate > TURN_YAW_RATE {
-                turn = TurnSignal::Right;
-            } else if self.yaw_rate < -TURN_YAW_RATE {
                 turn = TurnSignal::Left;
+            } else if self.yaw_rate < -TURN_YAW_RATE {
+                turn = TurnSignal::Right;
             }
         }
         self.prev_yaw = Some(yaw);
@@ -318,10 +343,11 @@ fn npc_turn_signal(car: &NpcCar) -> TurnSignal {
     let delta = wrap_angle(
         yaw_of_dir(turn.curve.tangent(1.0)) - yaw_of_dir(turn.curve.tangent(0.0)),
     );
+    // A positive yaw change turns from +Z towards +X, the car's left.
     if delta > TURN_ANGLE_MIN {
-        TurnSignal::Right
-    } else if delta < -TURN_ANGLE_MIN {
         TurnSignal::Left
+    } else if delta < -TURN_ANGLE_MIN {
+        TurnSignal::Right
     } else {
         TurnSignal::None
     }
@@ -339,7 +365,6 @@ pub fn signal_blink_on(elapsed_secs: f32) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_car_materials(
     root: Entity,
-    kind: VehicleKind,
     paint: usize,
     children: &Query<&Children>,
     names: &Query<&Name>,
@@ -405,7 +430,6 @@ pub(crate) fn apply_car_materials(
     if !has_contract {
         legacy_paint_car_body(
             root,
-            kind,
             paint,
             children,
             names,
@@ -418,7 +442,7 @@ pub(crate) fn apply_car_materials(
     }
 
     if let Some((_, base)) = paint_parts.first() {
-        let key = (kind, paint);
+        let key = (base.id(), paint);
         let handle = match paint_cache.0.get(&key) {
             Some(handle) => Some(handle.clone()),
             None => materials.get(base).cloned().map(|mut material| {
@@ -439,87 +463,45 @@ pub(crate) fn apply_car_materials(
         }
     }
 
-    if let Some((_, base)) = glass_parts.first() {
+    for (entity, base) in &glass_parts {
         let handle = detail.glass(materials, base);
-        for &(entity, _) in &glass_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(handle.clone()));
-        }
+        commands.entity(*entity).insert(MeshMaterial3d(handle));
     }
 
-    if let Some((_, base)) = trim_parts.first() {
+    for (entity, base) in &trim_parts {
         let handle = detail.trim(materials, base);
-        for &(entity, _) in &trim_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(handle.clone()));
-        }
+        commands.entity(*entity).insert(MeshMaterial3d(handle));
     }
 
-    if let Some((_, base)) = front_parts.first() {
+    for (entity, base) in &front_parts {
         let handle = detail.variant(materials, base, LightVariant::FrontDim);
-        for &(entity, _) in &front_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(handle.clone()));
-        }
+        commands.entity(*entity).insert(MeshMaterial3d(handle));
     }
 
-    let rear = if let Some((_, base)) = rear_parts.first() {
-        let off = detail.variant(materials, base, LightVariant::RearDim);
-        let on = detail.variant(materials, base, LightVariant::RearBright);
-        for &(entity, _) in &rear_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(off.clone()));
-        }
-        Some(LightChannel {
-            entities: rear_parts.iter().map(|&(entity, _)| entity).collect(),
-            off,
-            on,
-        })
-    } else {
-        None
-    };
-    let signal_l = if let Some((_, base)) = signal_l_parts.first() {
-        let off = detail.variant(materials, base, LightVariant::SignalOff);
-        let on = detail.variant(materials, base, LightVariant::SignalOn);
-        for &(entity, _) in &signal_l_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(off.clone()));
-        }
-        Some(LightChannel {
-            entities: signal_l_parts
-                .iter()
-                .map(|&(entity, _)| entity)
-                .collect(),
-            off,
-            on,
-        })
-    } else {
-        None
-    };
-    let signal_r = if let Some((_, base)) = signal_r_parts.first() {
-        let off = detail.variant(materials, base, LightVariant::SignalOff);
-        let on = detail.variant(materials, base, LightVariant::SignalOn);
-        for &(entity, _) in &signal_r_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(off.clone()));
-        }
-        Some(LightChannel {
-            entities: signal_r_parts
-                .iter()
-                .map(|&(entity, _)| entity)
-                .collect(),
-            off,
-            on,
-        })
-    } else {
-        None
-    };
+    let rear = light_channel(
+        &rear_parts,
+        LightVariant::RearDim,
+        LightVariant::RearBright,
+        detail,
+        materials,
+        commands,
+    );
+    let signal_l = light_channel(
+        &signal_l_parts,
+        LightVariant::SignalOff,
+        LightVariant::SignalOn,
+        detail,
+        materials,
+        commands,
+    );
+    let signal_r = light_channel(
+        &signal_r_parts,
+        LightVariant::SignalOff,
+        LightVariant::SignalOn,
+        detail,
+        materials,
+        commands,
+    );
 
     if rear.is_some() || signal_l.is_some() || signal_r.is_some() {
         commands.entity(root).insert(CarLights {
@@ -535,12 +517,42 @@ pub(crate) fn apply_car_materials(
     }
 }
 
+/// Builds one light channel. Every part starts in its `off` variant derived from its own
+/// source material, and keeps its own `on` variant for the blink or brake state.
+fn light_channel(
+    parts: &[(Entity, Handle<StandardMaterial>)],
+    off: LightVariant,
+    on: LightVariant,
+    detail: &mut CarMaterialCache,
+    materials: &mut Assets<StandardMaterial>,
+    commands: &mut Commands,
+) -> Option<LightChannel> {
+    if parts.is_empty() {
+        return None;
+    }
+    let parts = parts
+        .iter()
+        .map(|(entity, base)| {
+            let off_handle = detail.variant(materials, base, off);
+            let on_handle = detail.variant(materials, base, on);
+            commands
+                .entity(*entity)
+                .insert(MeshMaterial3d(off_handle.clone()));
+            LightPart {
+                entity: *entity,
+                off: off_handle,
+                on: on_handle,
+            }
+        })
+        .collect();
+    Some(LightChannel { parts })
+}
+
 /// Old paint path for a GLB whose materials carry no contract names: tints the
 /// meshes under the `car_body` node and leaves everything else untouched.
 #[allow(clippy::too_many_arguments)]
 fn legacy_paint_car_body(
     root: Entity,
-    kind: VehicleKind,
     paint: usize,
     children: &Query<&Children>,
     names: &Query<&Name>,
@@ -564,7 +576,7 @@ fn legacy_paint_car_body(
     let Some(base) = base else {
         return;
     };
-    let key = (kind, paint);
+    let key = (base.id(), paint);
     let paint = match paint_cache.0.get(&key) {
         Some(handle) => Some(handle.clone()),
         None => materials.get(&base).cloned().map(|mut material| {
@@ -590,9 +602,9 @@ fn set_channel(
     on: bool,
     mesh_materials: &mut Query<&mut MeshMaterial3d<StandardMaterial>>,
 ) {
-    let target = if on { &channel.on } else { &channel.off };
-    for &entity in &channel.entities {
-        if let Ok(mut material) = mesh_materials.get_mut(entity) {
+    for part in &channel.parts {
+        let target = if on { &part.on } else { &part.off };
+        if let Ok(mut material) = mesh_materials.get_mut(part.entity) {
             if material.0 != *target {
                 material.0 = target.clone();
             }
@@ -715,6 +727,7 @@ impl Plugin for CarLightsPlugin {
 mod tests {
     use super::*;
     use crate::traffic::{NpcTurn, TurnCurve};
+    use crate::VehicleKind;
     use bevy::time::{TimePlugin, TimeUpdateStrategy};
     use bevy_garage_car::Player;
     use std::time::Duration;
@@ -751,10 +764,9 @@ mod tests {
         let Some(request) = request else {
             return;
         };
-        for &(root, kind, paint) in &request.cars {
+        for &(root, _, paint) in &request.cars {
             apply_car_materials(
                 root,
-                kind,
                 paint,
                 &children,
                 &names,
@@ -774,6 +786,7 @@ mod tests {
                 DT,
             )))
             .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
             .init_resource::<CarPaintCache>()
             .add_systems(Startup, setup_system);
         if let Some(pos) = camera_pos {
@@ -885,9 +898,9 @@ mod tests {
         let left = lights.signal_l.as_ref().expect("left signal channel");
         let right = lights.signal_r.as_ref().expect("right signal channel");
         (
-            [rear.off.id(), rear.on.id()],
-            [left.off.id(), left.on.id()],
-            [right.off.id(), right.on.id()],
+            [rear.parts[0].off.id(), rear.parts[0].on.id()],
+            [left.parts[0].off.id(), left.parts[0].on.id()],
+            [right.parts[0].off.id(), right.parts[0].on.id()],
         )
     }
 
@@ -923,17 +936,17 @@ mod tests {
             Color::from(Srgba::hex(BODY_COLORS[5]).expect("paint"))
         );
 
+        // Untextured sources keep the GLB colour; the tint applies only with a texture.
+        let grey: Color = Srgba::hex("808080").expect("grey hex").into();
         let glass = entity_material(&app, parts_a[CAR_GLASS_MATERIAL]);
-        assert!(glass.perceptual_roughness >= 0.35 && glass.perceptual_roughness <= 0.5);
-        assert!(glass.reflectance >= 0.8);
-        let g = glass.base_color.to_linear();
-        assert!(g.red > 0.3 && g.green > 0.3 && g.blue > 0.3);
+        assert!((0.05..=0.12).contains(&glass.perceptual_roughness));
+        assert!((0.4..=0.6).contains(&glass.reflectance));
+        assert_eq!(glass.base_color, grey);
 
         let trim = entity_material(&app, parts_a[CAR_TRIM_MATERIAL]);
         assert!(trim.perceptual_roughness >= 0.6 && trim.perceptual_roughness <= 0.8);
         assert!(trim.metallic <= 0.1);
-        let t = trim.base_color.to_linear();
-        assert!(t.red > 0.8 && t.green > 0.8 && t.blue > 0.8);
+        assert_eq!(trim.base_color, grey);
 
         assert_eq!(
             entity_handle(&app, parts_a[WHEEL_MATERIAL]),
@@ -958,16 +971,16 @@ mod tests {
         let lights_a = app.world().entity(root_a).get::<CarLights>().expect("lights");
         let lights_b = app.world().entity(root_b).get::<CarLights>().expect("lights");
         assert_eq!(
-            lights_a.rear.as_ref().expect("rear").on,
-            lights_b.rear.as_ref().expect("rear").on
+            lights_a.rear.as_ref().expect("rear").parts[0].on,
+            lights_b.rear.as_ref().expect("rear").parts[0].on
         );
         assert_eq!(
-            lights_a.signal_l.as_ref().expect("left").on,
-            lights_b.signal_l.as_ref().expect("left").on
+            lights_a.signal_l.as_ref().expect("left").parts[0].on,
+            lights_b.signal_l.as_ref().expect("left").parts[0].on
         );
         assert_eq!(
-            lights_a.signal_r.as_ref().expect("right").on,
-            lights_b.signal_r.as_ref().expect("right").on
+            lights_a.signal_r.as_ref().expect("right").parts[0].on,
+            lights_b.signal_r.as_ref().expect("right").parts[0].on
         );
 
         let front = entity_material(&app, parts_a[CAR_LIGHT_FRONT_MATERIAL]);
@@ -978,15 +991,185 @@ mod tests {
         let bright = app
             .world()
             .resource::<Assets<StandardMaterial>>()
-            .get(&lights_a.rear.as_ref().expect("rear").on)
+            .get(&lights_a.rear.as_ref().expect("rear").parts[0].on)
             .expect("bright material");
-        assert_eq!(bright.emissive, REAR_BRIGHT_EMISSIVE);
+        assert_eq!(bright.emissive, UNTEXTURED_REAR_BRIGHT_EMISSIVE);
         let blink_on = app
             .world()
             .resource::<Assets<StandardMaterial>>()
-            .get(&lights_a.signal_l.as_ref().expect("left").on)
+            .get(&lights_a.signal_l.as_ref().expect("left").parts[0].on)
             .expect("blink material");
         assert_eq!(blink_on.emissive, SIGNAL_ON_EMISSIVE);
+    }
+
+    fn add_image(app: &mut App) -> Handle<Image> {
+        app.world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default())
+    }
+
+    /// Source material with its own base colour texture, like a textured GLB material.
+    fn textured_material(app: &mut App, texture: &Handle<Image>) -> Handle<StandardMaterial> {
+        app.world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color_texture: Some(texture.clone()),
+                ..default()
+            })
+    }
+
+    /// Car visual with one mesh child per `(material name, base handle)` pair, named the
+    /// way the glTF loader names primitives. Returns the root and the children in order.
+    fn spawn_parts_car(
+        app: &mut App,
+        parent: Entity,
+        parts: &[(&'static str, Handle<StandardMaterial>)],
+    ) -> (Entity, Vec<Entity>) {
+        let root = app
+            .world_mut()
+            .spawn((
+                Name::new("vehicle-visual"),
+                Transform::default(),
+                ChildOf(parent),
+            ))
+            .id();
+        let children = parts
+            .iter()
+            .map(|(material, base)| {
+                app.world_mut()
+                    .spawn((
+                        Name::new(format!("mesh.{material}")),
+                        MeshMaterial3d(base.clone()),
+                        Transform::default(),
+                        ChildOf(root),
+                    ))
+                    .id()
+            })
+            .collect();
+        (root, children)
+    }
+
+    #[test]
+    fn glass_and_trim_keep_the_texture_of_their_own_glb() {
+        let mut app = test_app(None);
+        let tex_a = add_image(&mut app);
+        let tex_b = add_image(&mut app);
+        let parts_a: Vec<_> = CONTRACT_MATERIALS
+            .iter()
+            .map(|&name| (name, textured_material(&mut app, &tex_a)))
+            .collect();
+        let parts_b: Vec<_> = CONTRACT_MATERIALS
+            .iter()
+            .map(|&name| (name, textured_material(&mut app, &tex_b)))
+            .collect();
+        let parent_a = app.world_mut().spawn(Transform::IDENTITY).id();
+        let parent_b = app.world_mut().spawn(Transform::from_xyz(5., 0., 0.)).id();
+        let (root_a, children_a) = spawn_parts_car(&mut app, parent_a, &parts_a);
+        let (root_b, children_b) = spawn_parts_car(&mut app, parent_b, &parts_b);
+        app.insert_resource(SetupRequest {
+            cars: vec![
+                (root_a, VehicleKind::Sedan, 2),
+                (root_b, VehicleKind::Sedan, 2),
+            ],
+        });
+        app.update();
+
+        for (children, texture) in [(&children_a, &tex_a), (&children_b, &tex_b)] {
+            for (&name, &child) in CONTRACT_MATERIALS.iter().zip(children) {
+                if name != CAR_GLASS_MATERIAL && name != CAR_TRIM_MATERIAL {
+                    continue;
+                }
+                assert_eq!(
+                    entity_material(&app, child).base_color_texture,
+                    Some(texture.clone()),
+                    "{name} must keep the texture of its own GLB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trim_atlases_of_one_glb_keep_their_own_textures() {
+        let mut app = test_app(None);
+        let atlas_0 = add_image(&mut app);
+        let atlas_1 = add_image(&mut app);
+        let base_0 = textured_material(&mut app, &atlas_0);
+        let base_1 = textured_material(&mut app, &atlas_1);
+        let parent = app.world_mut().spawn(Transform::IDENTITY).id();
+        let (root, children) = spawn_parts_car(
+            &mut app,
+            parent,
+            &[(CAR_TRIM_MATERIAL, base_0), (CAR_TRIM_MATERIAL, base_1)],
+        );
+        app.insert_resource(SetupRequest {
+            cars: vec![(root, VehicleKind::Sedan, 2)],
+        });
+        app.update();
+
+        assert_eq!(
+            entity_material(&app, children[0]).base_color_texture,
+            Some(atlas_0)
+        );
+        assert_eq!(
+            entity_material(&app, children[1]).base_color_texture,
+            Some(atlas_1)
+        );
+    }
+
+    #[test]
+    fn light_variants_emit_their_own_texture_and_untextured_lights_stay_flat() {
+        let mut app = test_app(None);
+        let lens = add_image(&mut app);
+        let rear_textured = textured_material(&mut app, &lens);
+        let signal_textured = textured_material(&mut app, &lens);
+        let rear_plain = add_material(&mut app, "ff0000");
+        let parent_a = app.world_mut().spawn(Transform::IDENTITY).id();
+        let parent_b = app.world_mut().spawn(Transform::from_xyz(5., 0., 0.)).id();
+        let (root_a, children_a) = spawn_parts_car(
+            &mut app,
+            parent_a,
+            &[
+                (CAR_LIGHT_REAR_MATERIAL, rear_textured),
+                (CAR_SIGNAL_L_MATERIAL, signal_textured),
+            ],
+        );
+        let (root_b, children_b) = spawn_parts_car(
+            &mut app,
+            parent_b,
+            &[(CAR_LIGHT_REAR_MATERIAL, rear_plain)],
+        );
+        app.insert_resource(SetupRequest {
+            cars: vec![
+                (root_a, VehicleKind::Sedan, 2),
+                (root_b, VehicleKind::Sedan, 2),
+            ],
+        });
+        app.update();
+
+        for &child in &children_a {
+            let off = entity_material(&app, child);
+            assert_eq!(off.emissive_texture, Some(lens.clone()));
+            assert_eq!(off.base_color_texture, Some(lens.clone()));
+        }
+        let lights = app.world().entity(root_a).get::<CarLights>().expect("lights");
+        let on_rear = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&lights.rear.as_ref().expect("rear").parts[0].on)
+            .expect("rear on material")
+            .clone();
+        assert_eq!(on_rear.emissive_texture, Some(lens.clone()));
+        assert_eq!(on_rear.emissive, REAR_BRIGHT_EMISSIVE);
+        let on_signal = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&lights.signal_l.as_ref().expect("left").parts[0].on)
+            .expect("signal on material")
+            .clone();
+        assert_eq!(on_signal.emissive_texture, None);
+
+        let plain = entity_material(&app, children_b[0]);
+        assert_eq!(plain.emissive_texture, None);
     }
 
     #[test]
@@ -1118,7 +1301,7 @@ mod tests {
         app.world_mut().entity_mut(parent).get_mut::<Car>().expect("Car").brake = 1.0;
         app.update();
         let bright = entity_handle(&app, parts[CAR_LIGHT_REAR_MATERIAL]);
-        assert_eq!(entity_material(&app, parts[CAR_LIGHT_REAR_MATERIAL]).emissive, REAR_BRIGHT_EMISSIVE);
+        assert_eq!(entity_material(&app, parts[CAR_LIGHT_REAR_MATERIAL]).emissive, UNTEXTURED_REAR_BRIGHT_EMISSIVE);
         assert_ne!(bright, dim);
         assert_eq!(entity_handle(&app, parts[CAR_LIGHT_FRONT_MATERIAL]), front_before);
 
@@ -1226,24 +1409,7 @@ mod tests {
         app.update();
         let (_, [left_off, left_on], [right_off, right_on]) = channel_handles(&app, root);
 
-        let mut right_seen_on = false;
-        for _ in 0..90 {
-            app.update();
-            let right = entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id();
-            if right == right_on {
-                right_seen_on = true;
-            } else {
-                assert_eq!(right, right_off);
-            }
-            assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_L_MATERIAL]).id(), left_off);
-        }
-        assert!(right_seen_on, "right turn must blink the right signal");
-
-        app.world_mut()
-            .entity_mut(parent)
-            .get_mut::<NpcCar>()
-            .expect("NpcCar")
-            .turn = Some(npc_turn(Vec3::NEG_X));
+        // Heading +Z turning towards +X is a left turn: +X is the car's left side.
         let mut left_seen_on = false;
         for _ in 0..90 {
             app.update();
@@ -1256,6 +1422,24 @@ mod tests {
             assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id(), right_off);
         }
         assert!(left_seen_on, "left turn must blink the left signal");
+
+        app.world_mut()
+            .entity_mut(parent)
+            .get_mut::<NpcCar>()
+            .expect("NpcCar")
+            .turn = Some(npc_turn(Vec3::NEG_X));
+        let mut right_seen_on = false;
+        for _ in 0..90 {
+            app.update();
+            let right = entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id();
+            if right == right_on {
+                right_seen_on = true;
+            } else {
+                assert_eq!(right, right_off);
+            }
+            assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_L_MATERIAL]).id(), left_off);
+        }
+        assert!(right_seen_on, "right turn must blink the right signal");
 
         app.world_mut()
             .entity_mut(parent)
@@ -1311,31 +1495,14 @@ mod tests {
         }
         assert_eq!(entity_handle(&app, parts[CAR_LIGHT_REAR_MATERIAL]).id(), dim);
 
-        let mut right_seen_on = false;
-        for _ in 0..90 {
-            app.world_mut()
-                .entity_mut(parent)
-                .get_mut::<NpcCarPose>()
-                .expect("pose")
-                .yaw += 0.02;
-            app.update();
-            let right = entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id();
-            if right == right_on {
-                right_seen_on = true;
-            } else {
-                assert_eq!(right, right_off);
-            }
-            assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_L_MATERIAL]).id(), left_off);
-        }
-        assert!(right_seen_on);
-
+        // Yaw grows when the heading turns from +Z towards +X: a left turn.
         let mut left_seen_on = false;
         for _ in 0..90 {
             app.world_mut()
                 .entity_mut(parent)
                 .get_mut::<NpcCarPose>()
                 .expect("pose")
-                .yaw -= 0.02;
+                .yaw += 0.02;
             app.update();
             let left = entity_handle(&app, parts[CAR_SIGNAL_L_MATERIAL]).id();
             if left == left_on {
@@ -1346,6 +1513,24 @@ mod tests {
             assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id(), right_off);
         }
         assert!(left_seen_on);
+
+        let mut right_seen_on = false;
+        for _ in 0..90 {
+            app.world_mut()
+                .entity_mut(parent)
+                .get_mut::<NpcCarPose>()
+                .expect("pose")
+                .yaw -= 0.02;
+            app.update();
+            let right = entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id();
+            if right == right_on {
+                right_seen_on = true;
+            } else {
+                assert_eq!(right, right_off);
+            }
+            assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_L_MATERIAL]).id(), left_off);
+        }
+        assert!(right_seen_on);
     }
 
     #[test]
@@ -1396,30 +1581,11 @@ mod tests {
         }
         assert_eq!(entity_handle(&app, parts[CAR_LIGHT_REAR_MATERIAL]).id(), dim);
 
-        let mut right_seen_on = false;
+        // Yaw grows when the heading turns from +Z towards +X: a left turn.
+        let mut left_seen_on = false;
         let mut yaw = 0.0f32;
         for _ in 0..90 {
             yaw += 0.02;
-            let forward = Quat::from_rotation_y(yaw) * Vec3::Z;
-            pos += forward * 8.0 * DT;
-            let mut entity = app.world_mut().entity_mut(parent);
-            let mut transform = entity.get_mut::<Transform>().expect("transform");
-            transform.translation = pos;
-            transform.rotation = Quat::from_rotation_y(yaw);
-            app.update();
-            let right = entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id();
-            if right == right_on {
-                right_seen_on = true;
-            } else {
-                assert_eq!(right, right_off);
-            }
-            assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_L_MATERIAL]).id(), left_off);
-        }
-        assert!(right_seen_on);
-
-        let mut left_seen_on = false;
-        for _ in 0..90 {
-            yaw -= 0.02;
             let forward = Quat::from_rotation_y(yaw) * Vec3::Z;
             pos += forward * 8.0 * DT;
             let mut entity = app.world_mut().entity_mut(parent);
@@ -1436,6 +1602,182 @@ mod tests {
             assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id(), right_off);
         }
         assert!(left_seen_on);
+
+        let mut right_seen_on = false;
+        for _ in 0..90 {
+            yaw -= 0.02;
+            let forward = Quat::from_rotation_y(yaw) * Vec3::Z;
+            pos += forward * 8.0 * DT;
+            let mut entity = app.world_mut().entity_mut(parent);
+            let mut transform = entity.get_mut::<Transform>().expect("transform");
+            transform.translation = pos;
+            transform.rotation = Quat::from_rotation_y(yaw);
+            app.update();
+            let right = entity_handle(&app, parts[CAR_SIGNAL_R_MATERIAL]).id();
+            if right == right_on {
+                right_seen_on = true;
+            } else {
+                assert_eq!(right, right_off);
+            }
+            assert_eq!(entity_handle(&app, parts[CAR_SIGNAL_L_MATERIAL]).id(), left_off);
+        }
+        assert!(right_seen_on);
+    }
+
+    /// Right-hand side of a heading, the same rule the road layout uses (`dir.cross(Y)`).
+    fn right_of(dir: Vec3) -> Vec3 {
+        dir.cross(Vec3::Y)
+    }
+
+    #[test]
+    fn npc_turn_side_follows_the_geometry_of_the_curve() {
+        // A +Z car turning towards +X turns left, because right_of(+Z) points to -X.
+        assert!(right_of(Vec3::Z).dot(Vec3::X) < 0.0);
+        let left_turn = npc_car(10.0, Some(npc_turn(Vec3::X)));
+        assert_eq!(npc_turn_signal(&left_turn), TurnSignal::Left);
+        let right_turn = npc_car(10.0, Some(npc_turn(Vec3::NEG_X)));
+        assert_eq!(npc_turn_signal(&right_turn), TurnSignal::Right);
+    }
+
+    #[test]
+    fn yaw_sweeps_report_the_geometric_side() {
+        for (step, expected) in [(0.02f32, TurnSignal::Left), (-0.02f32, TurnSignal::Right)] {
+            let mut tracker = MotionTracker::default();
+            let start = Vec3::Z;
+            let mut heading = start;
+            let mut seen = TurnSignal::None;
+            let mut angle = 0.0f32;
+            for _ in 0..60 {
+                angle += step;
+                heading = Quat::from_rotation_y(angle) * start;
+                seen = tracker.observe_yaw(yaw_of_dir(heading), DT);
+            }
+            // The heading has moved towards the left of the start heading for a left turn.
+            let moved_left = right_of(start).dot(heading) < 0.0;
+            assert_eq!(moved_left, expected == TurnSignal::Left);
+            assert_eq!(seen, expected);
+        }
+    }
+
+    #[test]
+    fn untextured_source_keeps_its_gltf_colours_and_dims_its_lights() {
+        let mut app = test_app(None);
+        let gltf_red = Color::srgb(0.8, 0.2, 0.1);
+        let mut add_plain = |color: Color| {
+            app.world_mut()
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial {
+                    base_color: color,
+                    ..default()
+                })
+        };
+        let trim = add_plain(gltf_red);
+        let glass = add_plain(gltf_red);
+        let rear = add_plain(gltf_red);
+        let parent = app.world_mut().spawn(Transform::IDENTITY).id();
+        let (root, children) = spawn_parts_car(
+            &mut app,
+            parent,
+            &[
+                (CAR_TRIM_MATERIAL, trim),
+                (CAR_GLASS_MATERIAL, glass),
+                (CAR_LIGHT_REAR_MATERIAL, rear),
+            ],
+        );
+        app.insert_resource(SetupRequest {
+            cars: vec![(root, VehicleKind::Sedan, 2)],
+        });
+        app.update();
+
+        assert_eq!(entity_material(&app, children[0]).base_color, gltf_red);
+        assert_eq!(entity_material(&app, children[1]).base_color, gltf_red);
+        let lights = app.world().entity(root).get::<CarLights>().expect("lights");
+        let bright = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&lights.rear.as_ref().expect("rear").parts[0].on)
+            .expect("rear on")
+            .clone();
+        // Near brake light averages about 1.26 in red after the lens texture; the untextured
+        // source must land near that, not at the textured factor (3.2).
+        assert!((1.2..=1.35).contains(&bright.emissive.red), "{:?}", bright.emissive);
+        assert_eq!(bright.emissive_texture, None);
+    }
+
+    #[test]
+    fn signal_on_is_a_plain_amber_light_for_textured_and_plain_sources() {
+        let mut app = test_app(None);
+        let lens = add_image(&mut app);
+        let textured_signal = textured_material(&mut app, &lens);
+        let plain_signal = add_material(&mut app, "ff8c1f");
+        let parent_a = app.world_mut().spawn(Transform::IDENTITY).id();
+        let parent_b = app.world_mut().spawn(Transform::from_xyz(5., 0., 0.)).id();
+        let (root_a, _) = spawn_parts_car(
+            &mut app,
+            parent_a,
+            &[(CAR_SIGNAL_L_MATERIAL, textured_signal)],
+        );
+        let (root_b, _) = spawn_parts_car(
+            &mut app,
+            parent_b,
+            &[(CAR_SIGNAL_L_MATERIAL, plain_signal)],
+        );
+        app.insert_resource(SetupRequest {
+            cars: vec![
+                (root_a, VehicleKind::Sedan, 2),
+                (root_b, VehicleKind::Sedan, 2),
+            ],
+        });
+        app.update();
+
+        for root in [root_a, root_b] {
+            let lights = app.world().entity(root).get::<CarLights>().expect("lights");
+            let on = app
+                .world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&lights.signal_l.as_ref().expect("left").parts[0].on)
+                .expect("signal on")
+                .clone();
+            assert_eq!(on.emissive_texture, None);
+            let e = on.emissive;
+            assert!((0.8..=2.0).contains(&e.red), "{e:?}");
+            let ratio = e.green / e.red;
+            assert!((0.4..=0.7).contains(&ratio), "amber needs G/R 0.4..0.7, got {ratio}");
+            assert!(e.blue < 0.1 * e.red);
+        }
+    }
+
+    #[test]
+    fn paint_is_shared_only_by_cars_with_the_same_source_material() {
+        let mut app = test_app(None);
+        let tex_near = add_image(&mut app);
+        let tex_far = add_image(&mut app);
+        let near_body = textured_material(&mut app, &tex_near);
+        let near_body_again = near_body.clone();
+        let far_body = textured_material(&mut app, &tex_far);
+        let parent_a = app.world_mut().spawn(Transform::IDENTITY).id();
+        let parent_b = app.world_mut().spawn(Transform::from_xyz(5., 0., 0.)).id();
+        let parent_c = app.world_mut().spawn(Transform::from_xyz(10., 0., 0.)).id();
+        let (root_a, parts_a) = spawn_parts_car(&mut app, parent_a, &[(CAR_PAINT_MATERIAL, near_body)]);
+        let (root_b, parts_b) = spawn_parts_car(&mut app, parent_b, &[(CAR_PAINT_MATERIAL, near_body_again)]);
+        let (root_c, parts_c) = spawn_parts_car(&mut app, parent_c, &[(CAR_PAINT_MATERIAL, far_body)]);
+        app.insert_resource(SetupRequest {
+            cars: vec![
+                (root_a, VehicleKind::Sedan, 2),
+                (root_b, VehicleKind::Sedan, 2),
+                (root_c, VehicleKind::Sedan, 2),
+            ],
+        });
+        app.update();
+
+        let near_a = entity_handle(&app, parts_a[0]);
+        assert_eq!(near_a, entity_handle(&app, parts_b[0]));
+        assert_ne!(near_a, entity_handle(&app, parts_c[0]));
+        // The far body keeps its own (untextured) material and still takes the paint colour.
+        assert_eq!(
+            entity_material(&app, parts_c[0]).base_color_texture,
+            Some(tex_far)
+        );
     }
 
     #[test]

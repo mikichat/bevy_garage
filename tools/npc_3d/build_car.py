@@ -62,6 +62,7 @@ WHEEL_CYL_SCALE = 1.05      # 바퀴 원통 반지름 배율 (이 안의 차체 
 FRONT_STEER_M = 0.12        # 앞바퀴 조향 30도를 위한 폭 양쪽 여유 (m)
 ROOF_NY = 0.7               # 지붕 면: 면 법선 y가 이보다 크고
 ROOF_HEIGHT_FRAC = 0.70     # 높이가 차 높이의 이 비율보다 위인 도색 삼각형의 UV를 고정한다 (0.75에서는 검은 띠 4개가 빠졌다)
+ROOF_TOL = 0.10             # 지붕에 고정한 텍셀의 밝기가 보닛·문 중앙값에서 이 비율을 넘으면 빌드를 실패시킨다
 SIGNAL_SIDE = {"car_signal_l": 1.0, "car_signal_r": -1.0}   # 방향지시등 재질의 쪽 (x 부호)
 WHEEL_OUT = 0.02            # 바퀴 바깥 면이 차체 벽보다 나오는 양 (m)
 PAINT_DEFAULT = (1.0, 1.0, 1.0)
@@ -499,6 +500,40 @@ def photo_px(view, P, photos, W, H):
     return rows, cols
 
 
+def pick_clean_uv(atlas, cand_uv, hood_uv, door_uv):
+    """최종 아틀라스에서 지붕에 쓸 도색 텍셀을 고른다. 후보는 옆 중간 높이 문 삼각형의 UV 상자 안 텍셀이다.
+    밝기가 보닛 중앙값과 문 중앙값에서 모두 ROOF_TOL 안인 텍셀 가운데 주변 9x9 밝기 편차가 가장 작은 것을 고른다.
+    반환: (u, v), 정보. 그런 텍셀이 없으면 SystemExit."""
+    S = atlas.shape[0]
+    lum = atlas.mean(axis=2)
+    m1 = ndi.uniform_filter(lum, 9)
+    m2 = ndi.uniform_filter(lum * lum, 9)
+    std = np.sqrt(np.maximum(m2 - m1 * m1, 0.0))
+
+    def texel(uv):
+        return (np.clip((uv[:, 0] * S).astype(np.int64), 0, S - 1),
+                np.clip((uv[:, 1] * S).astype(np.int64), 0, S - 1))
+    hc, hr = texel(hood_uv)
+    dc, dr = texel(door_uv)
+    ref_hood = float(np.median(lum[hr, hc]))
+    ref_door = float(np.median(lum[dr, dc]))
+    lo = max(ref_hood * (1 - ROOF_TOL), ref_door * (1 - ROOF_TOL))
+    hi = min(ref_hood * (1 + ROOF_TOL), ref_door * (1 + ROOF_TOL))
+    c0, r0 = dc.min(), dr.min()
+    c1, r1 = dc.max(), dr.max()
+    grid_c, grid_r = np.meshgrid(np.arange(c0, c1 + 1, 2), np.arange(r0, r1 + 1, 2))
+    cc, cr = grid_c.reshape(-1), grid_r.reshape(-1)
+    cl, cs = lum[cr, cc], std[cr, cc]
+    ok = (cl >= lo) & (cl <= hi)
+    info = {"hood_median": round(ref_hood, 4), "door_median": round(ref_door, 4), "band": [round(lo, 4), round(hi, 4)]}
+    if not ok.any():
+        raise SystemExit(f"지붕 텍셀 후보가 없다: 보닛 중앙값 {ref_hood:.3f}, 문 중앙값 {ref_door:.3f}, 허용 구간 {lo:.3f}~{hi:.3f}")
+    idx = np.nonzero(ok)[0]
+    j = idx[np.argmin(cs[idx] + 1e-3 * np.abs(cl[idx] - 0.5 * (lo + hi)))]
+    info.update({"texel": [int(cc[j]), int(cr[j])], "lum": round(float(cl[j]), 4), "std9": round(float(cs[j]), 4)})
+    return np.array([(cc[j] + 0.5) / S, (cr[j] + 0.5) / S]), info
+
+
 def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
     """차체 텍스처 한 장을 굽는다. 차체는 전부 도색이다 (재질 분류 없음). 덮개 밑 메우기는 build_car에서 한다."""
     S = ATLAS
@@ -745,6 +780,9 @@ def build_car(args, report):
     # 감김 방향: 삼각형 면 법선이 정점 법선 평균과 같은 쪽을 보게 한다 (중심 기준 판정은 지붕 모서리에서 뒤집혔다)
     flip = np.einsum("ij,ij->i", n_, (all_n[tri_view[:, 0]] + all_n[tri_view[:, 1]] + all_n[tri_view[:, 2]])) < 0
     tri_view[flip] = tri_view[flip][:, [0, 2, 1]]
+    # 원거리 모델의 바탕: 아치·덮개를 자르기 전의 닫힌 차체 껍데기 (정점 공유, 바깥쪽 감김). build_car_far.py가 읽는다
+    np.savez(os.path.join(args.work_dir, f"{args.kind}_shell.npz"), verts=all_v.astype(np.float64),
+             faces=tri_view.astype(np.int64))
     tri_mat = np.zeros(len(tri_view), dtype=np.int64)     # 모든 삼각형은 도색에서 시작한다. 재질은 아래 경계 분할로 정한다
     tri_pos = all_v[tri_view]
     tri_nrm = all_n[tri_view]
@@ -819,13 +857,18 @@ def build_car(args, report):
         (np.abs(tri_cy - 0.5 * H) < 0.05 * H) & (np.abs(tri_cz) < 0.25 * L)
     # 옆 벽의 윗모서리 (지붕 곡면으로 넘어가는 띠)도 옆 사진 윗부분을 받으므로 같이 고정한다
     roof = (tri_mat == MAT_PAINT) & ((tri_n_avg[:, 1] > ROOF_NY) | side_t) & (tri_cy > ROOF_HEIGHT_FRAC * H)
-    if mid_side.any() and roof.any():
-        clean_uv = np.median(tri_uvv[mid_side].reshape(-1, 2), axis=0)
-        tri_uvv[roof] = clean_uv
+    # 보닛: 앞쪽 위 도색 (지붕 UV 고정 텍셀의 밝기 기준)
+    hood = (tri_mat == MAT_PAINT) & (tri_n_avg[:, 1] > ROOF_NY) & (tri_cz > 0.25 * L) & (tri_cy < 0.8 * H)
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
     body_rows = np.zeros(atlas.shape[:2], dtype=bool)
     body_rows[: int(round(BODY_V * atlas.shape[0]))] = True
     atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind)
+    # 지붕 UV 고정: 최종 아틀라스(도색 정리 뒤)에서 옆 중간 높이 도색 텍셀 하나를 고른다 (정리 뒤에 골라야 밝기가 맞다)
+    if mid_side.any() and roof.any() and hood.any():
+        roof_uv, roof_info = pick_clean_uv(atlas, tri_uvv[mid_side].reshape(-1, 2),
+                                           tri_uvv[hood].reshape(-1, 2), tri_uvv[mid_side].reshape(-1, 2))
+        tri_uvv[roof] = roof_uv
+        report["roof_uv"] = roof_info
     dpos = np.concatenate([v[0] for v in decal_geo.values()]) if decal_geo else np.zeros((0, 3, 3))
     report["paint_visible_pct"] = car_decals.paint_ratio(regions, tri_pos, dpos)
     report["decal_check"] = car_decals.decal_summary(regions)
