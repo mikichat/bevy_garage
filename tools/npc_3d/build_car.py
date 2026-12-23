@@ -63,8 +63,9 @@ ARCH_SCALE = 1.08
 WHEEL_CYL_SCALE = 1.05      # 바퀴 원통 반지름 배율 (이 안의 차체 삼각형은 버린다)
 FRONT_STEER_M = 0.12        # 앞바퀴 조향 30도를 위한 폭 양쪽 여유 (m)
 ROOF_NY = 0.7               # 지붕 면: 면 법선 y가 이보다 크고
-ROOF_HEIGHT_FRAC = 0.70     # 높이가 차 높이의 이 비율보다 위인 도색 삼각형의 UV를 고정한다 (0.75에서는 검은 띠 4개가 빠졌다)
+ROOF_HEIGHT_FRAC = 0.70     # 높이가 차 높이의 이 비율보다 위인 도색 텍셀은 지붕 색으로 바꾼다 (0.75에서는 검은 띠 4개가 빠졌다)
 ROOF_TOL = 0.10             # 지붕에 고정한 텍셀의 밝기가 보닛·문 중앙값에서 이 비율을 넘으면 빌드를 실패시킨다
+ROOF_BLEND_M = 0.10         # 지붕 색으로 바꾸는 높이 경계는 텍셀 단위로 이 거리(m) 동안 부드럽게 섞는다
 SIGNAL_SIDE = {"car_signal_l": 1.0, "car_signal_r": -1.0}   # 방향지시등 재질의 쪽 (x 부호)
 WHEEL_OUT = 0.02            # 바퀴 바깥 면이 차체 벽보다 나오는 양 (m)
 PAINT_DEFAULT = (1.0, 1.0, 1.0)
@@ -305,17 +306,24 @@ def front_width(mask, W, H, kind):
     return ys, hs
 
 
-def side_profile(mask, amap, H, ground_px, top_px, hpx, wheel_cols, wheel_r_px):
-    """옆 실루엣의 top(z), bot(z) (m). z 오름차순."""
+def side_profile(mask, amap, H, ground_px, top_px, hpx, wheel_cols, wheel_r_px, rear_min_col_frac=0.0):
+    """옆 실루엣의 top(z), bot(z) (m). z 오름차순.
+    rear_min_col_frac > 0이면 뒤쪽 끝에서 세로 칸 높이가 최대의 이 비율보다 낮은 열은 지붕 윤곽에서 뺀다
+    (버스 뒤 끝의 둥근 바닥 모서리만 남은 열이 지붕을 뒤로 끌어내리지 않게)."""
     x0, y0, x1, y1 = bbox_of(mask)
     cols = np.arange(x0, x1 + 1)
     top_row = np.full(len(cols), np.nan)
     bot_row = np.full(len(cols), np.nan)
+    col_h = np.zeros(len(cols))
     for i, c in enumerate(cols):
         rows = np.where(mask[:, c])[0]
         if len(rows):
             top_row[i] = rows.min()
             bot_row[i] = rows.max()
+            col_h[i] = len(rows)
+    if rear_min_col_frac > 0:
+        rear = np.arange(len(cols)) > 0.85 * len(cols)
+        top_row[rear & (col_h < rear_min_col_frac * col_h.max())] = np.nan
     on_wheel = np.zeros(len(cols), dtype=bool)
     for wc in wheel_cols:
         on_wheel |= np.abs(cols - wc) < 1.15 * wheel_r_px
@@ -518,10 +526,10 @@ def paint_b_pillar_dark(rgb, pts_list):
 
 def side_zones_from_regions(path, kind, rgb_s, amap, ground, hpx, H):
     """옆 사진의 창·등·사이드미러 다각형을 차체 (z, y) 좌표 (m)로 바꾼다 (car_paint의 채움·선 구역). 뒤집힌 옆 사진 (side_front right)은 열을 뒤집는다.
-    반환에 차종의 채움 범위 (car_paint.FILL_BOX_M, 없으면 None)를 넣는다."""
-    fill_box = car_paint.FILL_BOX_M.get(kind)
+    반환에 차종의 채움 범위 목록 (car_paint.FILL_BOX_M, 없으면 빈 목록)을 넣는다."""
+    fill_boxes = car_paint.FILL_BOX_M.get(kind, [])
     if not os.path.exists(path):
-        return {"windows": {}, "lamps": [], "mirror": [], "fill_box": fill_box}
+        return {"windows": {}, "lamps": [], "mirror": [], "fill_boxes": fill_boxes}
     with open(path, encoding="utf-8") as fh:
         regs = json.load(fh).get(kind, {}).get("side", {}).get("regions", [])
     flip = KINDS[kind]["side_front"] == "right"
@@ -531,7 +539,7 @@ def side_zones_from_regions(path, kind, rgb_s, amap, ground, hpx, H):
         if flip:
             p = np.column_stack([wpx - 1 - p[:, 0], p[:, 1]])
         return np.column_stack([amap.z_of_col(p[:, 0]), (ground - p[:, 1]) / hpx * H])
-    zones = {"windows": {}, "lamps": [], "mirror": [], "fill_box": fill_box}
+    zones = {"windows": {}, "lamps": [], "mirror": [], "fill_boxes": fill_boxes}
     for r in regs:
         name = r["name"]
         if name in ("front_window", "rear_window", "quarter_window"):
@@ -646,6 +654,37 @@ def bake_atlas(grid, nrm, zs, L, W, H, photos, arch, erase):
     return np.clip(out, 0.0, 1.0)
 
 
+def blend_roof_band(atlas, grid, roof_rgb, y_ref, H, band_m=ROOF_BLEND_M):
+    """지붕 UV 고정을 삼각형이 아니라 픽셀(텍셀) 단위로 한다. 높이 y_ref 위의 차체·앞뒤 덮개 텍셀은
+    지붕 색 하나로 두고, y_ref 아래 band_m 구간은 텍셀의 3D 높이에 따라 원래 색에서 지붕 색으로 부드럽게 섞는다.
+    삼각형 중심 높이로 가르면 경계 삼각형이 번갈아 고정돼 세로 줄무늬가 생긴다 (승합차 옆면 창 뒤)."""
+    S = ATLAS
+    px, py = np.meshgrid(np.arange(S), np.arange(S))
+    u = (px + 0.5) / S
+    v = (py + 0.5) / S
+    nst = grid.shape[0]
+    out = atlas.copy()
+    roof = np.asarray(roof_rgb, dtype=np.float64)
+
+    def mix(mask, y):
+        w = np.clip((y - (y_ref - band_m)) / band_m, 0, 1)
+        w = w * w * (3 - 2 * w)
+        out[mask] = out[mask] * (1 - w[:, None]) + roof[None, :] * w[:, None]
+
+    body = v < BODY_V
+    fi = np.clip(u[body] * (nst - 1), 0, nst - 1 - 1e-6)
+    fj = np.clip(v[body] / BODY_V * LOOP, 0, LOOP - 1e-6)
+    i0 = np.floor(fi).astype(int); ti = fi - i0
+    j0 = np.floor(fj).astype(int); tj = fj - j0
+    y = (grid[i0, j0, 1] * (1 - ti) * (1 - tj) + grid[i0 + 1, j0, 1] * ti * (1 - tj)
+         + grid[i0, j0 + 1, 1] * (1 - ti) * tj + grid[i0 + 1, j0 + 1, 1] * ti * tj)
+    mix(body, y)
+    # 앞·뒤 덮개 (u < 0.5, v >= BODY_V)도 같은 높이 기준으로 섞는다. 자유 영역 패치 (u >= 0.5)는 건드리지 않는다
+    cap = (v >= BODY_V) & (u < 0.5)
+    mix(cap, H * (1 - (v[cap] - BODY_V) / (1 - BODY_V)))
+    return np.clip(out, 0.0, 1.0)
+
+
 PARTS = {
     # mirror: 도색 정리 (car_paint)가 사진 속 미러 자리를 채울 때 쓰는 (z, y) 표 값. 미러 모델은 car_mirrors가 사진 다각형에서 만든다.
     "sedan": {"mirror": (0.90, 1.05), "plate_y": 0.43},
@@ -691,7 +730,8 @@ def build_car(args, report):
                           "rear": [round(float(xr), 1), round(float(ground - r_px), 1), round(float(r_px), 1)],
                           "ground_px": ground}
 
-    zc, top_m, bot_m = side_profile(msk_s, amap, H, ground, y0, hpx, [xf, xr], r_px)
+    zc, top_m, bot_m = side_profile(msk_s, amap, H, ground, y0, hpx, [xf, xr], r_px,
+                                    rear_min_col_frac=0.55 if kind == "bus" else 0.0)
     yf, hf = front_width(msk_f, W, H, kind)
     wfun = lambda hh: np.interp(hh, yf, hf)
     wfun_r = None
@@ -921,7 +961,9 @@ def build_car(args, report):
     if mid_side.any() and roof.any() and hood.any():
         roof_uv, roof_info = pick_clean_uv(atlas, tri_uvv[mid_side].reshape(-1, 2),
                                            tri_uvv[hood].reshape(-1, 2), tri_uvv[mid_side].reshape(-1, 2))
-        tri_uvv[roof] = roof_uv
+        # 지붕 색은 텍셀 높이로 부드럽게 섞어 칠한다 (삼각형 UV 고정을 쓰지 않는다: 경계 삼각형 톱니 줄무늬 방지)
+        roof_rgb = atlas[int(roof_uv[1] * ATLAS), int(roof_uv[0] * ATLAS)]
+        atlas = blend_roof_band(atlas, grid, roof_rgb, ROOF_HEIGHT_FRAC * H, H)
         report["roof_uv"] = roof_info
     report["decal_cover_pct"] = car_decals.cover_check(regions, tri_pos)
     report["decal_check"] = car_decals.decal_summary(regions)

@@ -53,8 +53,16 @@ RULE_KINDS = ("sedan", "hatchback", "suv")   # 부품 규칙을 쓰는 차종 (�
 REAR_ZONE_M = 0.70           # 뒤 끝에서 이 거리 안 (뒤 사진 영역)은 고치기 전 상태 그대로 둔다
 MIRROR_PAD_M = 0.05          # 사이드미러 다각형 둘레를 이만큼 넓힌 구역은 부품 규칙을 끄고 주변 도색으로 채운다
 MIRROR_DISC_M = 0.25         # 앞 기둥 밑 모서리를 중심으로 이 반지름 안 (창·등 제외)도 주변 도색으로 채운다
-FILL_BOX_M = {"sedan": (0.4, 1.15, 0.85, 1.15)}   # 차종별 주변 도색 채움 범위 (z0, z1, y0, y1) m: 창·등 제외, 부품·선 보존 규칙을 끈다
+FILL_BOX_M = {   # 차종별 주변 도색 채움 범위 목록 (z0, z1, y0, y1) m: 창·등 제외, 부품·선 보존 규칙을 끈다
+    "sedan": [(0.4, 1.15, 0.85, 1.15),     # 앞 펜더 (미러 아래 검은 삼각형)
+              (1.76, 2.0, 0.26, 0.42)],    # 앞 범퍼 아래 모서리 (앞바퀴와 안개등 사이)
+    "hatchback": [(1.46, 1.68, 0.23, 0.46)],   # 앞 범퍼 아래 모서리 (앞바퀴와 안개등 사이)
+}
 STAIN_SAT = 0.35             # 승합차·버스·트럭: 채도 이하인 도색 텍셀의 색만 회색 (밝기 그대로)
+FLAT_BOX_M = {   # 부품 규칙 없는 차종: 이 (z, y) 범위 옆 도색을 둘레 도색 밝기 한 값으로 고르게 (앞 기둥 얼룩)
+    "van": [(2.10, 2.34, 0.90, 1.15)],
+    "truck": [(3.30, 3.60, 1.34, 1.68)],   # 미러 밑 검은 덩어리 자리와 회색 네모 자국
+}
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
 HOUGH_MIN_LEN = 36            # Hough 최소 직선 길이 (px)
@@ -331,6 +339,25 @@ def _cap_y(rows, size, height):
     return height * (1.0 - (v - BODY_V) / (1.0 - BODY_V))
 
 
+def _flatten_boxes(img, P, boxes, rows):
+    """FLAT_BOX_M 범위 옆 텍셀을 둘레 4 cm 도색의 밝기 중앙값 한 값 (회색)으로 바꾼다. img: (S, S, 3) sRGB, P: 텍셀 3D 위치."""
+    out = img.copy()
+    if not boxes:
+        return out
+    z, y, x = P[..., 2], P[..., 1], P[..., 0]
+    side = np.abs(x) >= 0.75 * float(np.abs(x).max())
+    side[rows:] = False
+    for z0, z1, y0, y1 in boxes:
+        inb = side & (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1)
+        ring = side & (z >= z0 - 0.04) & (z <= z1 + 0.04) & (y >= y0 - 0.04) & (y <= y1 + 0.04) & ~inb
+        if not inb.any() or not ring.any():
+            continue
+        band = out[:rows]   # 옆면 띠 (P와 같은 행 범위)
+        lum = band[ring] @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        band[inb] = float(np.median(lum))
+    return out
+
+
 def _stain_only(base, rows):
     """승합차·버스·트럭: 밝기는 그대로 두고 채도 STAIN_SAT 이하인 도색 텍셀의 색만 회색 (Y)으로 바꾼다.
     자유 영역과 채도 높은 등·반사판은 건드리지 않는다."""
@@ -379,9 +406,7 @@ def side_zone_masks(P, zones):
         fill |= side & (d2 <= MIRROR_DISC_M ** 2)
     for m in zones.get("mirror", []):
         fill |= inside(Polygon(m).buffer(MIRROR_PAD_M), side)
-    box = zones.get("fill_box")
-    if box is not None:
-        z0, z1, y0, y1 = box
+    for z0, z1, y0, y1 in zones.get("fill_boxes", []):
         fill |= side & (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1)
     fill &= ~skip
     return {"fill": fill, "skip": skip, "base": base}
@@ -398,7 +423,8 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
     rows = int(round(BODY_V * size))               # 1536
     before = car_decals.soften_dark(src, body_mask)   # 고치기 전 상태 (넓은 어두운 면만 올린 아틀라스)
     if kind not in RULE_KINDS:
-        return _stain_only(before, rows)
+        P0 = _side_positions(np.asarray(grid, dtype=np.float32), rows, size)
+        return _stain_only(_flatten_boxes(before, P0, FLAT_BOX_M.get(kind, []), rows), rows)
     g = np.asarray(grid, dtype=np.float32)
     ys_all = g[..., 1]
     h_est = float(ys_all.max())                     # 지붕 높이 (m)
