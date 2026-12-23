@@ -31,6 +31,7 @@ from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 from car_parts import (arch_liner_prim, arch_span, box_corners, carve_arches, closest_on_mesh,  # noqa: E402
                         ellipsoid_prim, mirror_parts, wheel_prims)
 import car_decals  # noqa: E402
+import car_mirrors  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
 # side_front: 옆 사진에서 앞쪽이 있는 쪽. 옆 사진 마스크는 load_side가 맡는다 (차종별 임계값 없음).
@@ -923,23 +924,22 @@ def build_car(args, report):
                 ring = np.stack([np.full(25, sx * (wall_w + 0.01)), yc + ARCH_SCALE * r * np.cos(ang),
                                  zc + ARCH_SCALE * r * np.sin(ang)], axis=1)
                 add_gap("arch_liner", ring)
-    # 사이드미러: 앞 유리 앞 열 뒤쪽 (앞문 앞 모서리), 차체 표면에 스냅
-    mz, my = pp["mirror"]
-    mrad = (0.05, 0.04, 0.075)
-    mir_poly = car_decals.load_mirrors(args.regions or REGION_FILE, kind).get("side")
-    if pp.get("mirror_fit") and mir_poly is not None:   # 옆 사진 mirror 다각형의 중심과 크기로 위치와 하우징 크기를 잡는다
-        if cfg["side_front"] == "right":
-            mir_poly = np.column_stack([rgb_s.shape[1] - 1 - mir_poly[:, 0], mir_poly[:, 1]])
-        zs_m = amap.z_of_col(mir_poly[:, 0])
-        ys_m = (ground - mir_poly[:, 1]) / hpx * H
-        mz, my = float(zs_m.mean()), float(ys_m.mean())
-        mrad = (mrad[0], 0.5 * float(np.ptp(ys_m)), 0.5 * float(np.ptp(zs_m)))
-    report["mirror_z_m"] = round(float(mz), 3)
-    for sx in (1.0, -1.0):
-        P, _ = snap((sx * (float(wfun(my)) + 0.25), my, mz))
-        prims, pts = mirror_parts(glb, sx, P, WHITE_UV, mat_paint, radii=mrad)
-        extra += prims
-        add_gap("mirror", pts)
+    # 사이드미러와 문 손잡이: car_regions.json의 mirror(정면·옆·후면)·handle 다각형으로 입체 부품을 만든다 (car_mirrors.py)
+    mir_prims, mir_info = car_mirrors.mirror_handle_prims(
+        glb, kind, cfg, args.regions or REGION_FILE,
+        {"amap": amap, "ground": ground, "hpx": hpx, "H": H, "L": L, "W": W, "side_w": rgb_s.shape[1],
+         "fcols": (fxl_, fxr_), "frows": tf["rows"], "fys": tf["ys"],
+         "rcols": tuple(tr["cols"]), "rrows": tr["rows"], "rys": tr["ys"],
+         "decal_layout": dlayout, "decal_size": (DW, DH)},
+        {"paint": mat_paint, "trim": mat_trim, "glass": glb_mats["car_glass"]},
+        body_tris, WHITE_UV, DARK_UV)
+    extra += mir_prims
+    if mir_info["mirror_pts"]:
+        add_gap("mirror", np.asarray(mir_info["mirror_pts"], dtype=np.float64))
+        report["mirror_z_m"] = round(float(mir_info["mirror_z_m"]), 3)
+    if mir_info["handle_pts"]:
+        add_gap("handle", np.asarray(mir_info["handle_pts"], dtype=np.float64))
+    report["mirror_handle"] = mir_info["report"]
     # 번호판 (글자 없는 흰 판): 다각형이 있으면 그 중심과 크기를 쓴다, 없으면 표 값이다
     def plate_box_of(pts, view):
         c, r = pts[:, 0], pts[:, 1]
