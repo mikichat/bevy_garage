@@ -24,10 +24,10 @@ pub const LIGHT_UPDATE_RANGE: f32 = 90.0;
 pub const SIGNAL_HALF_PERIOD: f32 = 0.35;
 
 /// Light glass tint (sRGB hex): the photo texture shows through, dimmed.
-const GLASS_COLOR: &str = "b4b4b4";
+const GLASS_COLOR: &str = "7f7f7f";
 const GLASS_ROUGHNESS: f32 = 0.4;
 const GLASS_METALLIC: f32 = 0.0;
-const GLASS_REFLECTANCE: f32 = 1.0;
+const GLASS_REFLECTANCE: f32 = 0.3;
 
 /// Near-white trim tint (sRGB hex): the photo texture shows through, plate stays bright.
 const TRIM_COLOR: &str = "f2f2f2";
@@ -83,12 +83,13 @@ impl LightVariant {
     }
 }
 
-/// Shared material handles created for car parts. Every car reuses the same handle
-/// per (source GLB material, state), so no material is cloned per car.
+/// Shared material handles created for car parts. Each source GLB material (keyed by its
+/// asset id) gets its own derived handle per kind of part and state, so cars of one GLB
+/// share handles while parts from different GLBs or atlases keep their own textures.
 #[derive(Resource, Default)]
 pub(crate) struct CarMaterialCache {
-    glass: Option<Handle<StandardMaterial>>,
-    trim: Option<Handle<StandardMaterial>>,
+    glass: HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>,
+    trim: HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>,
     variants: HashMap<(AssetId<StandardMaterial>, LightVariant), Handle<StandardMaterial>>,
 }
 
@@ -98,7 +99,7 @@ impl CarMaterialCache {
         materials: &mut Assets<StandardMaterial>,
         base: &Handle<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
-        if let Some(handle) = &self.glass {
+        if let Some(handle) = self.glass.get(&base.id()) {
             return handle.clone();
         }
         let mut material = materials.get(base).cloned().unwrap_or_default();
@@ -109,7 +110,7 @@ impl CarMaterialCache {
         material.emissive = LinearRgba::BLACK;
         material.emissive_texture = None;
         let handle = materials.add(material);
-        self.glass = Some(handle.clone());
+        self.glass.insert(base.id(), handle.clone());
         handle
     }
 
@@ -118,7 +119,7 @@ impl CarMaterialCache {
         materials: &mut Assets<StandardMaterial>,
         base: &Handle<StandardMaterial>,
     ) -> Handle<StandardMaterial> {
-        if let Some(handle) = &self.trim {
+        if let Some(handle) = self.trim.get(&base.id()) {
             return handle.clone();
         }
         let mut material = materials.get(base).cloned().unwrap_or_default();
@@ -129,7 +130,7 @@ impl CarMaterialCache {
         material.emissive = LinearRgba::BLACK;
         material.emissive_texture = None;
         let handle = materials.add(material);
-        self.trim = Some(handle.clone());
+        self.trim.insert(base.id(), handle.clone());
         handle
     }
 
@@ -148,8 +149,9 @@ impl CarMaterialCache {
         if variant == LightVariant::SignalOn {
             material.base_color = Srgba::hex(SIGNAL_ON_COLOR).expect("signal hex is valid").into();
         }
-        // The emissive factor must read directly as the state color, without a source map.
-        material.emissive_texture = None;
+        // The lens photo drives the emission: the factor scales the source texture, so a
+        // textured lens shows its pattern lit. Untextured sources stay a flat emissive colour.
+        material.emissive_texture = material.base_color_texture.clone();
         let handle = materials.add(material);
         self.variants.insert(key, handle.clone());
         handle
@@ -186,11 +188,17 @@ fn material_kind(entity_name: &str) -> Option<MaterialKind> {
     }
 }
 
+/// One mesh of a light channel with the off/on materials derived from its own source.
 #[derive(Clone, Debug)]
-struct LightChannel {
-    entities: Vec<Entity>,
+struct LightPart {
+    entity: Entity,
     off: Handle<StandardMaterial>,
     on: Handle<StandardMaterial>,
+}
+
+#[derive(Clone, Debug)]
+struct LightChannel {
+    parts: Vec<LightPart>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -439,87 +447,45 @@ pub(crate) fn apply_car_materials(
         }
     }
 
-    if let Some((_, base)) = glass_parts.first() {
+    for (entity, base) in &glass_parts {
         let handle = detail.glass(materials, base);
-        for &(entity, _) in &glass_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(handle.clone()));
-        }
+        commands.entity(*entity).insert(MeshMaterial3d(handle));
     }
 
-    if let Some((_, base)) = trim_parts.first() {
+    for (entity, base) in &trim_parts {
         let handle = detail.trim(materials, base);
-        for &(entity, _) in &trim_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(handle.clone()));
-        }
+        commands.entity(*entity).insert(MeshMaterial3d(handle));
     }
 
-    if let Some((_, base)) = front_parts.first() {
+    for (entity, base) in &front_parts {
         let handle = detail.variant(materials, base, LightVariant::FrontDim);
-        for &(entity, _) in &front_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(handle.clone()));
-        }
+        commands.entity(*entity).insert(MeshMaterial3d(handle));
     }
 
-    let rear = if let Some((_, base)) = rear_parts.first() {
-        let off = detail.variant(materials, base, LightVariant::RearDim);
-        let on = detail.variant(materials, base, LightVariant::RearBright);
-        for &(entity, _) in &rear_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(off.clone()));
-        }
-        Some(LightChannel {
-            entities: rear_parts.iter().map(|&(entity, _)| entity).collect(),
-            off,
-            on,
-        })
-    } else {
-        None
-    };
-    let signal_l = if let Some((_, base)) = signal_l_parts.first() {
-        let off = detail.variant(materials, base, LightVariant::SignalOff);
-        let on = detail.variant(materials, base, LightVariant::SignalOn);
-        for &(entity, _) in &signal_l_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(off.clone()));
-        }
-        Some(LightChannel {
-            entities: signal_l_parts
-                .iter()
-                .map(|&(entity, _)| entity)
-                .collect(),
-            off,
-            on,
-        })
-    } else {
-        None
-    };
-    let signal_r = if let Some((_, base)) = signal_r_parts.first() {
-        let off = detail.variant(materials, base, LightVariant::SignalOff);
-        let on = detail.variant(materials, base, LightVariant::SignalOn);
-        for &(entity, _) in &signal_r_parts {
-            commands
-                .entity(entity)
-                .insert(MeshMaterial3d(off.clone()));
-        }
-        Some(LightChannel {
-            entities: signal_r_parts
-                .iter()
-                .map(|&(entity, _)| entity)
-                .collect(),
-            off,
-            on,
-        })
-    } else {
-        None
-    };
+    let rear = light_channel(
+        &rear_parts,
+        LightVariant::RearDim,
+        LightVariant::RearBright,
+        detail,
+        materials,
+        commands,
+    );
+    let signal_l = light_channel(
+        &signal_l_parts,
+        LightVariant::SignalOff,
+        LightVariant::SignalOn,
+        detail,
+        materials,
+        commands,
+    );
+    let signal_r = light_channel(
+        &signal_r_parts,
+        LightVariant::SignalOff,
+        LightVariant::SignalOn,
+        detail,
+        materials,
+        commands,
+    );
 
     if rear.is_some() || signal_l.is_some() || signal_r.is_some() {
         commands.entity(root).insert(CarLights {
@@ -533,6 +499,37 @@ pub(crate) fn apply_car_materials(
             culled: false,
         });
     }
+}
+
+/// Builds one light channel. Every part starts in its `off` variant derived from its own
+/// source material, and keeps its own `on` variant for the blink or brake state.
+fn light_channel(
+    parts: &[(Entity, Handle<StandardMaterial>)],
+    off: LightVariant,
+    on: LightVariant,
+    detail: &mut CarMaterialCache,
+    materials: &mut Assets<StandardMaterial>,
+    commands: &mut Commands,
+) -> Option<LightChannel> {
+    if parts.is_empty() {
+        return None;
+    }
+    let parts = parts
+        .iter()
+        .map(|(entity, base)| {
+            let off_handle = detail.variant(materials, base, off);
+            let on_handle = detail.variant(materials, base, on);
+            commands
+                .entity(*entity)
+                .insert(MeshMaterial3d(off_handle.clone()));
+            LightPart {
+                entity: *entity,
+                off: off_handle,
+                on: on_handle,
+            }
+        })
+        .collect();
+    Some(LightChannel { parts })
 }
 
 /// Old paint path for a GLB whose materials carry no contract names: tints the
@@ -590,9 +587,9 @@ fn set_channel(
     on: bool,
     mesh_materials: &mut Query<&mut MeshMaterial3d<StandardMaterial>>,
 ) {
-    let target = if on { &channel.on } else { &channel.off };
-    for &entity in &channel.entities {
-        if let Ok(mut material) = mesh_materials.get_mut(entity) {
+    for part in &channel.parts {
+        let target = if on { &part.on } else { &part.off };
+        if let Ok(mut material) = mesh_materials.get_mut(part.entity) {
             if material.0 != *target {
                 material.0 = target.clone();
             }
@@ -774,6 +771,7 @@ mod tests {
                 DT,
             )))
             .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
             .init_resource::<CarPaintCache>()
             .add_systems(Startup, setup_system);
         if let Some(pos) = camera_pos {
@@ -885,9 +883,9 @@ mod tests {
         let left = lights.signal_l.as_ref().expect("left signal channel");
         let right = lights.signal_r.as_ref().expect("right signal channel");
         (
-            [rear.off.id(), rear.on.id()],
-            [left.off.id(), left.on.id()],
-            [right.off.id(), right.on.id()],
+            [rear.parts[0].off.id(), rear.parts[0].on.id()],
+            [left.parts[0].off.id(), left.parts[0].on.id()],
+            [right.parts[0].off.id(), right.parts[0].on.id()],
         )
     }
 
@@ -925,9 +923,9 @@ mod tests {
 
         let glass = entity_material(&app, parts_a[CAR_GLASS_MATERIAL]);
         assert!(glass.perceptual_roughness >= 0.35 && glass.perceptual_roughness <= 0.5);
-        assert!(glass.reflectance >= 0.8);
+        assert!((0.2..=0.6).contains(&glass.reflectance));
         let g = glass.base_color.to_linear();
-        assert!(g.red > 0.3 && g.green > 0.3 && g.blue > 0.3);
+        assert!(g.red > 0.15 && g.green > 0.15 && g.blue > 0.15);
 
         let trim = entity_material(&app, parts_a[CAR_TRIM_MATERIAL]);
         assert!(trim.perceptual_roughness >= 0.6 && trim.perceptual_roughness <= 0.8);
@@ -958,16 +956,16 @@ mod tests {
         let lights_a = app.world().entity(root_a).get::<CarLights>().expect("lights");
         let lights_b = app.world().entity(root_b).get::<CarLights>().expect("lights");
         assert_eq!(
-            lights_a.rear.as_ref().expect("rear").on,
-            lights_b.rear.as_ref().expect("rear").on
+            lights_a.rear.as_ref().expect("rear").parts[0].on,
+            lights_b.rear.as_ref().expect("rear").parts[0].on
         );
         assert_eq!(
-            lights_a.signal_l.as_ref().expect("left").on,
-            lights_b.signal_l.as_ref().expect("left").on
+            lights_a.signal_l.as_ref().expect("left").parts[0].on,
+            lights_b.signal_l.as_ref().expect("left").parts[0].on
         );
         assert_eq!(
-            lights_a.signal_r.as_ref().expect("right").on,
-            lights_b.signal_r.as_ref().expect("right").on
+            lights_a.signal_r.as_ref().expect("right").parts[0].on,
+            lights_b.signal_r.as_ref().expect("right").parts[0].on
         );
 
         let front = entity_material(&app, parts_a[CAR_LIGHT_FRONT_MATERIAL]);
@@ -978,15 +976,185 @@ mod tests {
         let bright = app
             .world()
             .resource::<Assets<StandardMaterial>>()
-            .get(&lights_a.rear.as_ref().expect("rear").on)
+            .get(&lights_a.rear.as_ref().expect("rear").parts[0].on)
             .expect("bright material");
         assert_eq!(bright.emissive, REAR_BRIGHT_EMISSIVE);
         let blink_on = app
             .world()
             .resource::<Assets<StandardMaterial>>()
-            .get(&lights_a.signal_l.as_ref().expect("left").on)
+            .get(&lights_a.signal_l.as_ref().expect("left").parts[0].on)
             .expect("blink material");
         assert_eq!(blink_on.emissive, SIGNAL_ON_EMISSIVE);
+    }
+
+    fn add_image(app: &mut App) -> Handle<Image> {
+        app.world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default())
+    }
+
+    /// Source material with its own base colour texture, like a textured GLB material.
+    fn textured_material(app: &mut App, texture: &Handle<Image>) -> Handle<StandardMaterial> {
+        app.world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color_texture: Some(texture.clone()),
+                ..default()
+            })
+    }
+
+    /// Car visual with one mesh child per `(material name, base handle)` pair, named the
+    /// way the glTF loader names primitives. Returns the root and the children in order.
+    fn spawn_parts_car(
+        app: &mut App,
+        parent: Entity,
+        parts: &[(&'static str, Handle<StandardMaterial>)],
+    ) -> (Entity, Vec<Entity>) {
+        let root = app
+            .world_mut()
+            .spawn((
+                Name::new("vehicle-visual"),
+                Transform::default(),
+                ChildOf(parent),
+            ))
+            .id();
+        let children = parts
+            .iter()
+            .map(|(material, base)| {
+                app.world_mut()
+                    .spawn((
+                        Name::new(format!("mesh.{material}")),
+                        MeshMaterial3d(base.clone()),
+                        Transform::default(),
+                        ChildOf(root),
+                    ))
+                    .id()
+            })
+            .collect();
+        (root, children)
+    }
+
+    #[test]
+    fn glass_and_trim_keep_the_texture_of_their_own_glb() {
+        let mut app = test_app(None);
+        let tex_a = add_image(&mut app);
+        let tex_b = add_image(&mut app);
+        let parts_a: Vec<_> = CONTRACT_MATERIALS
+            .iter()
+            .map(|&name| (name, textured_material(&mut app, &tex_a)))
+            .collect();
+        let parts_b: Vec<_> = CONTRACT_MATERIALS
+            .iter()
+            .map(|&name| (name, textured_material(&mut app, &tex_b)))
+            .collect();
+        let parent_a = app.world_mut().spawn(Transform::IDENTITY).id();
+        let parent_b = app.world_mut().spawn(Transform::from_xyz(5., 0., 0.)).id();
+        let (root_a, children_a) = spawn_parts_car(&mut app, parent_a, &parts_a);
+        let (root_b, children_b) = spawn_parts_car(&mut app, parent_b, &parts_b);
+        app.insert_resource(SetupRequest {
+            cars: vec![
+                (root_a, VehicleKind::Sedan, 2),
+                (root_b, VehicleKind::Sedan, 2),
+            ],
+        });
+        app.update();
+
+        for (children, texture) in [(&children_a, &tex_a), (&children_b, &tex_b)] {
+            for (&name, &child) in CONTRACT_MATERIALS.iter().zip(children) {
+                if name != CAR_GLASS_MATERIAL && name != CAR_TRIM_MATERIAL {
+                    continue;
+                }
+                assert_eq!(
+                    entity_material(&app, child).base_color_texture,
+                    Some(texture.clone()),
+                    "{name} must keep the texture of its own GLB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trim_atlases_of_one_glb_keep_their_own_textures() {
+        let mut app = test_app(None);
+        let atlas_0 = add_image(&mut app);
+        let atlas_1 = add_image(&mut app);
+        let base_0 = textured_material(&mut app, &atlas_0);
+        let base_1 = textured_material(&mut app, &atlas_1);
+        let parent = app.world_mut().spawn(Transform::IDENTITY).id();
+        let (root, children) = spawn_parts_car(
+            &mut app,
+            parent,
+            &[(CAR_TRIM_MATERIAL, base_0), (CAR_TRIM_MATERIAL, base_1)],
+        );
+        app.insert_resource(SetupRequest {
+            cars: vec![(root, VehicleKind::Sedan, 2)],
+        });
+        app.update();
+
+        assert_eq!(
+            entity_material(&app, children[0]).base_color_texture,
+            Some(atlas_0)
+        );
+        assert_eq!(
+            entity_material(&app, children[1]).base_color_texture,
+            Some(atlas_1)
+        );
+    }
+
+    #[test]
+    fn light_variants_emit_their_own_texture_and_untextured_lights_stay_flat() {
+        let mut app = test_app(None);
+        let lens = add_image(&mut app);
+        let rear_textured = textured_material(&mut app, &lens);
+        let signal_textured = textured_material(&mut app, &lens);
+        let rear_plain = add_material(&mut app, "ff0000");
+        let parent_a = app.world_mut().spawn(Transform::IDENTITY).id();
+        let parent_b = app.world_mut().spawn(Transform::from_xyz(5., 0., 0.)).id();
+        let (root_a, children_a) = spawn_parts_car(
+            &mut app,
+            parent_a,
+            &[
+                (CAR_LIGHT_REAR_MATERIAL, rear_textured),
+                (CAR_SIGNAL_L_MATERIAL, signal_textured),
+            ],
+        );
+        let (root_b, children_b) = spawn_parts_car(
+            &mut app,
+            parent_b,
+            &[(CAR_LIGHT_REAR_MATERIAL, rear_plain)],
+        );
+        app.insert_resource(SetupRequest {
+            cars: vec![
+                (root_a, VehicleKind::Sedan, 2),
+                (root_b, VehicleKind::Sedan, 2),
+            ],
+        });
+        app.update();
+
+        for &child in &children_a {
+            let off = entity_material(&app, child);
+            assert_eq!(off.emissive_texture, Some(lens.clone()));
+            assert_eq!(off.base_color_texture, Some(lens.clone()));
+        }
+        let lights = app.world().entity(root_a).get::<CarLights>().expect("lights");
+        let on_rear = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&lights.rear.as_ref().expect("rear").parts[0].on)
+            .expect("rear on material")
+            .clone();
+        assert_eq!(on_rear.emissive_texture, Some(lens.clone()));
+        assert_eq!(on_rear.emissive, REAR_BRIGHT_EMISSIVE);
+        let on_signal = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&lights.signal_l.as_ref().expect("left").parts[0].on)
+            .expect("signal on material")
+            .clone();
+        assert_eq!(on_signal.emissive_texture, Some(lens.clone()));
+
+        let plain = entity_material(&app, children_b[0]);
+        assert_eq!(plain.emissive_texture, None);
     }
 
     #[test]
