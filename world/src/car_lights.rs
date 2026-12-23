@@ -23,23 +23,25 @@ pub const LIGHT_UPDATE_RANGE: f32 = 90.0;
 /// Seconds one half of a turn-signal blink lasts (~1.4 Hz full cycle).
 pub const SIGNAL_HALF_PERIOD: f32 = 0.35;
 
-/// Dark, glossy glass tint (sRGB hex).
-const GLASS_COLOR: &str = "0b131b";
-const GLASS_ROUGHNESS: f32 = 0.05;
+/// Light glass tint (sRGB hex): the photo texture shows through, dimmed.
+const GLASS_COLOR: &str = "b4b4b4";
+const GLASS_ROUGHNESS: f32 = 0.4;
 const GLASS_METALLIC: f32 = 0.0;
 const GLASS_REFLECTANCE: f32 = 1.0;
 
-/// Matte black trim tint (sRGB hex).
-const TRIM_COLOR: &str = "15171a";
-const TRIM_ROUGHNESS: f32 = 0.92;
+/// Near-white trim tint (sRGB hex): the photo texture shows through, plate stays bright.
+const TRIM_COLOR: &str = "f2f2f2";
+const TRIM_ROUGHNESS: f32 = 0.7;
 const TRIM_METALLIC: f32 = 0.0;
 const TRIM_REFLECTANCE: f32 = 0.25;
 
 /// Emissive values (linear RGB, HDR; no light sources are added).
 const FRONT_EMISSIVE: LinearRgba = LinearRgba::rgb(0.35, 0.32, 0.26);
-const REAR_DIM_EMISSIVE: LinearRgba = LinearRgba::rgb(0.45, 0.025, 0.015);
+const REAR_DIM_EMISSIVE: LinearRgba = LinearRgba::rgb(0.12, 0.012, 0.008);
 const REAR_BRIGHT_EMISSIVE: LinearRgba = LinearRgba::rgb(3.2, 0.16, 0.08);
 const SIGNAL_ON_EMISSIVE: LinearRgba = LinearRgba::rgb(3.0, 1.15, 0.06);
+/// Lit turn-signal lens colour (sRGB hex). Off keeps the photo pattern of the lens.
+const SIGNAL_ON_COLOR: &str = "ff8c1f";
 const SIGNAL_OFF_EMISSIVE: LinearRgba = LinearRgba::BLACK;
 
 /// Physical player pedal thresholds.
@@ -143,6 +145,9 @@ impl CarMaterialCache {
         }
         let mut material = materials.get(base).cloned().unwrap_or_default();
         material.emissive = variant.emissive();
+        if variant == LightVariant::SignalOn {
+            material.base_color = Srgba::hex(SIGNAL_ON_COLOR).expect("signal hex is valid").into();
+        }
         // The emissive factor must read directly as the state color, without a source map.
         material.emissive_texture = None;
         let handle = materials.add(material);
@@ -919,16 +924,16 @@ mod tests {
         );
 
         let glass = entity_material(&app, parts_a[CAR_GLASS_MATERIAL]);
-        assert!(glass.perceptual_roughness <= 0.1);
+        assert!(glass.perceptual_roughness >= 0.35 && glass.perceptual_roughness <= 0.5);
         assert!(glass.reflectance >= 0.8);
         let g = glass.base_color.to_linear();
-        assert!(g.red < 0.05 && g.green < 0.05 && g.blue < 0.05);
+        assert!(g.red > 0.3 && g.green > 0.3 && g.blue > 0.3);
 
         let trim = entity_material(&app, parts_a[CAR_TRIM_MATERIAL]);
-        assert!(trim.perceptual_roughness >= 0.85);
+        assert!(trim.perceptual_roughness >= 0.6 && trim.perceptual_roughness <= 0.8);
         assert!(trim.metallic <= 0.1);
         let t = trim.base_color.to_linear();
-        assert!(t.red < 0.05 && t.green < 0.05 && t.blue < 0.05);
+        assert!(t.red > 0.8 && t.green > 0.8 && t.blue > 0.8);
 
         assert_eq!(
             entity_handle(&app, parts_a[WHEEL_MATERIAL]),
