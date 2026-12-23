@@ -109,13 +109,13 @@ impl NpcModelAssets {
     }
 }
 
-/// Gait input and knee state for one person model. `swing` is -1..1, and positive
-/// swings the left leg forward (+Z), as `assets/npc/README.md` defines. `pedestrian.rs`
-/// uses the opposite sign, so `sync_person_gait` negates the walker's swing before it is
-/// written here.
+/// Gait state for one person model. The current swing is -1..1, and positive swings
+/// the left leg forward (+Z), as `assets/npc/README.md` defines. `pedestrian.rs` uses
+/// the opposite sign, so `sync_person_gait` negates the walker's swing before it is
+/// written here. Call `advance` each frame instead of writing the swing directly.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct PersonGait {
-    pub swing: f32,
+    swing: f32,
     /// Last non-zero swing rate (normalized swing per second). It is kept across frames
     /// that repeat the same swing, so packet holds do not drop the knees.
     rate: f32,
@@ -233,7 +233,7 @@ impl PersonGait {
     /// Writes a new target swing and advances both knees one frame. Repeating the same
     /// swing keeps the last rate so packet gaps do not flicker; the rest pose (swing 0
     /// with no change) releases the rate and settles the knees to the old rest pose.
-    fn advance(&mut self, swing: f32, dt: f32) {
+    pub fn advance(&mut self, swing: f32, dt: f32) {
         let swing = swing.clamp(-1., 1.);
         let delta = swing - self.swing;
         if dt <= 0. {
