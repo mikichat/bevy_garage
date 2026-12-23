@@ -29,8 +29,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 from car_parts import (arch_liner_prim, arch_span, box_corners, carve_arches, closest_on_mesh,  # noqa: E402
-                        ellipsoid_prim, mirror_parts, wheel_prims)
+                        ellipsoid_prim, mirror_parts)
 import car_decals  # noqa: E402
+import car_wheels  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
 # side_front: 옆 사진에서 앞쪽이 있는 쪽. 옆 사진 마스크는 load_side가 맡는다 (차종별 임계값 없음).
@@ -880,16 +881,6 @@ def build_car(args, report):
     Image.fromarray((dimg * 255 + 0.5).astype(np.uint8), "RGB").save(dbuf_d, format="JPEG", quality=92, subsampling=0)
     decal_jpeg = dbuf_d.getvalue()
 
-    # 바퀴 원판: 앞축 사진 자리에서 자른다 (반지름은 표 값 비율)
-    half = WHEEL_HALF * r_px
-    gx = np.linspace(-half, half, WHEEL_TEX)
-    GX, GY = np.meshgrid(gx, gx)
-    disc = np.clip(sample_channels(rgb_s_n, (ground - r_px) + GY, xf + GX), 0, 1)
-    disc[-12:, -12:] = 0.0
-    dbuf = io.BytesIO()
-    Image.fromarray((disc * 255 + 0.5).astype(np.uint8), "RGB").save(dbuf, format="JPEG", quality=92)
-    disc_jpeg = dbuf.getvalue()
-
     glb = GlbBuilder()
     samp = glb.add_sampler(wrap_s=33071, wrap_t=33071)
     body_tex = glb.add_texture(glb.add_image(atlas_jpeg, "image/jpeg", name="car_albedo"), samp)
@@ -917,7 +908,10 @@ def build_car(args, report):
     }
     mat_paint = glb_mats["car_paint"]
     mat_trim = body_material("car_trim", one, 0.7, 0.0)     # 부품 (번호판·손잡이·아치 라이너)은 차체 아틀라스를 쓴다
-    wheel_tex = glb.add_texture(glb.add_image(disc_jpeg, "image/jpeg", name="wheel_albedo"), samp)
+    # 바퀴 텍스처·재질: car_wheels가 차종별 512 아틀라스(고무 트레드·옆면, 금속 살·허브, 브레이크)를 만든다.
+    # 트레드 무늬가 둘레로 이어지도록 repeat 샘플러를 쓴다.
+    wheel_samp = glb.add_sampler(wrap_s=10497, wrap_t=10497)
+    wheel_tex = glb.add_texture(glb.add_image(car_wheels.wheel_texture_jpeg(kind), "image/jpeg", name="wheel_albedo"), wheel_samp)
     wheel_mat = glb.add_material({
         "name": "wheel",
         "pbrMetallicRoughness": {"baseColorTexture": {"index": wheel_tex},
@@ -1032,7 +1026,7 @@ def build_car(args, report):
     body_mesh = glb.add_mesh(body_prims + extra, "car_body_mesh")
     body_node = glb.add_node({"name": "car_body", "mesh": body_mesh})
 
-    wprims = wheel_prims(glb, cfg["radius"], cfg["width"], wheel_mat)
+    wprims = car_wheels.wheel_prims(glb, cfg["radius"], cfg["width"], wheel_mat, kind)
     mesh_l = glb.add_mesh([wprims["L"]], "wheel_L_mesh")
     mesh_r = glb.add_mesh([wprims["R"]], "wheel_R_mesh")
 
