@@ -261,7 +261,7 @@ fn setup_scene(
     });
 }
 
-/// Sets `PersonGait` on real people and leg angles on capsule walkers, from one clock.
+/// Advances `PersonGait` on real people and sets leg angles on capsule walkers, from one clock.
 fn walk_people(
     time: Res<Time>,
     mut real: Query<(Entity, &mut PersonGait)>,
@@ -269,8 +269,9 @@ fn walk_people(
     mut legs: Query<&mut Transform>,
 ) {
     let t = time.elapsed_secs();
+    let dt = time.delta_secs();
     for (entity, mut gait) in &mut real {
-        gait.swing = walk_value(t, entity.to_bits() as f32);
+        gait.advance(walk_value(t, entity.to_bits() as f32), dt);
     }
     for walker in &capsules {
         let swing = walk_value(t, walker.seed) * CAPSULE_SWING;

@@ -48,9 +48,12 @@ GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 +
 DEPTH_LIM_M = 0.08    # 이웃·부위 기준보다 이만큼 안쪽으로 꺼진 덮개 깊이 점은 고친다
 DIST_LIM_M = 0.03    # 덮개 꼭짓점은 원래 차체 표면에서 이보다 멀면 안 된다 (고정 취소 또는 삼각형 버림)
 NO_LONG_CHECK = {"windshield", "rear_window", "plate"}   # 기울어진 유리·번호판 면은 긴 변 삼각형 제거에서 뺀다
-SIDE_LAMP_SKIP = {("van", "headlight"), ("suv", "headlight"), ("suv", "taillight"), ("bus", "taillight"), ("bus", "headlight")}   # 정면·후면 덮개가 이미 덮는 옆 등화: 옆 덮개를 투사하지 않고 차체 도색으로 둔다
+SIDE_LAMP_SKIP = {("van", "headlight"), ("suv", "headlight"), ("suv", "taillight"), ("bus", "taillight"), ("bus", "headlight"), ("sedan", "headlight"), ("hatchback", "headlight"), ("suv", "bumper_intake")}   # 정면·후면 덮개가 이미 덮는 옆 등화·앞 범퍼 흡기: 옆 덮개를 투사하지 않고 차체 도색으로 둔다
 LONG_EDGE_M = 0.6   # 이보다 긴 변을 가진 덮개 삼각형은 버린다 (등화 안쪽 삼각형은 0.5 m 안팎, 본넷으로 늘어난 것은 0.6 m 넘음)
 ROW_COS = float(np.cos(np.radians(75.0)))   # 행 자르기: 법선이 투영 축과 이보다 작게 cos 하면 (75도 넘게 기운) 그 행은 불합격
+LAMP_CORE_KINDS = ("sedan", "hatchback")   # 앞 등 상자 대비를 위해 헤드라이트 중심 원색을 남기는 차종
+LAMP_CORE_PX = 22      # 헤드라이트 다각형을 이만큼 깎은 중심만 원색으로 남긴다 (px)
+FRONT_LAMPS = []       # load_decals가 채운다: 마지막 차종의 정면 헤드라이트 다각형 (paint_fill용)
 STEEP_COS = float(np.cos(np.radians(80.0)))   # 투영 축과 이보다 작게 cos 하면 80도 넘게 기운 면
 EDGE_FILL_PX = 8       # 덮개 다각형 밖 이 픽셀은 안쪽 색으로 채운다
 SPACING_SCALE = 1.0      # 덮개 격자 배율 (build_car --spacing-scale로 바꾼다)
@@ -67,6 +70,7 @@ def load_decals(path, kind):
     if kind not in data:
         return [], {}
     decals, plates = [], {}
+    FRONT_LAMPS.clear()
     for view in VIEW_ORDER:
         spec = data[kind].get(view)
         if spec is None:
@@ -82,9 +86,12 @@ def load_decals(path, kind):
                 continue
             if r["material"] not in DECAL_MATS:
                 raise ValueError(f"덮개 재질이 아니다: {r['material']} ({kind} {view} {name})")
-            decals.append({"view": view, "mat": r["material"], "pts": pts, "name": name,
-                           "row_cut": view == "rear" and name == "rear_window",
-                           "skip": view == "side" and (kind, name) in SIDE_LAMP_SKIP})
+            dec = {"view": view, "mat": r["material"], "pts": pts, "name": name,
+                   "row_cut": view == "rear" and name == "rear_window",
+                   "skip": view == "side" and (kind, name) in SIDE_LAMP_SKIP}
+            decals.append(dec)
+            if kind in LAMP_CORE_KINDS and view == "front" and name.startswith("headlight"):
+                FRONT_LAMPS.append(pts)
     return decals, plates
 
 
@@ -882,7 +889,15 @@ def paint_fill(rgb, polys, px=8):
     m = ndi.binary_dilation(m, structure=_disk(px))
     if not m.any():
         return rgb
-    return _at(rgb, _nearest_ind(m))
+    out = _at(rgb, _nearest_ind(m))
+    # 정면 헤드라이트: 다각형을 LAMP_CORE_PX만큼 깎은 중심은 원래 사진 픽셀을 남긴다.
+    # 상자 전체가 흰 도색으로 채워지면 stylize의 상자 명암 펴기에서 2~98 분위수 폭이 좁아져
+    # 흰 도색이 어둡게 변하고, 그 얼룩이 덮개 밖 차체 도색으로 보인다. 어두운 렌즈 중심을 남겨 폭을 지킨다.
+    for pts in FRONT_LAMPS:
+        if any(p is pts or (len(p) == len(pts) and np.array_equal(p, pts)) for p in polys):
+            core = ndi.binary_erosion(_poly_mask(pts, rgb.shape[:2]), structure=_disk(LAMP_CORE_PX))
+            out[core] = rgb[core]
+    return out
 
 
 def soften_dark(atlas, body_mask, frac=0.75, radius=6):
