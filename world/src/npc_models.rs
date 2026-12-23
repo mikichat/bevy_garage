@@ -413,15 +413,14 @@ pub(crate) fn sync_person_gait(
 /// Spawn choices for one car. `on_car_ready` reads it once the scene is instanced.
 #[derive(Component, Clone, Copy, Debug)]
 struct CarSpec {
-    kind: VehicleKind,
     paint: usize,
     with_wheels: bool,
 }
 
-/// Body material per (vehicle kind, paint index). Each kind has its own texture, so a
-/// paint is shared within a kind only. Cars with the same kind and paint batch together.
+/// Body material per (source material asset, paint index). Each source GLB has its own
+/// texture, so a paint is shared only by cars whose body comes from the same source material.
 #[derive(Resource, Default)]
-pub struct CarPaintCache(pub(crate) HashMap<(VehicleKind, usize), Handle<StandardMaterial>>);
+pub struct CarPaintCache(pub(crate) HashMap<(AssetId<StandardMaterial>, usize), Handle<StandardMaterial>>);
 
 /// Spawns a real car body under `parent`, with the same arguments and ground contract as
 /// `spawn_vehicle_visual`. The visual root sits `ground_offset` below `parent` (the
@@ -442,7 +441,6 @@ pub fn spawn_car_model(
             Name::new("vehicle-visual"),
             WorldAssetRoot(models.car_scene(kind)),
             CarSpec {
-                kind,
                 paint,
                 with_wheels,
             },
@@ -478,7 +476,6 @@ fn on_car_ready(
 
     crate::car_lights::apply_car_materials(
         ready.entity,
-        spec.kind,
         spec.paint,
         &children,
         &names,
@@ -566,7 +563,6 @@ pub fn attach_car_far(
             Name::new("vehicle-visual-far"),
             WorldAssetRoot(models.car_far_scene(kind)),
             CarSpec {
-                kind,
                 paint: car_paint_index(kind, color_index),
                 with_wheels: true,
             },
