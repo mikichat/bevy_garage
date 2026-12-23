@@ -29,7 +29,7 @@ from scipy.sparse.csgraph import dijkstra
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
-from person_fit import fit_proportions, fit_depth, head_silhouette, smooth_head, fill_crotch_holes, fill_crotch_apex, fill_small_holes, relax_long_edges, long_edge_count, drop_slivers, drop_islands, drop_foot_outliers  # noqa: E402
+from person_fit import fit_proportions, fit_depth, head_silhouette, smooth_head, fill_crotch_holes, fill_crotch_apex, fill_small_holes, fill_open_boundaries, relax_long_edges, long_edge_count, drop_slivers, drop_islands, drop_foot_outliers  # noqa: E402
 
 JOINT_ORDER = [
     "pelvis", "spine", "head",
@@ -363,13 +363,63 @@ def assign_planar_charts(vA, nrmA, faces, height, tex_size):
     return orig, uv, f_new
 
 
-def load_cutout(path):
+def find_leg_gap_background(mask, rgb, bbox):
+    """다리 사이에 배경이 그대로 채워진 픽셀을 찾는다.
+
+    refine_cutout의 구멍 메우기(binary_fill_holes)가 다리 사이 배경(밝은 회색)을 몸 안으로 만든다.
+    그 픽셀이 텍스처에 구워지면 다리 안쪽과 절단면에 흰 줄·흰 테두리가 된다.
+    조건: 밝고 채도 낮은 픽셀이 몸통 중심선 근처에서 아래쪽(엉덩이 아래)에 세로로 길고 좁게 이어진 영역.
+    """
+    h, w = mask.shape
+    x0, y0, x1, y1 = bbox
+    Hp = max(y1 - y0, 1); Wb = max(x1 - x0, 1); cx = 0.5 * (x0 + x1)
+    sat = (rgb.max(-1) - rgb.min(-1)) * 255.0
+    lum = rgb.mean(-1) * 255.0
+    bgl = mask & (sat < 22.0) & (lum > 150.0)
+    lab, nl = ndi.label(bgl)
+    gap = np.zeros((h, w), dtype=bool)
+    for c in range(1, nl + 1):
+        m = lab == c
+        if int(m.sum()) < 12:
+            continue
+        yy, xx = np.where(m)
+        ww = int(xx.max() - xx.min() + 1); hh = int(yy.max() - yy.min() + 1)
+        yfc = (float(yy.mean()) - y0) / Hp
+        if (0.45 < yfc < 0.98 and abs(0.5 * (xx.min() + xx.max()) - cx) < 0.12 * Wb
+                and ww < 0.20 * Wb and hh > 2 * ww):
+            gap |= m
+    return gap
+
+
+def load_cutout(path, rim_px=4.0):
+    """컷아웃을 읽고 텍스처 투영용으로 가장자리를 정리한다.
+
+    - 다리 사이 배경 픽셀은 알파에서 뺀다 (투영 시 안쪽 옷 색으로 채워진다).
+    - 실루엣 가장자리 rim_px 안쪽 띠의 RGB는 더 안쪽 픽셀 색으로 바꾼다.
+      사진 경계에 섞인 배경색(흰 테두리)이 옷 가장자리에 구워지지 않게 한다.
+      bbox와 알파 모양은 그대로 두어 모델-사진 대응이 바뀌지 않는다.
+    """
     im = Image.open(path).convert("RGBA")
     a = np.asarray(im).astype(np.float32) / 255.0
-    rgb = a[..., :3]; alpha = a[..., 3]
-    ys, xs = np.where(alpha > 0.5)
+    rgb = a[..., :3].copy(); alpha = a[..., 3].copy()
+    mask0 = alpha > 0.5
+    ys, xs = np.where(mask0)
     bbox = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
-    return {"rgb": rgb, "alpha": alpha, "bbox": bbox, "size": im.size, "path": path}
+    gap = find_leg_gap_background(mask0, rgb, bbox)
+    mask = mask0 & ~gap
+    stats = {"gap_px": int(gap.sum())}
+    if rim_px > 0 and mask.any():
+        dist_in = ndi.distance_transform_edt(mask)
+        core = dist_in > rim_px
+        if not core.any():
+            core = mask
+        idx = ndi.distance_transform_edt(~core, return_distances=False, return_indices=True)
+        rgb_in = rgb[idx[0], idx[1]]
+        rim = mask & ~core
+        rgb = np.where(rim[..., None], rgb_in, rgb)
+        stats["rim_px_replaced"] = int(rim.sum())
+    alpha = np.where(mask, alpha, 0.0).astype(np.float32)
+    return {"rgb": rgb, "alpha": alpha, "bbox": bbox, "size": im.size, "path": path, "stats": stats}
 
 
 def bilinear_sample(img, alpha, col, row):
@@ -385,7 +435,7 @@ def bilinear_sample(img, alpha, col, row):
     return rgb, al
 
 
-def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
+def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend="z"):
     """uv(정점별, 차트 분리됨)로 텍셀별 3D 위치/노멀을 래스터라이즈해 사진을 투영한다."""
     pos_buf = np.zeros((size, size, 3), dtype=np.float32)
     nrm_buf = np.zeros((size, size, 3), dtype=np.float32)
@@ -442,10 +492,22 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
     # 옆면(nz~0)일수록 앞/뒤를 50:50으로 섞는다. (앞면=1, 뒷면=0)
     wf = smoothstep(-0.42, 0.42, nz)
     head = np.zeros(cov.shape)
+    cz_head = 0.0
     if neck_y is not None:
         # 머리는 앞 사진을 우선한다. 뒤 사진의 머리카락이 볼·턱 옆면에 섞여 어두운 얼룩이 되는 것을 막는다.
+        # 앞/뒤 선택은 면 노멀(nz)이 아니라 머리 중심에서의 z 위치로 한다.
+        # 노멀은 저해상도 삼각형마다 튀어서 옆머리에 삼각형 톱니가 생겼다. 위치 기반은 연속이라 매끈하다.
         head = smoothstep(neck_y - 0.05, neck_y, P[..., 1])
-        wf_head = smoothstep(-0.75, -0.15, nz)
+        top_a = float(vA[:, 1].max())
+        yc_a = 0.5 * (top_a + neck_y)
+        ry_a = 0.5 * (top_a - neck_y)
+        hb = np.abs(vA[:, 1] - yc_a) < 0.3 * ry_a
+        cz_head = float(np.median(vA[hb, 2])) if hb.any() else 0.0
+        if head_blend == "base":
+            # 이전 방식: 노멀 기준 앞/뒤 선택. 얼굴 3/4이 나빠지는 사람만 쓴다.
+            wf_head = smoothstep(-0.75, -0.15, nz)
+        else:
+            wf_head = smoothstep(cz_head - 0.045, cz_head + 0.045, P[..., 2])
         wf = wf * (1 - head) + wf_head * head
     # 사진 가장자리의 반투명 픽셀은 배경 회색이 섞여 흰 줄이 되므로 알파 0.9 이상만 쓴다
     vf = (fa > 0.9).astype(np.float64)
@@ -458,8 +520,11 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
     # 사진이 닿지 않는 텍셀(실루엣 밖, 차트 여백)은 가장 가까운 유효 텍셀의 옷 색으로 채운다.
     col = col_valid
     if (~valid).any() and valid.any():
-        # 사진이 닿지 않는 텍셀(귀 바깥, 어깨 바깥)은 가까운 유효 텍셀의 가우시안 평균으로 채운다.
-        # 텍스처 공간의 가장 가까운 텍셀 색을 그대로 쓰면 밝은 줄무늬가 생기므로 넓은 평균을 쓴다.
+        # 사진이 닿지 않는 텍셀(실루엣 바로 밖, 차트 여백)을 채운다.
+        # 경계에 가까운 곳은 가장 가까운 유효 텍셀 색을 그대로 이어 붙인다(edge extend).
+        # 가우시안 평균은 밝은 피부·하이라이트를 섞어 실루엣 바깥을 밝게 만들어 흰 테두리로 보였다.
+        # 사진이 닿지 않는 텍셀(차트 여백 등)은 가까운 유효 텍셀의 가우시안 평균으로 채운다.
+        # (가장 가까운 색 복사나 inpaint는 줄무늬가 생겨 소매에 가로 줄이 그어졌다)
         w = valid.astype(np.float64)
         wc = col_valid * w[..., None]
         fill = np.zeros_like(col_valid)
@@ -485,14 +550,28 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
     # 앞을 보는 텍셀은 앞 사진 색을 그대로 쓴다 (음영 완화·밝기 보정 제외)
     front_only = valid & (wf > 0.98) & (vf > 0.5)
     col = np.where(front_only[..., None], frgb, col)
-    # 머리 옆면(법선이 옆을 향함)은 사진 가장자리가 늘어져 줄무늬로 번지므로 넓은 평균색으로 바꾼다
-    side = smoothstep(0.55, 0.15, np.abs(nz)) * head * valid
-    if side.any():
-        sig = size / 24.0
-        wv = valid.astype(np.float64)
-        blur = ndi.gaussian_filter(col * wv[..., None], sigma=(sig, sig, 0)) / np.maximum(
-            ndi.gaussian_filter(wv, sig), 1e-6)[..., None]
-        col = col * (1 - side[..., None]) + blur * side[..., None]
+    if head_blend == "base":
+        # 이전 방식: 옆면(노멀이 옆)을 넓은 가우시안 평균색으로 흐린다.
+        side = smoothstep(0.55, 0.15, np.abs(nz)) * head * valid
+        if side.any():
+            sig = size / 24.0
+            wv = valid.astype(np.float64)
+            blur = ndi.gaussian_filter(col * wv[..., None], sigma=(sig, sig, 0)) / np.maximum(
+                ndi.gaussian_filter(wv, sig), 1e-6)[..., None]
+            col = col * (1 - side[..., None]) + blur * side[..., None]
+    # 머리 옆·뒤(얼굴 평면보다 z가 작은 부분)는 앞/뒤 사진의 실루엣 열이 늘어져 톱니처럼 번진다.
+    # 얼굴 앞면(z가 큰 쪽)은 사진을 그대로 두고, 옆·뒤 머리카락만 머리카락 색들의 넓은 평균으로 바꾼다.
+    if neck_y is not None and head_blend != "base":
+        side_hair = head * smoothstep(cz_head + 0.065, cz_head + 0.015, P[..., 2]) * valid
+        if side_hair.any():
+            sig = size / 20.0
+            sw = side_hair.astype(np.float64)
+            den = ndi.gaussian_filter(sw, sig)
+            num = ndi.gaussian_filter(col * sw[..., None], sigma=(sig, sig, 0))
+            hair = num / np.maximum(den, 1e-6)[..., None]
+            fallback = (col * valid[..., None]).sum((0, 1)) / max(float(valid.sum()), 1.0)
+            hair = np.where((den > 1e-4)[..., None], hair, fallback)
+            col = col * (1 - side_hair[..., None]) + hair * side_hair[..., None]
     col = np.clip(col, 0, 1).astype(np.float32)
     bad_sample = cov & (~valid)
     return col, {"front_weight_mean": float(wf[cov].mean()), "covered_ratio": float(cov.mean()),
@@ -603,6 +682,9 @@ def main():
     ap.add_argument("--crotch-max-loop", type=int, default=40, help="사타구니·골반 높이에서 메울 열린 경계 루프의 최대 정점 수")
     ap.add_argument("--sh-blend-lo", type=float, default=-0.04)
     ap.add_argument("--sh-blend-hi", type=float, default=0.07)
+    ap.add_argument("--rim-px", type=float, default=4.0, help="컷아웃 가장자리에서 안쪽 색으로 바꿀 띠 두께 (px)")
+    ap.add_argument("--close-open", type=int, default=1, help="다리 분리로 생긴 열린 절단면을 막는다")
+    ap.add_argument("--head-blend", choices=["z", "base"], default="z", help="머리 색 혼합 방식 (z: 머리 중심 위치 기준, base: 이전 노멀 기준 + 옆면 흐림, 얼굴 회귀가 있는 사람용)")
     args = ap.parse_args()
     os.makedirs(args.work_dir, exist_ok=True)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
@@ -618,9 +700,10 @@ def main():
     f = np.asarray(big.faces).astype(np.int64)
     report["normalize"] = norm_info
 
-    front = load_cutout(args.front)
-    back = load_cutout(args.back)
+    front = load_cutout(args.front, rim_px=args.rim_px)
+    back = load_cutout(args.back, rim_px=args.rim_px)
     report["front_bbox"] = front["bbox"]; report["back_bbox"] = back["bbox"]
+    report["cutout_clean"] = {"front": front.get("stats"), "back": back.get("stats")}
 
     # 사진 실루엣에 맞춰 어깨·허리·골반 폭을 맞추고, 몸통 두께가 얇으면 z를 늘린다
     v_norm, fit_info = fit_proportions(v_norm, f, args.front)
@@ -650,6 +733,10 @@ def main():
         f_s, leg_stats["slivers_removed"] = drop_slivers(v_s, f_s, args.min_edge)
         f_s, leg_stats["islands_removed"] = drop_islands(v_s, f_s, args.min_faces)
         f_s, leg_stats["foot_outliers_removed"] = drop_foot_outliers(v_s, f_s, 0.10 * meta["hip_y"] / 0.93 + 0.02)
+        # 인접 면의 방향을 먼저 맞춘다 (뒤집힌 면은 열린 경계 판정을 깨고 바깥에서 검게 보인다)
+        fw = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
+        trimesh.repair.fix_winding(fw)
+        f_s = np.asarray(fw.faces, dtype=np.int64)
         n_before = len(v_s)
         v_s, f_s, n_fill = fill_crotch_holes(v_s, f_s, meta["hip_y"], meta["hip_y"] - 0.10, max_n=args.crotch_max_loop)
         leg_stats["crotch_loops_filled"] = n_fill
@@ -660,7 +747,15 @@ def main():
         if len(v_s) > n_before:
             # 추가된 중심점은 몸통 쪽(0)으로 표시한다
             side_hint = np.concatenate([side_hint, np.zeros(len(v_s) - n_before, dtype=side_hint.dtype)])
-        # 인접 면의 방향을 맞춘다 (뒤집힌 면은 바깥에서 잘려 검은 삼각형이 된다)
+        n_open = 0
+        if args.close_open:
+            n_open = len(v_s)
+            v_s, f_s, open_info = fill_open_boundaries(v_s, f_s)
+            leg_stats["open_boundaries"] = open_info
+            if len(v_s) > n_open:
+                # 부채꼴 중심점은 다리 쪽 부호로 표시한다
+                side_hint = np.concatenate([side_hint, np.where(v_s[n_open:, 0] >= 0, 1, -1).astype(side_hint.dtype)])
+        # 새로 막은 면 방향을 다시 정리
         fw = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
         trimesh.repair.fix_winding(fw)
         f_s = np.asarray(fw.faces, dtype=np.int64)
@@ -674,7 +769,7 @@ def main():
         orig, uv, f_split = assign_planar_charts(v_s, nrm_s, faces, args.height, tex_size)
         vA_split = v_s[orig]; nrmA_split = nrm_s[orig]
         col, tinfo = bake_texture(vA_split, nrmA_split, uv, f_split, front, back, tex_size,
-                                  neck_y=meta["neck_y"])
+                                  neck_y=meta["neck_y"], head_blend=args.head_blend)
         jpeg, tw, th = encode_jpeg(col, jpeg_quality, tex_path)
         # 가중치 & 팔 내리기
         jidx, jw = compute_weights(v_s, faces, J_A, arms_A, meta, side_hint=side_hint,
