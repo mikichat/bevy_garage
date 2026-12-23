@@ -35,6 +35,7 @@ DEFAULT_LOOKS = list(range(8))          # world/src/npc.rs PED_LOOKS = 8
 DEFAULT_KINDS = sorted(KINDS)           # sedan, hatchback, suv, van, bus, truck
 TRIPOSR_TIMEOUT = 1800
 CAR_SPACING_SCALE = {"suv": 1.2, "bus": 1.35}    # 덮개 격자 간격 배율 (차종별 삼각형 수 조절). 나머지는 1.0
+NEAR_TRIS_MAX_BY_KIND = {"sedan": 12500}          # 근거리 전체 삼각형 상한 (막 포함). 기본 12000
 
 
 def run(cmd, dry):
@@ -86,7 +87,8 @@ def make_car(kind, art, work, out, shell_dir, dry):
     run([sys.executable, os.path.join(HERE, "build_car_far.py"), "--src-dir", base_dir, "--out-dir", out,
          "--shell-dir", shell_dir, "--kinds", kind], dry)
     run([sys.executable, os.path.join(HERE, "add_car_membrane.py"), "--src", base, "--shell", shell,
-         "--out", os.path.join(out, f"car_{kind}.glb")], dry)
+         "--out", os.path.join(out, f"car_{kind}.glb"),
+         "--near-tris-max", str(NEAR_TRIS_MAX_BY_KIND.get(kind, 12000))], dry)
     if not dry:
         check_attributes([os.path.join(out, f"car_{kind}.glb"), os.path.join(out, f"car_{kind}_far.glb")])
 

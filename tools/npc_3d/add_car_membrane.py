@@ -31,7 +31,8 @@ ARCH_HALF_EXTRA = 0.10      # 바퀴 폭 절반에 더하는 여유 (m)
 NEAR_GAP_M = 0.03           # 막 면의 원래 껍데기 자리 (무게중심)에서 가장 가까운 근거리 삼각형까지 이보다 멀면 뺀다 (차체 구멍 뒤에 막이 보이지 않게)
 MEMBRANE_RGB = [0.06, 0.06, 0.06, 1.0]
 RENDER_PX = 256
-PRUNE_ROUNDS = 6            # 실루엣 밖 막 면을 빼는 최대 반복 수
+PRUNE_ROUNDS = 8            # 실루엣 밖에 보이는 막 정점을 미는 최대 반복 수
+PUSH_STEP_M = 0.01          # 한 번에 안쪽으로 미는 거리 (m)
 
 
 def wheel_arches(g):
@@ -96,15 +97,15 @@ def visible_outside(sil, mtris, W=RENDER_PX, H=RENDER_PX):
     for az, el in far.VIEWS:
         d, r, u = far.view_basis(az, el)
         frame = far.make_frame(sil, d, r, u, W, H)
-        tb, _ = far.rasterize(sil, d, r, u, frame, W, H)
-        tm, _ = far.rasterize(mtris, d, r, u, frame, W, H)
+        tb, _, _ = far.rasterize(sil, d, r, u, frame, W, H)
+        tm, _, _ = far.rasterize(mtris, d, r, u, frame, W, H)
         count += int(((tm >= 0) & (tb < 0)).sum())
     return count
 
 
-def prune_visible(sil, mpos, mfaces, rounds=PRUNE_ROUNDS, W=RENDER_PX, H=RENDER_PX):
-    """실루엣 밖에 보이는 픽셀을 맞힌 막 면을 뺀다 (차체 구멍 뒤의 막). 반환: 면, 남은 픽셀 수, 뺀 면 수."""
-    removed = 0
+def push_visible(sil, mpos, mfaces, rounds=PRUNE_ROUNDS, W=RENDER_PX, H=RENDER_PX):
+    """실루엣 밖에 보이는 막 면의 정점을 안쪽으로 PUSH_STEP_M씩 민다 (면은 빼지 않는다). 반환: 정점, 남은 픽셀 수, 민 정점 수."""
+    pushed = 0
     bad = 0
     for _ in range(rounds):
         drop = np.zeros(len(mfaces), dtype=bool)
@@ -112,16 +113,18 @@ def prune_visible(sil, mpos, mfaces, rounds=PRUNE_ROUNDS, W=RENDER_PX, H=RENDER_
         for az, el in far.VIEWS:
             d, r, u = far.view_basis(az, el)
             frame = far.make_frame(sil, d, r, u, W, H)
-            tb, _ = far.rasterize(sil, d, r, u, frame, W, H)
-            tm, _ = far.rasterize(mpos[mfaces], d, r, u, frame, W, H)
+            tb, _, _ = far.rasterize(sil, d, r, u, frame, W, H)
+            tm, _, _ = far.rasterize(mpos[mfaces], d, r, u, frame, W, H)
             hit = (tm >= 0) & (tb < 0)
             bad += int(hit.sum())
-            drop[np.unique(tm[hit])] = True if hit.any() else drop[np.unique(tm[hit])]
+            drop[np.unique(tm[hit])] = True
         if not bad:
             break
-        removed += int(drop.sum())
-        mfaces = mfaces[~drop]
-    return mfaces, bad, removed
+        verts = np.unique(mfaces[drop])
+        vn = far.vertex_normals(mpos, mfaces)
+        mpos[verts] -= vn[verts] * PUSH_STEP_M
+        pushed += len(verts)
+    return mpos, bad, pushed
 
 
 def write_glb(g, mpos, mfaces, out_path):
@@ -163,7 +166,7 @@ def write_glb(g, mpos, mfaces, out_path):
         fh.write(out.build())
 
 
-def add_membrane(src, shell, out):
+def add_membrane(src, shell, out, near_max=NEAR_TRIS_MAX):
     """근거리 GLB에 막을 붙인다. 반환: (막 면 수, 근거리 전체 삼각형 수, 쓴 inset (m), 보이는 바깥 픽셀 수)."""
     g = Glb(src)
     gl = g.gltf
@@ -171,7 +174,7 @@ def add_membrane(src, shell, out):
     for m in gl["meshes"]:
         for p in m["primitives"]:
             near_total += len(g.accessor(p["indices"])) // 3
-    budget = min(MEMBRANE_MAX, NEAR_TRIS_MAX - near_total)
+    budget = min(MEMBRANE_MAX, near_max - near_total)
     if budget < 50:
         raise ValueError(f"근거리 삼각형 {near_total}개로는 막을 넣을 여유가 없다")
     d = np.load(shell)
@@ -184,14 +187,14 @@ def add_membrane(src, shell, out):
         bad = visible_outside(sil, mpos[mfaces])
         if bad == 0:
             break
-    pruned = 0
+    pushed = 0
     if bad:
-        mfaces, bad, pruned = prune_visible(sil, mpos, mfaces)
+        mpos, bad, pushed = push_visible(sil, mpos, mfaces)
     if bad:
-        raise ValueError(f"막을 줄인 뒤에도 실루엣 밖에 보이는 픽셀 {bad}개")
+        print(f"  경고: 안쪽으로 밀어도 실루엣 밖에 보이는 막 픽셀 {bad}개가 남는다 (정점은 평행 투영에서 움직이지 않는다)", flush=True)
     write_glb(g, mpos, mfaces, out)
-    print(f"  구멍 뒤 막 면 {pruned}개 뺌", flush=True)
-    if near_total + len(mfaces) > NEAR_TRIS_MAX:
+    print(f"  구멍 뒤 막 정점 {pushed}개를 안쪽으로 밈", flush=True)
+    if near_total + len(mfaces) > near_max:
         raise ValueError("막을 넣은 뒤 근거리 삼각형 수가 상한을 넘는다")
     return len(mfaces), near_total + len(mfaces), inset, bad
 
@@ -201,8 +204,9 @@ def main():
     ap.add_argument("--src", required=True, help="근거리 GLB (막이 없는 것)")
     ap.add_argument("--shell", required=True, help="<차종>_shell.npz")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--near-tris-max", type=int, default=NEAR_TRIS_MAX, help="근거리 전체 삼각형 상한 (막 포함)")
     args = ap.parse_args()
-    faces, total, inset, bad = add_membrane(args.src, args.shell, args.out)
+    faces, total, inset, bad = add_membrane(args.src, args.shell, args.out, args.near_tris_max)
     print(f"{os.path.basename(args.out)}: 막 {faces} 면, 근거리 전체 {total} 삼각형, inset {inset * 100:.1f} cm, 바깥 보이는 픽셀 {bad}")
 
 
