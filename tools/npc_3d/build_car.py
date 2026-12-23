@@ -31,6 +31,7 @@ from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 from car_parts import (arch_liner_prim, arch_span, box_corners, carve_arches, closest_on_mesh,  # noqa: E402
                         ellipsoid_prim, mirror_parts, wheel_prims)
 import car_decals  # noqa: E402
+import car_paint  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
 # side_front: 옆 사진에서 앞쪽이 있는 쪽. 옆 사진 마스크는 load_side가 맡는다 (차종별 임계값 없음).
@@ -824,7 +825,7 @@ def build_car(args, report):
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
     body_rows = np.zeros(atlas.shape[:2], dtype=bool)
     body_rows[: int(round(BODY_V * atlas.shape[0]))] = True
-    atlas = car_decals.soften_dark(atlas, body_rows)
+    atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind)
     dpos = np.concatenate([v[0] for v in decal_geo.values()]) if decal_geo else np.zeros((0, 3, 3))
     report["paint_visible_pct"] = car_decals.paint_ratio(regions, tri_pos, dpos)
     report["decal_check"] = car_decals.decal_summary(regions)

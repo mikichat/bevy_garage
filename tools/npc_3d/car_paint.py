@@ -1,0 +1,285 @@
+# 차체 도색 아틀라스를 정리한다: 사진 조명·그림자를 지운 밝은 무채색 바탕에 가는 이음선만 뽑아 또렷하게 다시 입히고, 맨 아래와 바퀴 아치 둘레만 부드럽게 어둡게 한다
+"""도색 아틀라스 정리 (car_paint.clean_paint_atlas).
+
+bake_atlas가 만든 아틀라스는 옆·앞·뒤 사진의 색을 그대로 담고 있어 조명과 그림자가 면마다 다르고,
+유리·등화·거울·그림자에서 묻은 픽셀이 얼룩과 찢긴 모양으로 남는다. 이 함수는 차체 도색 영역만 다시 만든다.
+
+  1. 바탕: 밝은 무채색 한 값(BASE)으로 채운다 (게임이 baseColorFactor로 여러 색을 곱한다).
+  2. 선: 원본 아틀라스에서 가는 어두운 선만 검은 모자 검출(회색 닫기 - 원본)로 뽑는다.
+     Hough 직선 조각을 씨앗으로 삼아, 그 방향으로 검은 모자 능선을 추적해 실제 곡선을 따라가는
+     이어진 선을 얻고 일정한 진하기로 다시 입힌다. 순백 채움(유리 다각형 채움) 경계, 어두운
+     구멍(바퀴 자리) 가장자리, 색 있는 픽셀은 선에서 뺀다.
+  3. 맨 아래와 바퀴 아치 둘레: 그리드(UV -> 3D)로 구한 위치로 부드럽게 어두워지고,
+     그 구역 안에서는 선을 그리지 않는다.
+  4. 자유 영역 (행 >= 0.75 x 2048, 열 >= 0.5 x 2048: 번호판·거울·손잡이 패치)은 건드리지 않는다.
+
+아틀라스 UV 배치 (build_car.py와 같다):
+  - 행 0..1535 (v < 0.75): 차체 옆면 띠. u는 차 길이 방향(z 앞->뒤), v는 단면 고리 둘레.
+    그리드 grid (nst, LOOP+1, 3)를 bake_atlas와 같은 쌍선형 보간으로 펴면 텍셀의 3D 점이 나온다.
+  - 행 1536..2047, 열 0..511: 앞 덮개, 열 512..1023: 뒤 덮개.
+  - 행 1536..2047, 열 1024..2047: 자유 영역 (그대로 둔다).
+"""
+import cv2
+import numpy as np
+from scipy import ndimage as ndi
+
+BASE = np.array([0.88, 0.88, 0.88], dtype=np.float32)   # 밝은 무채색 (sRGB 약 224)
+BODY_V = 0.75                 # 행 0..1535 = 옆면 띠 (build_car.BODY_V)
+LOOP = 24                     # 단면 고리 점 수 (build_car.LOOP)
+CAP_COLS = 1024               # 앞·뒤 덮개 열 수 (u < 0.5)
+ARCH_SCALE = 1.08             # 바퀴 아치 원 배율 (build_car.ARCH_SCALE)
+BOTTOM_FRAC = 0.13            # 맨 아래 부드러운 어둡게 띠 (높이 비율)
+BOTTOM_DARK = 0.42            # 맨 아래에서 어두워지는 양 (1 - 0.42 = 0.58 배)
+ARCH_FADE = 0.55              # 아치 반지름 바깥으로 부드럽게 풀리는 폭 (반지름 배)
+ARCH_DARK = 0.34              # 아치 안쪽 밝기 배율
+LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
+HOUGH_THRESH = 28             # Hough 투표 임계값
+HOUGH_MIN_LEN = 36            # Hough 최소 직선 길이 (px)
+HOUGH_MAX_GAP = 16            # Hough 끊김 허용 (px)
+MIN_LINE_LEN = 80             # 다시 그릴 선의 최소 길이 (px)
+TRACE_WIDTH = 12              # 능선 추적 탐색 반폭 (px)
+TRACE_EXT = 110               # 씨앗 직선 양 끝으로 더 추적할 거리 (px)
+TRACE_PENALTY = 0.05          # 추적 경로 꺾임 벌점
+TRACE_SUPPORT = 0.035         # 선으로 볼 검은 모자 응답
+LINE_DRAW_SCALE = 2           # 안티앨리스를 위한 그리기 배율
+SIDE_MIRROR_ROW = 1408        # 오른쪽(+X) 옆면 행 r <-> 왼쪽(-X) 옆면 행 1408 - r (S_LEVELS 대응)
+# 사진에서 윤곽이 흐릿해 자동 추출로 이어지지 않는 주유구는 위치를 읽어 둥근 사각형으로 다시 그린다.
+# (x 중심, y 중심, 폭, 높이, 회전도). +X 옆면 기준 픽셀이고 -X 옆면에는 행을 뒤집어 그린다.
+FUEL_FLAPS = {
+    "sedan": (1730.0, 424.0, 76.0, 46.0, 0.0),
+    "suv": (1714.0, 456.0, 54.0, 30.0, -10.0),
+}
+
+
+def _disk(r):
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    return (xx * xx + yy * yy) <= r * r
+
+
+def _smoothstep(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _line_evidence(region, suppress=None):
+    """사진 색 영역 (h, w, 3)에서 가는 어두운 선 응답(검은 모자)과 씨앗 마스크를 돌려준다.
+    suppress: True인 칸은 선 후보에서 뺀다 (바퀴 아치 둘레, 맨 아래 띠)."""
+    lum = (region @ np.array([0.299, 0.587, 0.114], dtype=np.float32)).astype(np.float32)
+    chroma = region.max(axis=2) - region.min(axis=2)
+    bh = np.clip(ndi.grey_closing(lum, footprint=_disk(6)) - lum, 0.0, 1.0)
+    med = ndi.median_filter(lum, size=11)
+    fill = ndi.binary_dilation(lum > 0.985, structure=_disk(4))     # 순백 채움 경계 제외
+    dark = ndi.binary_dilation(lum < 0.32, structure=_disk(8))      # 어두운 유리·구멍 가장자리 제외
+    m1 = ndi.uniform_filter(lum, size=17)
+    sd = np.sqrt(np.maximum(ndi.uniform_filter(lum * lum, size=17) - m1 * m1, 0.0))
+    valid = (med > 0.42) & (chroma < 0.07) & ~fill & ~dark & (sd < 0.125)
+    if suppress is not None:
+        valid &= ~suppress
+    ev = np.where(valid, np.clip(bh - 0.03, 0.0, None), 0.0).astype(np.float32)
+    strong = (bh > 0.075) & valid
+    lab, _ = ndi.label(strong)
+    area = np.bincount(lab.ravel())
+    strong &= area[lab] >= 12
+    return ev, strong
+
+
+def _hough_segments(strong):
+    m = (strong.astype(np.uint8)) * 255
+    lines = cv2.HoughLinesP(m, rho=1, theta=np.pi / 360, threshold=HOUGH_THRESH,
+                            minLineLength=HOUGH_MIN_LEN, maxLineGap=HOUGH_MAX_GAP)
+    if lines is None:
+        return []
+    return [tuple(float(v) for v in l[0]) for l in lines]
+
+
+def _trace_line(ev, seg):
+    """Hough 직선 조각을 씨앗으로 검은 모자 능선을 따라간다 (동적 계획법). 실제 선이 있는 구간만 남기고
+    끊긴 곳은 벌점으로 부드럽게 이어 계속 따라간다. 반환: (k, 2) 픽셀 점 목록 또는 None."""
+    x1, y1, x2, y2 = seg
+    dx, dy = x2 - x1, y2 - y1
+    h, w = ev.shape
+    if abs(dx) >= abs(dy):
+        p1, q1, p2, q2 = x1, y1, x2, y2
+        pmax = w - 1; qmax = h - 1; p_axis = 0
+    else:
+        p1, q1, p2, q2 = y1, x1, y2, x2
+        pmax = h - 1; qmax = w - 1; p_axis = 1
+    if p2 < p1:
+        p1, q1, p2, q2 = p2, q2, p1, q1
+    if p2 - p1 < 1e-6:
+        return None
+    W = TRACE_WIDTH
+    slope = (q2 - q1) / (p2 - p1)
+    lo = int(np.floor(max(0.0, p1 - TRACE_EXT)))
+    hi = int(np.ceil(min(float(pmax), p2 + TRACE_EXT)))
+    ps = np.arange(lo, hi + 1)
+    qpred = q1 + slope * (ps - p1)
+    offs = np.arange(-W, W + 1)
+    qs = np.rint(qpred[:, None] + offs[None, :]).astype(int)
+    ok = (qs >= 0) & (qs <= qmax)
+    qc = np.clip(qs, 0, qmax)
+    if p_axis == 0:
+        vals = ev[qc, ps[:, None]]
+    else:
+        vals = ev[ps[:, None], qc]
+    vals = np.where(ok, vals, 0.0)
+    n, m = vals.shape
+    dp = np.full((n, m), -1e9, dtype=np.float64)
+    back = np.zeros((n, m), dtype=np.int16)
+    dp[0] = -vals[0]
+    for i in range(1, n):
+        best = dp[i - 1].copy()
+        bsrc = np.arange(m, dtype=np.int16)
+        for j in range(1, m):
+            v = best[j - 1] + TRACE_PENALTY
+            if v < best[j]:
+                best[j] = v; bsrc[j] = bsrc[j - 1]
+        for j in range(m - 2, -1, -1):
+            v = best[j + 1] + TRACE_PENALTY
+            if v < best[j]:
+                best[j] = v; bsrc[j] = bsrc[j + 1]
+        dp[i] = best - vals[i]
+        back[i] = bsrc
+    idx = int(np.argmin(dp[-1]))
+    path = np.zeros(n, dtype=np.int32)
+    for i in range(n - 1, -1, -1):
+        path[i] = idx
+        idx = back[i, idx]
+    qpath = qpred + (path - W)
+    qint = np.clip(np.rint(qpath).astype(int), 0, qmax)
+    sup = np.zeros(n, dtype=bool)
+    for dq in (-2, -1, 0, 1, 2):
+        qq = np.clip(qint + dq, 0, qmax)
+        sup |= (ev[qq, ps] if p_axis == 0 else ev[ps, qq]) > TRACE_SUPPORT
+    nz = np.nonzero(sup)[0]
+    if len(nz) == 0:
+        return None
+    a, b = nz[0], nz[-1] + 1
+    if b - a < MIN_LINE_LEN:
+        return None
+    a = max(0, a - 2); b = min(n, b + 2)
+    qq = ndi.gaussian_filter1d(qpath[a:b].astype(np.float64), 2.0, mode="nearest")
+    pp = ps[a:b].astype(np.float64)
+    if p_axis == 0:
+        return np.stack([pp, qq], axis=1)
+    return np.stack([qq, pp], axis=1)
+
+
+def seam_alpha(region, suppress=None):
+    """영역에서 뽑은 이음선을 이어진 능선으로 다시 그려 0..1 안티앨리즈 알파 지도를 돌려준다."""
+    ev, strong = _line_evidence(region, suppress)
+    h, w = region.shape[:2]
+    canvas = np.zeros((h * LINE_DRAW_SCALE, w * LINE_DRAW_SCALE), dtype=np.uint8)
+    for seg in _hough_segments(strong):
+        if np.hypot(seg[2] - seg[0], seg[3] - seg[1]) < HOUGH_MIN_LEN * 0.8:
+            continue
+        path = _trace_line(ev, seg)
+        if path is None:
+            continue
+        pts = np.round(path * LINE_DRAW_SCALE).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(canvas, [pts], False, 255, thickness=3, lineType=cv2.LINE_AA)
+    return cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+
+
+def _rounded_rect_points(cx, cy, w, h, angle_deg, radius_frac=0.32, per_corner=10):
+    """모서리가 둥근 사각형 둘레 점 (k, 2)."""
+    r = min(w, h) * radius_frac
+    hx, hy = w / 2.0 - r, h / 2.0 - r
+    pts = []
+    corners = [(hx, hy, 0.0), (-hx, hy, 90.0), (-hx, -hy, 180.0), (hx, -hy, 270.0)]
+    for ox, oy, a0 in corners:
+        for k in range(per_corner + 1):
+            a = np.radians(a0 + 90.0 * k / per_corner)
+            pts.append((ox + r * np.cos(a), oy + r * np.sin(a)))
+    pts = np.asarray(pts, dtype=np.float64)
+    a = np.radians(angle_deg)
+    R = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    pts = pts @ R.T
+    pts[:, 0] += cx
+    pts[:, 1] += cy
+    return pts
+
+
+def _shape_alpha(h, w, polylines, scale=LINE_DRAW_SCALE):
+    """폴리라인 목록을 안티앨리즈 선으로 그려 0..1 알파 지도를 돌려준다."""
+    canvas = np.zeros((h * scale, w * scale), dtype=np.uint8)
+    for pts in polylines:
+        p = np.round(np.asarray(pts, dtype=np.float64) * scale).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(canvas, [p], False, 255, thickness=3, lineType=cv2.LINE_AA)
+    return cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+
+
+def _side_positions(grid, rows, size):
+    """옆면 띠 텍셀 (rows, size)의 3D 점. bake_atlas와 같은 UV -> 그리드 쌍선형 보간이다."""
+    nst = grid.shape[0]
+    loop = grid.shape[1] - 1
+    px, py = np.meshgrid(np.arange(size, dtype=np.float32), np.arange(rows, dtype=np.float32))
+    u = (px + 0.5) / size
+    v = (py + 0.5) / size
+    fi = np.clip(u * (nst - 1), 0, nst - 1 - 1e-6)
+    fj = np.clip(v / BODY_V * loop, 0, loop - 1e-6)
+    i0 = np.floor(fi).astype(np.int32); ti = (fi - i0)[..., None]
+    j0 = np.floor(fj).astype(np.int32); tj = (fj - j0)[..., None]
+    g = np.asarray(grid, dtype=np.float32)
+    return (g[i0, j0] * (1 - ti) * (1 - tj) + g[i0 + 1, j0] * ti * (1 - tj)
+            + g[i0, j0 + 1] * (1 - ti) * tj + g[i0 + 1, j0 + 1] * ti * tj)
+
+
+def _cap_y(rows, size, height):
+    """앞·뒤 덮개 행의 모델 y (m). 덮개는 v >= BODY_V~1을 y = H..0으로 선형 대응한다."""
+    r = np.arange(rows, dtype=np.float32) + 0.5
+    v = r / size
+    return height * (1.0 - (v - BODY_V) / (1.0 - BODY_V))
+
+
+def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None):
+    """도색 아틀라스를 정리한 새 배열을 돌려준다 (입력 atlas는 바꾸지 않는다).
+    atlas: (S, S, 3) 0..1 float (sRGB 인코딩 그대로), body_mask: True인 행 (v < BODY_V),
+    grid: 차체 단면 그리드 (nst, LOOP+1, 3) m, arch: [(z, y, r), ...] 바퀴 아치 중심과 바퀴 반지름 (m),
+    kind: 차종 이름 (주유구처럼 따로 그리는 디테일 표를 고를 때만 쓴다. 없어도 된다)."""
+    src = np.asarray(atlas, dtype=np.float32)
+    size = src.shape[0]
+    rows = int(round(BODY_V * size))               # 1536
+    g = np.asarray(grid, dtype=np.float32)
+    ys_all = g[..., 1]
+    h_est = float(ys_all.max())                     # 지붕 높이 (m)
+    y_min = float(ys_all.min())
+
+    out = src.copy()
+    # ---- 1. 옆면 띠: 바탕 + 맨 아래/아치 부드러운 어둡게 ----
+    P = _side_positions(g, rows, size)              # (rows, size, 3)
+    y, z = P[..., 1], P[..., 2]
+    s_hi = np.clip((y - y_min) / max(h_est - y_min, 1e-6), 0.0, 1.0)
+    f_bottom = 1.0 - BOTTOM_DARK * (1.0 - _smoothstep(s_hi / BOTTOM_FRAC)) ** 1.2
+    f_arch = np.ones((rows, size), dtype=np.float32)
+    arch_zone = np.zeros((rows, size), dtype=bool)  # 선을 넣지 않을 구역
+    for zc, yc, r in arch:
+        r_eff = ARCH_SCALE * float(r)
+        dist = np.sqrt((y - float(yc)) ** 2 + (z - float(zc)) ** 2)
+        t = np.clip((dist - r_eff) / (ARCH_FADE * r_eff), 0.0, 1.0)
+        fa = ARCH_DARK + (1.0 - ARCH_DARK) * _smoothstep(t)
+        f_arch = np.minimum(f_arch, fa)
+        arch_zone |= dist < (1.0 + ARCH_FADE) * r_eff
+    fade = f_bottom * f_arch
+    out[:rows] = BASE[None, None, :] * fade[..., None]
+    # ---- 2. 앞·뒤 덮개: 바탕 + 맨 아래 부드러운 어둡게 ----
+    ycap = _cap_y(size - rows, size, h_est)[:, None]
+    f_cap = 1.0 - BOTTOM_DARK * (1.0 - _smoothstep((ycap / h_est) / BOTTOM_FRAC)) ** 1.2
+    out[rows:, :CAP_COLS] = BASE[None, None, :] * f_cap[..., None]
+    # ---- 3. 선: 원본에서 뽑아 바탕 위에 다시 입힌다 ----
+    side_sup = arch_zone | (s_hi < BOTTOM_FRAC * 0.75)
+    alpha = np.zeros((size, size), dtype=np.float32)
+    alpha[:rows] = seam_alpha(src[:rows], side_sup)
+    flap = FUEL_FLAPS.get(kind)
+    if flap is not None:
+        cx, cy, w, h, ang = flap
+        poly_r = _rounded_rect_points(cx, cy, w, h, ang)
+        poly_l = poly_r.copy()
+        poly_l[:, 1] = SIDE_MIRROR_ROW - poly_l[:, 1]
+        alpha[:rows] = np.maximum(alpha[:rows], _shape_alpha(rows, size, [poly_r, poly_l]))
+    cap_sup = np.broadcast_to(ycap < BOTTOM_FRAC * 0.75 * h_est, (size - rows, CAP_COLS))
+    alpha[rows:, :CAP_COLS] = seam_alpha(src[rows:, :CAP_COLS], cap_sup)
+    out = out * (1.0 - LINE_DARK * alpha[..., None])
+    # ---- 4. 자유 영역은 원본 유지 ----
+    out[rows:, CAP_COLS:] = src[rows:, CAP_COLS:]
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
