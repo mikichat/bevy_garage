@@ -453,7 +453,16 @@ def fill_small_holes(v, f, max_n=6):
     return v3, f3, len(new_pts)
 
 
-def fill_open_boundaries(v, f, max_n=400, min_face_area=1e-8):
+def drop_tiny_faces(v, f, eps=1e-10):
+    """면적이 eps보다 작은(사실상 찌그러진) 삼각형을 뺀다. 반환: (면, 제거 수)."""
+    f = np.asarray(f, dtype=np.int64)
+    v = np.asarray(v, dtype=np.float64)
+    a = np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1) * 0.5
+    keep = a > eps
+    return f[keep], int((~keep).sum())
+
+
+def fill_open_boundaries(v, f, max_n=400, min_face_area=1e-8, skip_paired=True):
     """남은 열린 경계(다리 분리 절단면 같은 슬릿)를 평면 삼각분할로 막는다. 반환: (v, f, info).
 
     경계 루프의 정점만 써서 면을 만들므로 새 정점은 원칙적으로 생기지 않는다.
@@ -469,11 +478,25 @@ def fill_open_boundaries(v, f, max_n=400, min_face_area=1e-8):
     for a, b, c in f2:
         he.add((int(a), int(b))); he.add((int(b), int(c))); he.add((int(c), int(a)))
     loops = boundary_loops(f2)
+    paired = set()
+    if skip_paired and loops:
+        # 다리 분리로 생긴 좌우 대칭 절단 루프는 같은 위치 집합이 두 개(왼/오른쪽) 존재한다.
+        # 이 절단면은 실제 구멍이 아니라 맞붙은 다리 경계이므로 삼각분할로 막지 않는다.
+        sigs = {}
+        for li, lp in enumerate(loops):
+            sig = tuple(sorted((round(float(v2[p, 0]), 5), round(float(v2[p, 1]), 5), round(float(v2[p, 2]), 5)) for p in lp))
+            sigs.setdefault(sig, []).append(li)
+        for ids in sigs.values():
+            if len(ids) > 1:
+                paired.update(ids)
     new_faces = []
     new_pts = []
-    info = {"loops": len(loops), "filled_loops": 0, "filled_tris": 0, "fan_loops": 0}
-    for loop in loops:
+    info = {"loops": len(loops), "filled_loops": 0, "filled_tris": 0, "fan_loops": 0,
+            "skipped_seam_loops": len(paired)}
+    for li, loop in enumerate(loops):
         L = len(loop)
+        if li in paired:
+            continue
         if L < 3 or L > max_n:
             continue
         pts = v2[loop]

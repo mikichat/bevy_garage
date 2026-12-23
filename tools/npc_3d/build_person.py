@@ -166,43 +166,64 @@ def detect_joints(v, height):
 
 
 def split_legs_geometry(v, f, cut_y, half_width=0.014):
-    """TripoSR가 맞붙여 놓은 다리 안쪽 막(내벽)을 잘라내고 아래쪽 면을 좌/우 다리로 분리한다.
+    """아래쪽 면을 좌/우 다리로 나눠 좌우 다리가 서로 늘어나지 않게 분리한다.
 
-    아래쪽(y<cut_y)에서 x=0을 가로지르는 면이나 중심 띠(|x|<half_width) 면을 제거하고,
-    남은 아래쪽 면은 무게중심 x 부호로 좌(+1)/우(-1)를 부여해 정점을 (정점, 쪽) 키로 복제한다.
-    이렇게 하면 걷기 자세에서 두 다리 사이가 거미줄처럼 늘어나지 않는다.
+    예전에는 cut_y 아래 정점을 모두 (정점, 쪽) 키로 복제해 골반-다리 연결까지 끊었고,
+    그 열린 이음매를 fill_open_boundaries 평면 삼각분할로 막았다. 그 막이 걷기 자세에서
+    골반 옆 삼각형과 가랑이 구멍의 원인이었다.
+    이제 아래쪽 면은 무게중심 x 부호로 쪽을 주되, 왼/오른쪽 아래 면에 모두 쓰이는
+    접합부 정점만 복제하고 나머지는 원래 정점을 그대로 쓴다. 골반-다리 연결이 유지되고
+    각 다리 안쪽 벽은 자기 쪽 절반을 그대로 가져가 걷기 자세에서도 찢어지지 않는다.
     """
+    f = np.asarray(f, dtype=np.int64)
     trip = v[f]
     mean_y = trip[:, :, 1].mean(1)
     cx = trip[:, :, 0].mean(1)
     lower = mean_y < cut_y
-    xmin = trip[:, :, 0].min(1); xmax = trip[:, :, 0].max(1)
-    absmax = np.abs(trip[:, :, 0]).max(1)
-    membrane = lower & (((xmin < 0.0) & (xmax > 0.0)) | (absmax < half_width))
-    f_keep = f[~membrane]
-    lower_keep = lower[~membrane]
-    cx_keep = cx[~membrane]
+    lab = np.where(lower, np.where(cx >= 0, 1, -1), 0)
+    n = len(v)
+    has_l = np.zeros(n, dtype=bool)
+    has_r = np.zeros(n, dtype=bool)
+    has_u = np.zeros(n, dtype=bool)
+    for c in range(3):
+        vi = f[:, c]
+        np.logical_or.at(has_l, vi, lab == 1)
+        np.logical_or.at(has_r, vi, lab == -1)
+        np.logical_or.at(has_u, vi, lab == 0)
+    both = has_l & has_r
     keys = {}
     src = []
-    f2 = np.zeros_like(f_keep)
+    f2 = np.zeros_like(f)
 
     def get_idx(vi, s):
-        key = (int(vi), int(s))
-        if key not in keys:
-            keys[key] = len(src)
-            src.append(key)
-        return keys[key]
+        k = (int(vi), int(s) if both[vi] else 0)
+        if k not in keys:
+            keys[k] = len(src)
+            src.append(k)
+        return keys[k]
 
-    for fi in range(len(f_keep)):
-        s = (1 if cx_keep[fi] >= 0 else -1) if lower_keep[fi] else 0
+    for fi in range(len(f)):
+        s = int(lab[fi])
         for c in range(3):
-            f2[fi, c] = get_idx(f_keep[fi, c], s)
+            f2[fi, c] = get_idx(f[fi, c], s)
     src = np.array(src, dtype=np.int64)
     v2 = v[src[:, 0]]
-    side_hint = src[:, 1].astype(np.int8)
-    stats = {"removed_membrane_faces": int(membrane.sum()), "split_vertices": int(len(v2) - len(v)),
+    # 접합부 복제 정점만 쪽을 지정하고 나머지는 0(정점 x 부호 사용)
+    side_hint = np.array([k[1] for k in src], dtype=np.int8)
+    seam_map = {}
+    for k, idx in keys.items():
+        if k[1] != 0:
+            seam_map.setdefault(int(k[0]), {})[k[1]] = idx
+    seam_orig = np.array(sorted(seam_map.keys()), dtype=np.int64)
+    left_idx = np.array([seam_map[int(o)][1] for o in seam_orig], dtype=np.int64)
+    right_idx = np.array([seam_map[int(o)][-1] for o in seam_orig], dtype=np.int64)
+    attach = has_u[seam_orig] if len(seam_orig) else np.zeros(0, dtype=bool)
+    seam_info = {"orig": seam_orig, "left": left_idx, "right": right_idx,
+                 "pos": v[seam_orig], "attach": attach}
+    stats = {"removed_membrane_faces": 0, "split_vertices": int(len(v2) - n),
+             "seam_vertices": int(len(seam_orig)),
              "faces_before": int(len(f)), "faces_after": int(len(f2))}
-    return v2, f2, side_hint, stats
+    return v2, f2, side_hint, stats, seam_info
 
 
 def mesh_graph(v, faces):
@@ -435,13 +456,77 @@ def bilinear_sample(img, alpha, col, row):
     return rgb, al
 
 
-def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend="z"):
+def sample_photo_rgb(photo, x, y, xmin, xmax, ymax, ymin):
+    """정점의 (x, y)를 사진 컷아웃에 정사영해 색/알파를 읽는다 (경계 분류용)."""
+    x0b, y0b, x1b, y1b = photo["bbox"]
+    h, w = photo["alpha"].shape
+    fx = np.clip((x - xmin) / max(xmax - xmin, 1e-9), 0.0, 1.0)
+    fy = np.clip((ymax - y) / max(ymax - ymin, 1e-9), 0.0, 1.0)
+    col = np.clip(np.rint(x0b + fx * (x1b - x0b)).astype(np.int64), 0, w - 1)
+    row = np.clip(np.rint(y0b + fy * (y1b - y0b)).astype(np.int64), 0, h - 1)
+    return photo["rgb"][row, col], photo["alpha"][row, col]
+
+
+def add_crotch_gusset(v, f, seam_info, height, drop=0.040, width=0.024):
+    """가랑이 맨 위 경계를 잇는 작은 면을 아래로 4 cm 처지게 만든다.
+
+    두 다리 안쪽 맨 위(접합부) 높이에서 좌우 폭 2*width, 아래로 drop 인 작은 수직 판을
+    가랑이 안쪽 깊이(z)에 둔다. 새 정점은 빌드 단계에서 골반 뼈 가중 1로 고정하므로
+    걷기 자세에서 다리가 벌어져도 제자리에 남아 가랑이 위쪽 틈을 가린다.
+    """
+    pos = seam_info["pos"]
+    att = seam_info.get("attach")
+    pts = pos[att] if (att is not None and att.any()) else pos
+    if len(pts) == 0:
+        return v, f, None
+    k = height / 1.62
+    y_top = float(pts[:, 1].max())
+    z_c = float(np.clip(np.mean(pts[:, 2]), -0.02 * k, 0.04 * k))
+    hw = width * k
+    d = drop * k
+    top = np.array([[-hw, y_top, z_c], [hw, y_top, z_c]])
+    bot = np.array([[-hw, y_top - d, z_c - 0.004 * k], [hw, y_top - d, z_c - 0.004 * k]])
+    base = len(v)
+    new_v = np.vstack([top, bot])
+    faces = [(base + 0, base + 2, base + 3), (base + 0, base + 3, base + 1)]
+    v2 = np.vstack([v, new_v])
+    f2 = np.vstack([np.asarray(f, dtype=np.int64), np.array(faces, dtype=np.int64)])
+    info = {"verts": int(len(new_v)), "tris": int(len(faces)), "v_start": int(base), "f_start": int(len(f)),
+            "drop": round(float(d), 4), "width": round(float(2 * hw), 4), "y_top": round(y_top, 4), "z": round(z_c, 4)}
+    return v2, f2, info
+
+
+def relax_leg_spikes(v, f, thr=0.03, lo=0.20, hi=0.34, xlim=0.14):
+    """무릎·종아리 대역에서 이웃 평균보다 thr(m) 넘게 튀어나온 정점만 이웃 평균 위치로 옮긴다.
+
+    대역은 다리 정점만 고른다 (팔·손·발·얼굴 제외). 반환: (정점, 옮긴 정점 수).
+    1 cm 기준은 대역의 절반 넘게를 움직여서 3 cm(대역 95% 분위수 근처)로 잡았다.
+    """
+    v = np.asarray(v, dtype=np.float64).copy()
+    f = np.asarray(f, dtype=np.int64)
+    n = len(v)
+    e = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    A = csr_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n))
+    A = ((A + A.T) > 0).astype(np.float64).tocsr()
+    deg = np.asarray(A.sum(1)).ravel()
+    mean = (A @ v) / np.maximum(deg, 1)[:, None]
+    dev = np.linalg.norm(v - mean, axis=1)
+    h = float(v[:, 1].max())
+    band = (v[:, 1] > lo * h) & (v[:, 1] < hi * h) & (np.abs(v[:, 0]) < xlim) & (deg > 0)
+    spike = band & (dev > thr)
+    v[spike] = mean[spike]
+    return v, int(spike.sum())
+
+
+def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend="z", gusset_faces=None):
     """uv(정점별, 차트 분리됨)로 텍셀별 3D 위치/노멀을 래스터라이즈해 사진을 투영한다."""
     pos_buf = np.zeros((size, size, 3), dtype=np.float32)
     nrm_buf = np.zeros((size, size, 3), dtype=np.float32)
     cov = np.zeros((size, size), dtype=bool)
     px = uv[:, 0].astype(np.float64) * size - 0.5
     py = uv[:, 1].astype(np.float64) * size - 0.5
+    override = np.zeros((size, size), dtype=bool)
+    gset = set(int(i) for i in np.where(gusset_faces)[0]) if gusset_faces is not None else set()
     for fi in range(len(faces)):
         a, b, c = faces[fi]
         x0, y0_, x1, y1, x2, y2 = px[a], py[a], px[b], py[b], px[c], py[c]
@@ -468,6 +553,8 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend
         pos_buf[rows, cols] = bb[:, 0:1] * vA[a] + bb[:, 1:2] * vA[b] + bb[:, 2:3] * vA[c]
         nrm_buf[rows, cols] = bb[:, 0:1] * nrmA[a] + bb[:, 1:2] * nrmA[b] + bb[:, 2:3] * nrmA[c]
         cov[rows, cols] = True
+        if fi in gset:
+            override[rows, cols] = True
     P = pos_buf
     N = nrm_buf
     Nn = N / (np.linalg.norm(N, axis=-1, keepdims=True) + 1e-9)
@@ -572,6 +659,12 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend
             fallback = (col * valid[..., None]).sum((0, 1)) / max(float(valid.sum()), 1.0)
             hair = np.where((den > 1e-4)[..., None], hair, fallback)
             col = col * (1 - side_hair[..., None]) + hair * side_hair[..., None]
+    if gset:
+        gm = (valid & (P[..., 1] > 0.68) & (P[..., 1] < 0.82) & (wf > 0.6)
+              & (np.abs(P[..., 0]) > 0.05) & (np.abs(P[..., 0]) < 0.17))
+        jeans_col = np.median(col_valid[gm], axis=0) if gm.any() else col_valid[valid].mean(0)
+        if override.any():
+            col = np.where(override[..., None], jeans_col[None, None, :], col)
     col = np.clip(col, 0, 1).astype(np.float32)
     bad_sample = cov & (~valid)
     return col, {"front_weight_mean": float(wf[cov].mean()), "covered_ratio": float(cov.mean()),
@@ -597,6 +690,32 @@ def encode_jpeg(rgb_float, quality, path=None):
         with open(path, "wb") as f:
             f.write(data)
     return data, arr.shape[1], arr.shape[0]
+
+
+def soften_under_chin_normals(v, nrm, neck_y, height, top_y):
+    """턱 밑면의 검은 띠 보정 (셰이딩 법선만 바꾼다. 기하·실루엣·가중치는 그대로).
+
+    아래를 뚜렷이 향하고(n.y -0.35 -> -0.7) 앞을 덜 향한(n.z 0.45 -> 0.15) 정점만 앞·위로 기운다.
+    높이·좌우·앞뒤 경계는 0으로 부드럽게 줄어 경계에 계단이 생기지 않는다.
+    입·볼·턱 앞면처럼 앞을 향한 정점(n.z가 큰 정점)은 법선을 건드리지 않는다.
+    """
+    n = nrm / (np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-9)
+    yc = 0.5 * (top_y + neck_y)
+    ry = 0.5 * (top_y - neck_y)
+    hb = np.abs(v[:, 1] - yc) < 0.3 * ry
+    cz = float(np.median(v[hb, 2])) if hb.any() else 0.0
+    dy = v[:, 1] - neck_y
+    w = (smoothstep(-0.35, -0.7, n[:, 1])
+         * (1.0 - smoothstep(0.15, 0.45, n[:, 2]))
+         * smoothstep(0.0, 0.012, dy) * (1.0 - smoothstep(0.048, 0.07, dy))
+         * smoothstep(0.095, 0.075, np.abs(v[:, 0]))
+         * smoothstep(cz - 0.03, cz + 0.02, v[:, 2]))
+    moved = int((w > 1e-3).sum())
+    if moved:
+        up = np.array([0.0, 1.15, 0.62])
+        nn = n + w[:, None] * up[None, :]
+        n = nn / (np.linalg.norm(nn, axis=1, keepdims=True) + 1e-9)
+    return n, moved
 
 
 def build_person_glb(v_bind, nrm_bind, uv, jidx, jw, faces, J, tex_jpeg, name):
@@ -728,24 +847,21 @@ def main():
 
     def build_lod(tris, tex_size, jpeg_quality, glb_path, tex_path, suffix):
         v_s, f_s = simplify(v_norm, f, tris)
-        # TripoSR가 붙여 놓은 다리 안쪽 막을 잘라 좌/우 다리를 분리한다(걷기 자세 늘어짐 방지).
-        v_s, f_s, side_hint, leg_stats = split_legs_geometry(v_s, f_s, meta["hip_y"] - 0.10, half_width=args.leg_gap)
+        # 다리 안쪽 벽을 좌/우 다리로 나눈다 (골반-다리 연결은 유지).
+        v_s, f_s, side_hint, leg_stats, seam_info = split_legs_geometry(
+            v_s, f_s, meta["hip_y"] - 0.10, half_width=args.leg_gap)
         f_s, leg_stats["slivers_removed"] = drop_slivers(v_s, f_s, args.min_edge)
         f_s, leg_stats["islands_removed"] = drop_islands(v_s, f_s, args.min_faces)
         f_s, leg_stats["foot_outliers_removed"] = drop_foot_outliers(v_s, f_s, 0.10 * meta["hip_y"] / 0.93 + 0.02)
-        # 인접 면의 방향을 먼저 맞춘다 (뒤집힌 면은 열린 경계 판정을 깨고 바깥에서 검게 보인다)
         fw = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
         trimesh.repair.fix_winding(fw)
         f_s = np.asarray(fw.faces, dtype=np.int64)
         n_before = len(v_s)
-        v_s, f_s, n_fill = fill_crotch_holes(v_s, f_s, meta["hip_y"], meta["hip_y"] - 0.10, max_n=args.crotch_max_loop)
-        leg_stats["crotch_loops_filled"] = n_fill
-        v_s, f_s, n_apex = fill_crotch_apex(v_s, f_s, meta["hip_y"] - 0.10)
-        leg_stats["crotch_apex_filled"] = n_apex
         v_s, f_s, n_small = fill_small_holes(v_s, f_s)
         leg_stats["small_holes_filled"] = n_small
+        leg_stats["crotch_loops_filled"] = 0
+        leg_stats["crotch_apex_filled"] = 0
         if len(v_s) > n_before:
-            # 추가된 중심점은 몸통 쪽(0)으로 표시한다
             side_hint = np.concatenate([side_hint, np.zeros(len(v_s) - n_before, dtype=side_hint.dtype)])
         n_open = 0
         if args.close_open:
@@ -753,9 +869,14 @@ def main():
             v_s, f_s, open_info = fill_open_boundaries(v_s, f_s)
             leg_stats["open_boundaries"] = open_info
             if len(v_s) > n_open:
-                # 부채꼴 중심점은 다리 쪽 부호로 표시한다
                 side_hint = np.concatenate([side_hint, np.where(v_s[n_open:, 0] >= 0, 1, -1).astype(side_hint.dtype)])
-        # 새로 막은 면 방향을 다시 정리
+        # 가랑이 맨 위 경계에 3~4 cm 처지는 작은 막(골반 가중)을 추가한다.
+        v_s, f_s, gusset_info = add_crotch_gusset(v_s, f_s, seam_info, args.height)
+        leg_stats["crotch_gusset"] = gusset_info
+        if gusset_info is not None:
+            side_hint = np.concatenate([side_hint, np.zeros(gusset_info["verts"], dtype=side_hint.dtype)])
+        v_s, n_spike = relax_leg_spikes(v_s, f_s)
+        leg_stats["leg_spikes_relaxed"] = n_spike
         fw = trimesh.Trimesh(vertices=v_s, faces=f_s, process=False)
         trimesh.repair.fix_winding(fw)
         f_s = np.asarray(fw.faces, dtype=np.int64)
@@ -768,13 +889,24 @@ def main():
         # 2차트 평면 UV
         orig, uv, f_split = assign_planar_charts(v_s, nrm_s, faces, args.height, tex_size)
         vA_split = v_s[orig]; nrmA_split = nrm_s[orig]
+        gusset_faces = None
+        if gusset_info is not None:
+            gusset_faces = np.zeros(len(f_split), dtype=bool)
+            gusset_faces[gusset_info["f_start"]:gusset_info["f_start"] + gusset_info["tris"]] = True
         col, tinfo = bake_texture(vA_split, nrmA_split, uv, f_split, front, back, tex_size,
-                                  neck_y=meta["neck_y"], head_blend=args.head_blend)
+                                  neck_y=meta["neck_y"], head_blend=args.head_blend,
+                                  gusset_faces=gusset_faces)
         jpeg, tw, th = encode_jpeg(col, jpeg_quality, tex_path)
         # 가중치 & 팔 내리기
         jidx, jw = compute_weights(v_s, faces, J_A, arms_A, meta, side_hint=side_hint,
                                    geo_margin=args.arm_margin, sh_blend=(args.sh_blend_lo, args.sh_blend_hi),
                                    smooth_iters=args.weight_smooth)
+        if gusset_info is not None:
+            gv = slice(gusset_info["v_start"], gusset_info["v_start"] + gusset_info["verts"])
+            jidx[gv] = 0
+            jidx[gv, 1:] = 0
+            jw[gv] = 0.0
+            jw[gv, 0] = 1.0
         v_bind, J_bind, lower_info = lower_arms(v_s, jidx, jw, J_A, arms_A, tilt=args.tilt)
         v_bind = relax_long_edges(v_s, v_bind, faces)
         n_long, max_long = long_edge_count(v_s, v_bind, faces)
@@ -784,6 +916,9 @@ def main():
             f_bind = f_bind[:, ::-1].copy()
             mb = trimesh.Trimesh(vertices=v_bind, faces=f_bind, process=False)
         nrm_bind = np.asarray(mb.vertex_normals)
+        nrm_bind, chin_fixed = soften_under_chin_normals(
+            v_bind, nrm_bind, meta["neck_y"], args.height, float(v_bind[:, 1].max()))
+        lower_info["chin_normals_softened"] = chin_fixed
         # 차트 분리 인덱스 재매핑 (f_split의 정점 순서는 orig 순서와 동일)
         v_bind2 = v_bind[orig]; nrm_bind2 = nrm_bind[orig]
         jidx2 = jidx[orig]; jw2 = jw[orig]
