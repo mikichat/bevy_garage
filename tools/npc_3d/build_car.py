@@ -708,6 +708,9 @@ def build_car(args, report):
         for d in decals:
             if d["view"] == "side":
                 d["pts"] = np.column_stack([rgb_s.shape[1] - 1 - d["pts"][:, 0], d["pts"][:, 1]])
+    mirror_px = car_decals.load_mirrors(args.regions or REGION_FILE, kind).get("side")   # 옆 미러 다각형 (혹 펴기용, 덮개와 같은 방향)
+    if mirror_px is not None and cfg["side_front"] == "right":
+        mirror_px = np.column_stack([rgb_s.shape[1] - 1 - mirror_px[:, 0], mirror_px[:, 1]])
     # 사진 좌우 중심은 짝 덮개 (등화, 방향지시등)의 중심 평균으로 두고, 반폭은 마스크 양 끝에서 재어 대칭으로 둔다
     cx_f = car_decals.photo_centre(decals, "front")
     cx_r = car_decals.photo_centre(decals, "rear")
@@ -832,9 +835,9 @@ def build_car(args, report):
          "rear": (car_decals.edge_fill(rgb_r_n, polys["rear"]), msk_r)})
     # 덮개 경계에서 차체 삼각형을 자른다 (덮개 밑 차체 조각은 띠에 든 것만 버린다)
     car_decals.SPACING_SCALE = args.spacing_scale
-    decal_geo, (tri_pos, tri_nrm, tri_uvv, tri_mat, side_t), regions = car_decals.project_decals(
+    decal_geo, (tri_pos, tri_nrm, tri_uvv, tri_mat, side_t), regions, covered = car_decals.project_decals(
         decals, views, shapes, lambda view, c, r: car_decals.decal_uv(dlayout, DW, DH, view, c, r),
-        tri_pos, tri_nrm, tri_uvv, tri_mat, side_t)
+        tri_pos, tri_nrm, tri_uvv, tri_mat, side_t, mirror=mirror_px)
     # 방향지시등 면은 제 쪽에만 둔다 (car_signal_l은 x > 0, car_signal_r은 x < 0). 반대쪽 헤드라이트 자리에 섞인 삼각형은 뺀다
     for sig_mat, sig_sx in SIGNAL_SIDE.items():
         if sig_mat not in decal_geo:
@@ -858,6 +861,7 @@ def build_car(args, report):
     roof = (tri_mat == MAT_PAINT) & ((tri_n_avg[:, 1] > ROOF_NY) | side_t) & (tri_cy > ROOF_HEIGHT_FRAC * H)
     # 보닛: 앞쪽 위 도색 (지붕 UV 고정 텍셀의 밝기 기준)
     hood = (tri_mat == MAT_PAINT) & (tri_n_avg[:, 1] > ROOF_NY) & (tri_cz > 0.25 * L) & (tri_cy < 0.8 * H)
+    mid_side, roof, hood = mid_side & ~covered, roof & ~covered, hood & ~covered   # 덮개 밑 차체는 샘플에서 뺀다
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
     body_rows = np.zeros(atlas.shape[:2], dtype=bool)
     body_rows[: int(round(BODY_V * atlas.shape[0]))] = True
@@ -869,7 +873,7 @@ def build_car(args, report):
         tri_uvv[roof] = roof_uv
         report["roof_uv"] = roof_info
     dpos = np.concatenate([v[0] for v in decal_geo.values()]) if decal_geo else np.zeros((0, 3, 3))
-    report["paint_visible_pct"] = car_decals.paint_ratio(regions, tri_pos, dpos)
+    report["decal_cover_pct"] = car_decals.cover_check(regions, tri_pos, dpos)
     report["decal_check"] = car_decals.decal_summary(regions)
     report["symmetry_mm"] = car_decals.pair_check(regions)
     report["photo_cols"] = {"front": [float(v) for v in tf["cols"]], "rear": [float(v) for v in tr["cols"]]}
