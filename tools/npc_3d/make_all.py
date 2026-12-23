@@ -6,10 +6,9 @@
   vehicles/{kind}_{side,front,rear}.png      차종 옆·앞·뒤 사진 (34는 쓰지 않는다)
 출력:
   out-dir/person_{N}.glb, person_{N}_far.glb  사람 (근거리·원거리 LOD)
-  out-dir/car_{kind}.glb                      차량 근거리 (도색·유리·등화·하부 재질, 바퀴 노드, 안쪽 막 포함)
+  out-dir/car_{kind}.glb                      차량 근거리 (도색·유리·등화·하부 재질, 바퀴 노드)
   out-dir/car_{kind}_far.glb                  차량 원거리 (텍스처 한 장, 껍데기 760면)
-차량 순서: build_car.py (근거리 기본, 껍데기 npz 저장) -> build_car_far.py (원거리, 막 없는 근거리에서 굽는다)
-  -> add_car_membrane.py (근거리에 막을 붙인다). 막을 먼저 붙이면 원거리 굽기에 섞이므로 이 순서를 지킨다.
+차량 순서: build_car.py (근거리 기본, 껍데기 npz 저장, 차체는 자르지 않고 덮개 아래로 누른다) -> build_car_far.py (원거리).
   덮개 간격 배율: CAR_SPACING_SCALE (suv 1.2, bus 1.35). 빌드 뒤 근거리·원거리 모두 정점 속성 수가 하나인지 검사한다.
 작업 파일은 work-root 아래에 만든다 (TripoSR 원시 메시, 정리된 컷아웃, 텍스처, 보고서, 껍데기 npz).
 
@@ -20,6 +19,7 @@
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
@@ -76,7 +76,6 @@ def make_car(kind, art, work, out, shell_dir, dry):
     wdir = os.path.join(work, "vehicles", kind)
     base_dir = os.path.join(wdir, "base")
     base = os.path.join(base_dir, f"car_{kind}.glb")
-    shell = os.path.join(shell_dir, kind, f"{kind}_shell.npz")
     run([sys.executable, os.path.join(HERE, "build_car.py"), "--kind", kind,
          "--side", os.path.join(vdir, f"{kind}_side.png"),
          "--front", os.path.join(vdir, f"{kind}_front.png"),
@@ -85,9 +84,8 @@ def make_car(kind, art, work, out, shell_dir, dry):
          "--spacing-scale", str(CAR_SPACING_SCALE.get(kind, 1.0))], dry)
     run([sys.executable, os.path.join(HERE, "build_car_far.py"), "--src-dir", base_dir, "--out-dir", out,
          "--shell-dir", shell_dir, "--kinds", kind], dry)
-    run([sys.executable, os.path.join(HERE, "add_car_membrane.py"), "--src", base, "--shell", shell,
-         "--out", os.path.join(out, f"car_{kind}.glb")], dry)
     if not dry:
+        shutil.copyfile(base, os.path.join(out, f"car_{kind}.glb"))
         check_attributes([os.path.join(out, f"car_{kind}.glb"), os.path.join(out, f"car_{kind}_far.glb")])
 
 
