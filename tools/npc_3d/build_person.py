@@ -435,7 +435,7 @@ def bilinear_sample(img, alpha, col, row):
     return rgb, al
 
 
-def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
+def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend="z"):
     """uv(정점별, 차트 분리됨)로 텍셀별 3D 위치/노멀을 래스터라이즈해 사진을 투영한다."""
     pos_buf = np.zeros((size, size, 3), dtype=np.float32)
     nrm_buf = np.zeros((size, size, 3), dtype=np.float32)
@@ -503,7 +503,11 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None):
         ry_a = 0.5 * (top_a - neck_y)
         hb = np.abs(vA[:, 1] - yc_a) < 0.3 * ry_a
         cz_head = float(np.median(vA[hb, 2])) if hb.any() else 0.0
-        wf_head = smoothstep(cz_head - 0.045, cz_head + 0.045, P[..., 2])
+        if head_blend == "nz":
+            # 노멀 기준 앞/뒤 선택 (이전 방식). 얼굴 3/4에 흰 띠가 생기는 사람만 쓴다.
+            wf_head = smoothstep(-0.75, -0.15, nz)
+        else:
+            wf_head = smoothstep(cz_head - 0.045, cz_head + 0.045, P[..., 2])
         wf = wf * (1 - head) + wf_head * head
     # 사진 가장자리의 반투명 픽셀은 배경 회색이 섞여 흰 줄이 되므로 알파 0.9 이상만 쓴다
     vf = (fa > 0.9).astype(np.float64)
@@ -671,6 +675,7 @@ def main():
     ap.add_argument("--sh-blend-hi", type=float, default=0.07)
     ap.add_argument("--rim-px", type=float, default=4.0, help="컷아웃 가장자리에서 안쪽 색으로 바꿀 띠 두께 (px)")
     ap.add_argument("--close-open", type=int, default=1, help="다리 분리로 생긴 열린 절단면을 막는다")
+    ap.add_argument("--head-blend", choices=["z", "nz"], default="z", help="머리 앞/뒤 사진 전환 기준 (z: 머리 중심 위치, nz: 면 노멀)")
     args = ap.parse_args()
     os.makedirs(args.work_dir, exist_ok=True)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
@@ -755,7 +760,7 @@ def main():
         orig, uv, f_split = assign_planar_charts(v_s, nrm_s, faces, args.height, tex_size)
         vA_split = v_s[orig]; nrmA_split = nrm_s[orig]
         col, tinfo = bake_texture(vA_split, nrmA_split, uv, f_split, front, back, tex_size,
-                                  neck_y=meta["neck_y"])
+                                  neck_y=meta["neck_y"], head_blend=args.head_blend)
         jpeg, tw, th = encode_jpeg(col, jpeg_quality, tex_path)
         # 가중치 & 팔 내리기
         jidx, jw = compute_weights(v_s, faces, J_A, arms_A, meta, side_hint=side_hint,

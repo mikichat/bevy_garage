@@ -42,6 +42,8 @@ python tools/npc_3d/build_person.py --raw <raw.npz> --front <front 컷아웃> --
 
 컷아웃은 `tools/npc_3d/refine_cutout.py`로 먼저 정리한다 (알파 3px 깎기, 배경 halo 제거).
 
+person_2는 `--head-blend nz`로 만든다. 기본(z)은 옆머리에 흰 띠가 생겨 얼굴 3/4이 나빠져서, 이 사람만 노멀 기준 앞/뒤 전환을 쓴다.
+
 ## 차량 (car_{kind}.glb, 6종)
 
 - 종류: sedan, hatchback, suv, van, bus, truck. 치수는 world/src/vehicle.rs의 `VehicleKind::dims`와 같다.
