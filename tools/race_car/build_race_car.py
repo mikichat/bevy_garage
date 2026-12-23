@@ -1162,7 +1162,8 @@ def add_rear_wing(b):
     for sx in (1.0, -1.0):
         extrude_plate_yz(out, 0.030, x_center=sx * 0.118, mat_edge="carbon", mat_face="carbon",
                          edge_uv_scale=8.0, builder=b)
-    out = np.array([(-1.82, 0.30), (-1.96, 0.33), (-1.96, 0.37), (-1.82, 0.33)])
+    # pillar top stays inside the flap (0.345 < flap top ~0.366) so it does not coincide with the livery flap
+    out = np.array([(-1.82, 0.30), (-1.96, 0.33), (-1.96, 0.345), (-1.82, 0.33)])
     extrude_plate_yz(out, 0.10, x_center=0.0, mat_edge="carbon", mat_face="carbon",
                      edge_uv_scale=8.0, builder=b)
 
