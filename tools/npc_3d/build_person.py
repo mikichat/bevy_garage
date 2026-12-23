@@ -165,7 +165,7 @@ def detect_joints(v, height):
     return J, arms, {"hip_y": hip_y, "waist_y": waist_y, "neck_y": neck_y, "sh_y": sh_y, "sh_x": sh_x}
 
 
-def split_legs_geometry(v, f, cut_y, half_width=0.014, sheet_top_y=0.60):
+def split_legs_geometry(v, f, cut_y, half_width=0.014, web_top_y=0.0):
     """아래쪽 면을 좌/우 다리로 나눠 좌우 다리가 서로 늘어나지 않게 분리한다.
 
     예전에는 cut_y 아래 정점을 모두 (정점, 쪽) 키로 복제해 골반-다리 연결까지 끊었고,
@@ -178,10 +178,14 @@ def split_legs_geometry(v, f, cut_y, half_width=0.014, sheet_top_y=0.60):
     f = np.asarray(f, dtype=np.int64)
     trip = v[f]
     mean_y = trip[:, :, 1].mean(1)
-    # 종아리 높이 아래에서 x=0을 가로지르는 다리 사이 막 면은 버린다. 남기면 뒤쪽 다리 틈에서 뒤집힌 어두운 띠가 보인다.
+    cx = trip[:, :, 0].mean(1)
+    lower = mean_y < cut_y
+    # 다리 사이에 가로로 걸친 웹(법선이 z 방향, x=0을 가로지름)을 web_top_y 아래에서 버린다. 뒤에서 어둡게 보이는 원인이다.
+    fn = np.cross(trip[:, 1] - trip[:, 0], trip[:, 2] - trip[:, 0])
+    fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
     straddle = (trip[:, :, 0].min(1) < 0) & (trip[:, :, 0].max(1) > 0)
-    sheet = (mean_y < cut_y) & straddle & (mean_y < sheet_top_y)
-    f = f[~sheet]
+    web = lower & straddle & (np.abs(fn[:, 2]) > 0.6) & (mean_y < web_top_y)
+    f = f[~web]
     trip = v[f]
     mean_y = trip[:, :, 1].mean(1)
     cx = trip[:, :, 0].mean(1)
@@ -226,7 +230,7 @@ def split_legs_geometry(v, f, cut_y, half_width=0.014, sheet_top_y=0.60):
     attach = has_u[seam_orig] if len(seam_orig) else np.zeros(0, dtype=bool)
     seam_info = {"orig": seam_orig, "left": left_idx, "right": right_idx,
                  "pos": v[seam_orig], "attach": attach}
-    stats = {"removed_membrane_faces": int(sheet.sum()), "split_vertices": int(len(v2) - n),
+    stats = {"removed_membrane_faces": int(web.sum()), "split_vertices": int(len(v2) - n),
              "seam_vertices": int(len(seam_orig)),
              "faces_before": int(len(f)), "faces_after": int(len(f2))}
     return v2, f2, side_hint, stats, seam_info
@@ -818,8 +822,8 @@ def main():
     ap.add_argument("--weight-smooth", type=int, default=60, help="관절 가중치 이웃 평균 반복 횟수")
     ap.add_argument("--min-faces", type=int, default=30, help="이보다 면이 적은 떠 있는 조각 제거")
     ap.add_argument("--min-edge", type=float, default=0.003, help="이보다 짧은 변을 가진 조각 삼각형 제거 (m)")
+    ap.add_argument("--web-top-y", type=float, default=0.0, help="이 높이(m) 아래에서 다리 사이를 가로지르는 웹 면을 버린다. 0이면 버리지 않음 (사람 0은 0.6)")
     ap.add_argument("--leg-gap", type=float, default=0.007, help="다리 분리에서 잘라낼 안쪽 막의 반폭 (m)")
-    ap.add_argument("--sheet-top-y", type=float, default=0.60, help="이 높이(m) 아래에서 x=0을 가로지르는 다리 사이 막 면을 버린다. 0이면 버리지 않음 (사람 5·7은 0)")
     ap.add_argument("--crotch-max-loop", type=int, default=40, help="사타구니·골반 높이에서 메울 열린 경계 루프의 최대 정점 수")
     ap.add_argument("--sh-blend-lo", type=float, default=-0.04)
     ap.add_argument("--sh-blend-hi", type=float, default=0.07)
@@ -871,7 +875,7 @@ def main():
         v_s, f_s = simplify(v_norm, f, tris)
         # 다리 안쪽 벽을 좌/우 다리로 나눈다 (골반-다리 연결은 유지).
         v_s, f_s, side_hint, leg_stats, seam_info = split_legs_geometry(
-            v_s, f_s, meta["hip_y"] - 0.10, half_width=args.leg_gap, sheet_top_y=args.sheet_top_y)
+            v_s, f_s, meta["hip_y"] - 0.10, half_width=args.leg_gap, web_top_y=args.web_top_y)
         f_s, leg_stats["slivers_removed"] = drop_slivers(v_s, f_s, args.min_edge)
         f_s, leg_stats["islands_removed"] = drop_islands(v_s, f_s, args.min_faces)
         f_s, leg_stats["foot_outliers_removed"] = drop_foot_outliers(v_s, f_s, 0.10 * meta["hip_y"] / 0.93 + 0.02)
