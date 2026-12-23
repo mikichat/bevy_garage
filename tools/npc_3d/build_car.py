@@ -57,6 +57,11 @@ BODY_V = 0.75
 WHEEL_TEX = 256
 WHEEL_HALF = 1.08
 ARCH_SCALE = 1.08
+WHEEL_CYL_SCALE = 1.05      # 바퀴 원통 반지름 배율 (이 안의 차체 삼각형은 버린다)
+FRONT_STEER_M = 0.12        # 앞바퀴 조향 30도를 위한 폭 양쪽 여유 (m)
+ROOF_NY = 0.7               # 지붕 면: 면 법선 y가 이보다 크고
+ROOF_HEIGHT_FRAC = 0.70     # 높이가 차 높이의 이 비율보다 위인 도색 삼각형의 UV를 고정한다 (0.75에서는 검은 띠 4개가 빠졌다)
+SIGNAL_SIDE = {"car_signal_l": 1.0, "car_signal_r": -1.0}   # 방향지시등 재질의 쪽 (x 부호)
 WHEEL_OUT = 0.02            # 바퀴 바깥 면이 차체 벽보다 나오는 양 (m)
 PAINT_DEFAULT = (1.0, 1.0, 1.0)
 EDGE_TRIM = 3               # 사진 가장자리 제외 폭 (px)
@@ -747,6 +752,18 @@ def build_car(args, report):
     # 측면 아치: 아치 원 (32각형)으로 자른다. 삼각형 단위 톱니를 없앤다
     tri_pos, tri_nrm, tri_uvv, tri_mat, side_t = carve_arches(
         tri_pos, tri_nrm, tri_uvv, tri_mat, side_t, [(zc, yc, r) for zc, yc, r in arch], ARCH_SCALE, M=32)
+    # 바퀴 원통 (반지름 WHEEL_CYL_SCALE x r, 앞바퀴는 조향 30도를 위해 폭 양쪽 FRONT_STEER_M 여유) 안에 모두 든 차체 삼각형은 버린다.
+    # 바퀴살 사이로 붉은 차체 조각이 보이지 않고 어두운 라이너만 남는다
+    x_wheel_out = float(wfun(cfg["radius"])) + WHEEL_OUT
+    drop_wheel = np.zeros(len(tri_pos), dtype=bool)
+    for zc, yc, r in arch:
+        margin = FRONT_STEER_M if zc == cfg["front_z"] else 0.0
+        x_lo, x_hi = x_wheel_out - cfg["width"] - margin, x_wheel_out + margin
+        rad = np.hypot(tri_pos[:, :, 1] - yc, tri_pos[:, :, 2] - zc)
+        xa = np.abs(tri_pos[:, :, 0])
+        drop_wheel |= ((rad < WHEEL_CYL_SCALE * r) & (xa >= x_lo) & (xa <= x_hi)).all(axis=1)
+    keep_wheel = ~drop_wheel
+    tri_pos, tri_nrm, tri_uvv, tri_mat, side_t = (a[keep_wheel] for a in (tri_pos, tri_nrm, tri_uvv, tri_mat, side_t))
     # 덮개: 재질 영역마다 얇은 면을 차체에 투사한다 (차체 삼각형은 자르지 않는다)
     def front_to_model(c, r):
         return (c - fxl_) / (fxr_ - fxl_) * W - W / 2, row_to_y(r, tf["rows"], tf["ys"])
@@ -780,6 +797,30 @@ def build_car(args, report):
     decal_geo, (tri_pos, tri_nrm, tri_uvv, tri_mat, side_t), regions = car_decals.project_decals(
         decals, views, shapes, lambda view, c, r: car_decals.decal_uv(dlayout, DW, DH, view, c, r),
         tri_pos, tri_nrm, tri_uvv, tri_mat, side_t)
+    # 방향지시등 면은 제 쪽에만 둔다 (car_signal_l은 x > 0, car_signal_r은 x < 0). 반대쪽 헤드라이트 자리에 섞인 삼각형은 뺀다
+    for sig_mat, sig_sx in SIGNAL_SIDE.items():
+        if sig_mat not in decal_geo:
+            continue
+        sp, sn, su = decal_geo[sig_mat]
+        keep = sp.mean(axis=1)[:, 0] * sig_sx > 0
+        report.setdefault("signal_wrong_side_dropped", {})[sig_mat] = int((~keep).sum())
+        if keep.any():
+            decal_geo[sig_mat] = (sp[keep], sn[keep], su[keep])
+        else:
+            del decal_geo[sig_mat]
+    # 지붕 면 (법선 y > ROOF_NY, 높이 75% 이상)의 도색 삼각형은 옆 중간 높이의 깨끗한 도색 텍셀 한 점으로 UV를 고정한다
+    # (옆 사진 윗부분의 검은 에어컨·몰딩 픽셀이 지붕에 번지는 것을 막는다. 텍스처는 그대로 둔다)
+    tri_n_avg = tri_nrm.mean(axis=1)
+    tri_n_avg = tri_n_avg / np.maximum(np.linalg.norm(tri_n_avg, axis=1, keepdims=True), 1e-12)
+    tri_cy = tri_pos[:, :, 1].mean(axis=1)
+    tri_cz = tri_pos[:, :, 2].mean(axis=1)
+    mid_side = (tri_mat == MAT_PAINT) & side_t & (np.abs(tri_n_avg[:, 0]) > 0.9) & \
+        (np.abs(tri_cy - 0.5 * H) < 0.05 * H) & (np.abs(tri_cz) < 0.25 * L)
+    # 옆 벽의 윗모서리 (지붕 곡면으로 넘어가는 띠)도 옆 사진 윗부분을 받으므로 같이 고정한다
+    roof = (tri_mat == MAT_PAINT) & ((tri_n_avg[:, 1] > ROOF_NY) | side_t) & (tri_cy > ROOF_HEIGHT_FRAC * H)
+    if mid_side.any() and roof.any():
+        clean_uv = np.median(tri_uvv[mid_side].reshape(-1, 2), axis=0)
+        tri_uvv[roof] = clean_uv
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
     body_rows = np.zeros(atlas.shape[:2], dtype=bool)
     body_rows[: int(round(BODY_V * atlas.shape[0]))] = True
@@ -940,6 +981,8 @@ def build_car(args, report):
         add_gap("signal", box_corners(ctr, radii))
     report["part_gap_m"] = {k: [round(min(a for a, _ in v), 4), round(max(b for _, b in v), 4)] for k, v in gaps.items()}
     for mat_name, (dp, dn, du) in decal_geo.items():
+        if mat_name in SIGNAL_SIDE and (dp.mean(axis=1)[:, 0] * SIGNAL_SIDE[mat_name] <= 0).any():
+            raise SystemExit(f"{mat_name} 삼각형이 제 쪽(x 부호)에 없다")
         k = len(dp)
         extra.append(make_primitive(glb, dp.reshape(-1, 3), dn.reshape(-1, 3), du.reshape(-1, 2),
                                     np.arange(k * 3), glb_mats[mat_name]))

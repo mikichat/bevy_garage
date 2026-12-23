@@ -15,7 +15,7 @@ from scipy.spatial import cKDTree
 from car_parts import closest_on_mesh
 from scipy import ndimage as ndi
 from scipy.spatial import Delaunay
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, box
 
 DECAL_MATS = ("car_glass", "car_trim", "car_light_front", "car_light_rear", "car_signal_l", "car_signal_r")
 VIEW_ORDER = ("front", "side", "rear")
@@ -31,7 +31,9 @@ GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 +
 DEPTH_LIM_M = 0.08    # 이웃·부위 기준보다 이만큼 안쪽으로 꺼진 덮개 깊이 점은 고친다
 DIST_LIM_M = 0.03    # 덮개 꼭짓점은 원래 차체 표면에서 이보다 멀면 안 된다 (고정 취소 또는 삼각형 버림)
 NO_LONG_CHECK = {"windshield", "rear_window", "plate"}   # 기울어진 유리·번호판 면은 긴 변 삼각형 제거에서 뺀다
+SIDE_LAMP_SKIP = {("van", "headlight"), ("suv", "headlight"), ("suv", "taillight"), ("bus", "taillight"), ("bus", "headlight")}   # 정면·후면 덮개가 이미 덮는 옆 등화: 옆 덮개를 투사하지 않고 차체 도색으로 둔다
 LONG_EDGE_M = 0.6   # 이보다 긴 변을 가진 덮개 삼각형은 버린다 (등화 안쪽 삼각형은 0.5 m 안팎, 본넷으로 늘어난 것은 0.6 m 넘음)
+ROW_COS = float(np.cos(np.radians(75.0)))   # 행 자르기: 법선이 투영 축과 이보다 작게 cos 하면 (75도 넘게 기운) 그 행은 불합격
 STEEP_COS = float(np.cos(np.radians(80.0)))   # 투영 축과 이보다 작게 cos 하면 80도 넘게 기운 면
 SMALL_AREA_M2 = 0.005  # 이보다 작은 떠 있는 차체 조각은 버린다 (50 cm²)
 EDGE_FILL_PX = 8       # 덮개 다각형 밖 이 픽셀은 안쪽 색으로 채운다
@@ -64,7 +66,9 @@ def load_decals(path, kind):
                 continue
             if r["material"] not in DECAL_MATS:
                 raise ValueError(f"덮개 재질이 아니다: {r['material']} ({kind} {view} {name})")
-            decals.append({"view": view, "mat": r["material"], "pts": pts, "name": name})
+            decals.append({"view": view, "mat": r["material"], "pts": pts, "name": name,
+                           "row_cut": view == "rear" and name == "rear_window",
+                           "skip": view == "side" and (kind, name) in SIDE_LAMP_SKIP})
     return decals, plates
 
 
@@ -350,6 +354,49 @@ def _edge_max(tris):
     return np.linalg.norm(e, axis=2).max(axis=1)
 
 
+def _row_cut_pts(d, vname, view, grid, pos, tri2, w3, sign, direction, pname):
+    """뒤창 윗변 행 자르기: 격자 점마다 (축 방향 보정 뒤) 차체 표면 DIST_LIM_M 이내이고 법선이 투영 축과 75도 이하로 기울었는지 본다.
+    아래에서부터 연속으로 통과하는 행까지만 남긴 다각형을 돌려준다. 자를 행이 없으면 None. 톱니 삼각형을 버리지 않으려는 것이다."""
+    S, NN = grid["S"], grid["NN"]
+    ny, nx = S.shape
+    ii, jj = np.meshgrid(np.arange(ny), np.arange(nx), indexing="ij")
+    cols = (grid["x0"] + jj * GRID_PX).astype(float)
+    rows = (grid["y0"] + ii * GRID_PX).astype(float)
+    inside = shapely.contains_xy(Polygon(d["pts"]).buffer(0), cols.ravel(), rows.ravel()).reshape(ny, nx)
+    if not inside.any():
+        return None
+    ci, cj = ii[inside], jj[inside]
+    ca, cb = view["to_model"](cols[inside], rows[inside])
+    p3 = _to_xyz(pname, ca, cb, sign * (S[ci, cj] + OFFSET_M[vname]))
+    dist, _, _ = closest_on_mesh(p3, pos)
+    far = np.nonzero(dist > DIST_LIM_M)[0]
+    if len(far):
+        ti, bary, okc = cast(np.stack([ca[far], cb[far]], axis=1), tri2[:, 0], tri2[:, 1], tri2[:, 2], w3, sign)
+        s_ax = sign * (bary * w3[ti]).sum(axis=1)
+        hit = far[okc]
+        p3[hit] = _to_xyz(pname, ca[hit], cb[hit], sign * (s_ax[okc] + OFFSET_M[vname]))
+        dist, _, _ = closest_on_mesh(p3, pos)
+    n = NN[ci, cj]
+    n = n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    ok = (dist <= DIST_LIM_M) & (np.abs(n @ np.asarray(direction, float)) >= ROW_COS)
+    bad = np.zeros(ny, dtype=bool)
+    bad[np.unique(ci[~ok])] = True
+    i = ny - 1
+    if bad[i]:
+        return None
+    while i >= 0 and not bad[i]:
+        i -= 1
+    if i < 0:
+        return None
+    y_cut = grid["y0"] + (i + 1) * GRID_PX
+    poly = Polygon(d["pts"]).buffer(0).intersection(box(-1e6, y_cut, 1e6, 1e6))
+    if poly.is_empty:
+        return None
+    if poly.geom_type == "MultiPolygon":
+        poly = max(poly.geoms, key=lambda g: g.area)
+    return np.asarray(poly.exterior.coords)[:-1]
+
+
 def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
     """덮개 삼각형을 만들고 차체를 덮개 경계에서 자른다.
     views: 뷰 -> {"plane": "xy" 또는 "yz", "sides": [(부호, 투영 방향)], "to_model": (열, 행) -> 평면 좌표, "ppm": 픽셀/m}.
@@ -363,7 +410,10 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
     groups = {}
     deco = {}
     # 1) 모든 영역의 부드러운 깊이와 덮개 삼각형은 자르기 전 차체로 구한다
+    recut = {}
     for d in decals:
+        if d.get("skip"):
+            continue
         vname = d["view"]
         view = views[vname]
         h, w = shapes[vname]
@@ -380,6 +430,11 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
             grid = _smooth_grid(region, view, tri2, w3, nrm, sign, (h, w))
             if grid is None:
                 continue
+            if d.get("row_cut"):
+                cut = _row_cut_pts(d, vname, view, grid, pos, tri2, w3, sign, direction, pname)
+                if cut is not None:
+                    recut[id(d)] = cut
+                    break
             tris_px = _decal_mesh(region, spacing)
             if len(tris_px) == 0:
                 continue
@@ -459,6 +514,12 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side):
                             "fixed": nfix, "edge_max": float(edge.max()),
                             "long": long_drop,
                             "faces": len(tg), "steep": steep, "dist_max": dist_max, "discarded": discarded})
+    if recut:   # 자른 다각형으로 한 번 더 투영한다 (자른 뒤에는 row_cut을 끈다)
+        for d in decals:
+            if id(d) in recut:
+                d["pts"] = recut[id(d)]
+                d["row_cut"] = False
+        return project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side)
     # 2) 차체를 덮개 경계에서 자른다 (앞·뒤 먼저, 옆은 나중)
     body = body_orig
     for key in sorted(groups, key=lambda k: (k[0] == "side", k[0], k[1])):
