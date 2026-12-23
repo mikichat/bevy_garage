@@ -724,6 +724,21 @@ def soften_under_chin_normals(v, nrm, neck_y, height, top_y):
     return n, moved
 
 
+def drop_inverted_face_tris(v, f, nrm, neck_y, thr_deg=90.0):
+    """얼굴 앞쪽에서 면 법선이 정점 법선과 thr_deg 넘게 어긋난 삼각형을 뺀다.
+    뒤집힌 작은 삼각형은 정점 법선과 반대로 보여 검은 얼룩이 된다 (정점 법선을 다시 구워도 남아서, 면 자체를 뺀다).
+    """
+    T = v[f]
+    fn = np.cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
+    fn /= np.linalg.norm(fn, axis=1, keepdims=True) + 1e-12
+    vn = nrm[f].mean(1)
+    vn /= np.linalg.norm(vn, axis=1, keepdims=True) + 1e-12
+    c = T.mean(1)
+    head = (c[:, 1] > neck_y - 0.08) & (np.abs(c[:, 0]) < 0.14) & (c[:, 2] > -0.02)
+    bad = head & ((fn * vn).sum(1) < np.cos(np.radians(thr_deg)))
+    return f[~bad], int(bad.sum())
+
+
 def build_person_glb(v_bind, nrm_bind, uv, jidx, jw, faces, J, tex_jpeg, name):
     glb = GlbBuilder()
     img_i = glb.add_image(tex_jpeg, "image/jpeg", name=name + "_albedo")
@@ -929,6 +944,7 @@ def main():
         # 차트 분리 인덱스 재매핑 (f_split의 정점 순서는 orig 순서와 동일)
         v_bind2 = v_bind[orig]; nrm_bind2 = nrm_bind[orig]
         jidx2 = jidx[orig]; jw2 = jw[orig]
+        f_split, lower_info["inverted_face_tris"] = drop_inverted_face_tris(v_bind2, f_split, nrm_bind2, meta["neck_y"])
         glb_bytes = build_person_glb(v_bind2, nrm_bind2, uv, jidx2, jw2, f_split, J_bind, jpeg, suffix)
         with open(glb_path, "wb") as fh:
             fh.write(glb_bytes)
