@@ -42,7 +42,7 @@ python tools/npc_3d/build_person.py --raw <raw.npz> --front <front 컷아웃> --
 
 컷아웃은 `tools/npc_3d/refine_cutout.py`로 먼저 정리한다 (알파 3px 깎기, 배경 halo 제거).
 
-person_2는 `--head-blend nz`로 만든다. 기본(z)은 옆머리에 흰 띠가 생겨 얼굴 3/4이 나빠져서, 이 사람만 노멀 기준 앞/뒤 전환을 쓴다.
+person_2, person_3은 `--head-blend base`로 만든다. 기본(z)은 옆머리와 볼에 흰 띠나 어두운 얼룩이 생겨 얼굴 3/4이 이전보다 나빠져서, 이 두 사람만 이전 머리 혼합을 쓴다.
 
 ## 차량 (car_{kind}.glb, 6종)
 

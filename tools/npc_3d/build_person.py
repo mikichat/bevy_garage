@@ -503,8 +503,8 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend
         ry_a = 0.5 * (top_a - neck_y)
         hb = np.abs(vA[:, 1] - yc_a) < 0.3 * ry_a
         cz_head = float(np.median(vA[hb, 2])) if hb.any() else 0.0
-        if head_blend == "nz":
-            # 노멀 기준 앞/뒤 선택 (이전 방식). 얼굴 3/4에 흰 띠가 생기는 사람만 쓴다.
+        if head_blend == "base":
+            # 이전 방식: 노멀 기준 앞/뒤 선택. 얼굴 3/4이 나빠지는 사람만 쓴다.
             wf_head = smoothstep(-0.75, -0.15, nz)
         else:
             wf_head = smoothstep(cz_head - 0.045, cz_head + 0.045, P[..., 2])
@@ -550,9 +550,18 @@ def bake_texture(vA, nrmA, uv, faces, front, back, size, neck_y=None, head_blend
     # 앞을 보는 텍셀은 앞 사진 색을 그대로 쓴다 (음영 완화·밝기 보정 제외)
     front_only = valid & (wf > 0.98) & (vf > 0.5)
     col = np.where(front_only[..., None], frgb, col)
+    if head_blend == "base":
+        # 이전 방식: 옆면(노멀이 옆)을 넓은 가우시안 평균색으로 흐린다.
+        side = smoothstep(0.55, 0.15, np.abs(nz)) * head * valid
+        if side.any():
+            sig = size / 24.0
+            wv = valid.astype(np.float64)
+            blur = ndi.gaussian_filter(col * wv[..., None], sigma=(sig, sig, 0)) / np.maximum(
+                ndi.gaussian_filter(wv, sig), 1e-6)[..., None]
+            col = col * (1 - side[..., None]) + blur * side[..., None]
     # 머리 옆·뒤(얼굴 평면보다 z가 작은 부분)는 앞/뒤 사진의 실루엣 열이 늘어져 톱니처럼 번진다.
     # 얼굴 앞면(z가 큰 쪽)은 사진을 그대로 두고, 옆·뒤 머리카락만 머리카락 색들의 넓은 평균으로 바꾼다.
-    if neck_y is not None:
+    if neck_y is not None and head_blend != "base":
         side_hair = head * smoothstep(cz_head + 0.065, cz_head + 0.015, P[..., 2]) * valid
         if side_hair.any():
             sig = size / 20.0
@@ -675,7 +684,7 @@ def main():
     ap.add_argument("--sh-blend-hi", type=float, default=0.07)
     ap.add_argument("--rim-px", type=float, default=4.0, help="컷아웃 가장자리에서 안쪽 색으로 바꿀 띠 두께 (px)")
     ap.add_argument("--close-open", type=int, default=1, help="다리 분리로 생긴 열린 절단면을 막는다")
-    ap.add_argument("--head-blend", choices=["z", "nz"], default="z", help="머리 앞/뒤 사진 전환 기준 (z: 머리 중심 위치, nz: 면 노멀)")
+    ap.add_argument("--head-blend", choices=["z", "base"], default="z", help="머리 색 혼합 방식 (z: 머리 중심 위치 기준, base: 이전 노멀 기준 + 옆면 흐림, 얼굴 회귀가 있는 사람용)")
     args = ap.parse_args()
     os.makedirs(args.work_dir, exist_ok=True)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
