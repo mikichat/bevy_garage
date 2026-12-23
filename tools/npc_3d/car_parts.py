@@ -75,25 +75,11 @@ def _lin(a, b):
     return np.asarray(a, dtype=np.float64) + np.asarray(b, dtype=np.float64)
 
 
-def mirror_prims(glb, x_sign, wall_x, y_m, z_m, uv, material):
-    """사이드미러 본체: 차체 벽에서 바깥으로 나온 얇은 상자 (차체 색 재질, 흰 패치 UV)."""
-    center = [x_sign * (wall_x + 0.06), y_m, z_m]
-    axes = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])]
-    return box_prim(glb, center, axes, [0.06, 0.035, 0.07], uv, material)
-
-
 def plate_prim(glb, y_c, z_face, uv, material, w=0.52, h=0.11, x_c=0.0):
     """글자 없는 번호판: 앞면 (z_face) 바로 앞에 놓은 얇은 판 (흰 패치 UV). 중심 x는 x_c다."""
     center = [x_c, y_c, z_face]
     axes = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])]
     return box_prim(glb, center, axes, [w / 2, h / 2, 0.006], uv, material)
-
-
-def handle_prim(glb, x_sign, wall_x, y_h, z_h, uv, material):
-    """문 손잡이: 차체 옆면에 붙은 짧은 상자."""
-    center = [x_sign * (wall_x + 0.01), y_h, z_h]
-    axes = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])]
-    return box_prim(glb, center, axes, [0.01, 0.012, 0.06], uv, material)
 
 
 def arch_span(yc, r_arch, y_min):
@@ -128,73 +114,6 @@ def arch_liner_prim(glb, x_sign, wall_x, yc, zc, r_arch, uv, material, seg=24, d
         tris += t
         uvs += u
     return _prim(glb, tris, uvs, material)
-
-
-def wheel_prims(glb, radius, width, material, rim_frac=0.62, seg=16):
-    """입체 바퀴 두 개 (L, R 메시). 각 메시는 바퀴 전체를 담고, UV만 좌우 대칭으로 바꾼다.
-    반환: {"L": prim, "R": prim} (같은 재질 'wheel')."""
-    hw = width / 2
-    k = 2 * 1.08 * radius
-    ang = np.linspace(0, 2 * math.pi, seg + 1)
-    rim_r = rim_frac * radius
-    hub_r = 0.17 * radius
-    lip_off = 0.03
-    out = {}
-    for name, mirror in (("L", False), ("R", True)):
-        def disc_uv(p):
-            uu = 0.5 + p[2] / k if mirror else 0.5 - p[2] / k
-            return (float(np.clip(uu, 0.02, 0.96)), float(np.clip(0.5 - p[1] / k, 0.02, 0.96)))
-
-        def pt(xv, rho, a):
-            return np.array([xv, rho * math.cos(a), rho * math.sin(a)])
-
-        tris, uvs = [], []
-        X = np.array([1.0, 0.0, 0.0])
-        for s in range(seg):
-            a0, a1 = ang[s], ang[s + 1]
-            # 트레드: 원통 띠 (UV 구석은 검은 텍셀 = 고무 트레드)
-            q = [pt(-hw, radius, a0), pt(hw, radius, a0), pt(hw, radius, a1), pt(-hw, radius, a1)]
-            t, u = _quad(q, np.array([0.0, math.cos((a0 + a1) / 2), math.sin((a0 + a1) / 2)]), [(0.985, 0.985)] * 4)
-            tris += t; uvs += u
-            for sx in (1.0, -1.0):
-                xs = sx * hw
-                # 옆면 고무 환: 림 바깥 ~ 타이어 바깥 (옆 사진 원판의 검은 고무)
-                q = [pt(xs, rim_r, a0), pt(xs, radius, a0), pt(xs, radius, a1), pt(xs, rim_r, a1)]
-                t, u = _quad(q, sx * X, [disc_uv(p) for p in q])
-                tris += t; uvs += u
-                # 림 입술: 림 면과 옆면 고무 환을 잇는 짧은 원통
-                xr = sx * (hw - lip_off)
-                q = [pt(xr, rim_r, a0), pt(xs, rim_r, a0), pt(xs, rim_r, a1), pt(xr, rim_r, a1)]
-                t, u = _quad(q, np.array([0.0, math.cos((a0 + a1) / 2), math.sin((a0 + a1) / 2)]), [disc_uv(p) for p in q])
-                tris += t; uvs += u
-                # 림 면: 옆면보다 lip_off만큼 안쪽 원판 (부채꼴)
-                c = np.array([xr, 0.0, 0.0])
-                q = [c, pt(xr, rim_r, a0), pt(xr, rim_r, a1)]
-                t, u = _tri(q[0], q[1], q[2], sx * X, [disc_uv(p) for p in q])
-                tris += t; uvs += u
-        for sx in (1.0, -1.0):
-            xr = sx * (hw - lip_off)
-            # 허브 캡: 작은 원판과 짧은 벽
-            for s in range(seg):
-                a0, a1 = ang[s], ang[s + 1]
-                xh = sx * (hw - 0.005)
-                c = np.array([xh, 0.0, 0.0])
-                q = [c, pt(xh, hub_r, a0), pt(xh, hub_r, a1)]
-                t, u = _tri(q[0], q[1], q[2], sx * X, [disc_uv(p) for p in q])
-                tris += t; uvs += u
-            # 림 살 5개: 림 면 위에 얕게 솟은 상자 (바깥 면이 림 면보다 2 cm 나온다)
-            for sp in range(5):
-                a = 2 * math.pi * sp / 5 + 0.3
-                ur = np.array([0.0, math.cos(a), math.sin(a)])
-                ut = np.array([0.0, -math.sin(a), math.cos(a)])
-                rc = 0.5 * (hub_r + rim_r)
-                center = np.array([sx * (hw - lip_off + 0.01), 0.0, 0.0]) + rc * ur
-                axes = [X * sx, ur, ut]
-                half = [0.02, 0.5 * (rim_r - hub_r), 0.045 * radius]
-                box_t, box_u = _box(center, axes, half, disc_uv(center))
-                tris += box_t; uvs += box_u
-        out[name] = _prim(glb, tris, uvs, material)
-    return out
 
 
 def ellipsoid_grid(center, radii, seg=12, rings=6):
@@ -238,20 +157,6 @@ def box_corners(center, half):
     c = np.asarray(center, dtype=np.float64)
     h = np.asarray(half, dtype=np.float64)
     return np.array([c + np.array([sx, sy, sz]) * h for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
-
-
-def mirror_parts(glb, sign, P, uv, material, radii=(0.05, 0.04, 0.075), stalk=0.012, seg=10, rings=5):
-    """사이드미러: 차체 표면 점 P에서 짧은 받침대를 뻗고 그 끝에 타원체 하우징을 단다. 반환: (prim 목록, 검사용 점)."""
-    P = np.asarray(P, dtype=np.float64)
-    rx = radii[0]
-    C = P + np.array([sign * rx, 0.0, 0.0])
-    axes = [np.array([1.0, 0, 0]), np.array([0, 1.0, 0]), np.array([0, 0, 1.0])]
-    stalk_c = P + np.array([sign * rx / 2, 0.0, 0.0])
-    prims = [ellipsoid_prim(glb, C, radii, uv, material, seg=seg, rings=rings),
-             box_prim(glb, stalk_c, axes, [rx / 2, stalk, stalk], uv, material)]
-    V, _, _ = ellipsoid_grid(C, radii, seg=seg, rings=rings)
-    pts = np.vstack([V, P[None, :], box_corners(stalk_c, [rx / 2, stalk, stalk])])
-    return prims, pts
 
 
 def _clip_halfplane(poly, a, b, keep_left):
