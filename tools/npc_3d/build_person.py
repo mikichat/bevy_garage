@@ -693,23 +693,28 @@ def encode_jpeg(rgb_float, quality, path=None):
 
 
 def soften_under_chin_normals(v, nrm, neck_y, height, top_y):
-    """턱 아래 검은 선: 턱밑-목 이음매의 아래를 향한 정점 법선이 방향광을 못 받아
-    게임에서 검은 띠로 보이는 것을, 앞·위를 향하는 법선으로 부드럽게 기울인다.
-    (기하·실루엣·가중치는 그대로, 셰이딩 법선만 바꾼다)
+    """턱 밑면의 검은 띠 보정 (셰이딩 법선만 바꾼다. 기하·실루엣·가중치는 그대로).
+
+    아래를 뚜렷이 향하고(n.y -0.35 -> -0.7) 앞을 덜 향한(n.z 0.45 -> 0.15) 정점만 앞·위로 기운다.
+    높이·좌우·앞뒤 경계는 0으로 부드럽게 줄어 경계에 계단이 생기지 않는다.
+    입·볼·턱 앞면처럼 앞을 향한 정점(n.z가 큰 정점)은 법선을 건드리지 않는다.
     """
     n = nrm / (np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-9)
     yc = 0.5 * (top_y + neck_y)
     ry = 0.5 * (top_y - neck_y)
     hb = np.abs(v[:, 1] - yc) < 0.3 * ry
     cz = float(np.median(v[hb, 2])) if hb.any() else 0.0
-    band = ((np.abs(v[:, 0]) < 0.056 * height) & (v[:, 1] > neck_y + 0.004) & (v[:, 1] < neck_y + 0.062)
-            & (v[:, 2] > cz + 0.014) & (n[:, 1] < -0.05))
-    moved = int(band.sum())
+    dy = v[:, 1] - neck_y
+    w = (smoothstep(-0.35, -0.7, n[:, 1])
+         * (1.0 - smoothstep(0.15, 0.45, n[:, 2]))
+         * smoothstep(0.0, 0.012, dy) * (1.0 - smoothstep(0.048, 0.07, dy))
+         * smoothstep(0.095, 0.075, np.abs(v[:, 0]))
+         * smoothstep(cz - 0.03, cz + 0.02, v[:, 2]))
+    moved = int((w > 1e-3).sum())
     if moved:
-        w = np.clip(-n[band, 1] / 0.45, 0.0, 1.0)[:, None]
         up = np.array([0.0, 1.15, 0.62])
-        nn = n[band] + w * up[None, :]
-        n[band] = nn / (np.linalg.norm(nn, axis=1, keepdims=True) + 1e-9)
+        nn = n + w[:, None] * up[None, :]
+        n = nn / (np.linalg.norm(nn, axis=1, keepdims=True) + 1e-9)
     return n, moved
 
 
