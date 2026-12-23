@@ -306,17 +306,24 @@ def front_width(mask, W, H, kind):
     return ys, hs
 
 
-def side_profile(mask, amap, H, ground_px, top_px, hpx, wheel_cols, wheel_r_px):
-    """옆 실루엣의 top(z), bot(z) (m). z 오름차순."""
+def side_profile(mask, amap, H, ground_px, top_px, hpx, wheel_cols, wheel_r_px, rear_min_col_frac=0.0):
+    """옆 실루엣의 top(z), bot(z) (m). z 오름차순.
+    rear_min_col_frac > 0이면 뒤쪽 끝에서 세로 칸 높이가 최대의 이 비율보다 낮은 열은 지붕 윤곽에서 뺀다
+    (버스 뒤 끝의 둥근 바닥 모서리만 남은 열이 지붕을 뒤로 끌어내리지 않게)."""
     x0, y0, x1, y1 = bbox_of(mask)
     cols = np.arange(x0, x1 + 1)
     top_row = np.full(len(cols), np.nan)
     bot_row = np.full(len(cols), np.nan)
+    col_h = np.zeros(len(cols))
     for i, c in enumerate(cols):
         rows = np.where(mask[:, c])[0]
         if len(rows):
             top_row[i] = rows.min()
             bot_row[i] = rows.max()
+            col_h[i] = len(rows)
+    if rear_min_col_frac > 0:
+        rear = np.arange(len(cols)) > 0.85 * len(cols)
+        top_row[rear & (col_h < rear_min_col_frac * col_h.max())] = np.nan
     on_wheel = np.zeros(len(cols), dtype=bool)
     for wc in wheel_cols:
         on_wheel |= np.abs(cols - wc) < 1.15 * wheel_r_px
@@ -723,7 +730,8 @@ def build_car(args, report):
                           "rear": [round(float(xr), 1), round(float(ground - r_px), 1), round(float(r_px), 1)],
                           "ground_px": ground}
 
-    zc, top_m, bot_m = side_profile(msk_s, amap, H, ground, y0, hpx, [xf, xr], r_px)
+    zc, top_m, bot_m = side_profile(msk_s, amap, H, ground, y0, hpx, [xf, xr], r_px,
+                                    rear_min_col_frac=0.55 if kind == "bus" else 0.0)
     yf, hf = front_width(msk_f, W, H, kind)
     wfun = lambda hh: np.interp(hh, yf, hf)
     wfun_r = None
