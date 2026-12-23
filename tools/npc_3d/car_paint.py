@@ -30,8 +30,16 @@ CAP_COLS = 1024               # 앞·뒤 덮개 열 수 (u < 0.5)
 ARCH_SCALE = 1.08             # 바퀴 아치 원 배율 (build_car.ARCH_SCALE)
 BOTTOM_FRAC = 0.10            # 맨 아래 부드러운 어둡게 띠 (높이 비율)
 BOTTOM_DARK = 0.20            # 맨 아래에서 어두워지는 양 (1 - 0.20 = 0.80 배, 버스 옆 띠를 줄이려고 0.42에서 낮춤)
-ARCH_FADE = 0.55              # 아치 반지름 바깥으로 부드럽게 풀리는 폭 (반지름 배)
-ARCH_DARK = 0.34              # 아치 안쪽 밝기 배율
+ARCH_FADE_M = 0.025          # 아치 반지름 바깥으로 부드럽게 풀리는 폭 (m, 2~3 cm)
+ARCH_DARK = 0.85             # 아치 안쪽 밝기 배율
+ARCH_RIM_M = 0.01            # 아치 테두리 선: 반지름 안팎 1 cm는 사진 원색을 그대로 둔다
+PART_LUM = 0.45              # 부품: 도색보다 뚜렷하게 어두운 밝기 (Y < 0.45)
+PART_SAT = 0.35              # 부품: 채도 (HSV S) 0.35 초과
+PART_MIN_AREA = 0.0015       # 부품 최소 넓이 (m², 15 cm²)
+PART_MARGIN_M = 0.01         # 부품 가장자리 1 cm는 원색 그대로 둔다
+LINE_MIN_LEN_M = 0.20        # 남길 선: 길이 20 cm 이상이고
+FRONT_SEAM_ZONE_M = 0.35     # 앞 모서리 (끝에서 35 cm)에서는 이음선을 긋지 않는다
+LINE_STRAIGHT = 0.15         # 폭/길이 15% 이하인 거의 곧은 선만 남긴다
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
 HOUGH_MIN_LEN = 36            # Hough 최소 직선 길이 (px)
@@ -165,8 +173,21 @@ def _trace_line(ev, seg):
     return np.stack([qq, pp], axis=1)
 
 
-def seam_alpha(region, suppress=None):
-    """영역에서 뽑은 이음선을 이어진 능선으로 다시 그려 0..1 안티앨리즈 알파 지도를 돌려준다."""
+def _extents(x, y):
+    """점들 (x, y)를 주축·부축으로 나눈 펼침 (major, minor), m 단위."""
+    pts = np.stack([np.asarray(x, np.float64), np.asarray(y, np.float64)], axis=1)
+    c = pts - pts.mean(axis=0)
+    _, v = np.linalg.eigh(c.T @ c)
+    proj = c @ v
+    return float(np.ptp(proj[:, 1])), float(np.ptp(proj[:, 0]))
+
+def _is_long_straight(x, y):
+    major, minor = _extents(x, y)
+    return major >= LINE_MIN_LEN_M and minor <= LINE_STRAIGHT * major
+
+def seam_alpha(region, pr, pc, suppress=None):
+    """영역에서 뽑은 이음선 중 길이 20 cm 이상이고 거의 곧은 것만 이어진 능선으로 다시 그린다.
+    휘어진 선 (얼룩 경계, 등화 윤곽)은 버린다. pr·pc는 행·열 한 칸의 길이 (m). 0..1 안티앨리즈 알파 지도를 돌려준다."""
     ev, strong = _line_evidence(region, suppress)
     h, w = region.shape[:2]
     canvas = np.zeros((h * LINE_DRAW_SCALE, w * LINE_DRAW_SCALE), dtype=np.uint8)
@@ -174,12 +195,51 @@ def seam_alpha(region, suppress=None):
         if np.hypot(seg[2] - seg[0], seg[3] - seg[1]) < HOUGH_MIN_LEN * 0.8:
             continue
         path = _trace_line(ev, seg)
-        if path is None:
+        if path is None or not _is_long_straight(path[:, 0] * pc, path[:, 1] * pr):
             continue
         pts = np.round(path * LINE_DRAW_SCALE).astype(np.int32).reshape(-1, 1, 2)
         cv2.polylines(canvas, [pts], False, 255, thickness=3, lineType=cv2.LINE_AA)
     return cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
+def _part_mask(region, area, pr, pc, excl=None):
+    """사진 색 영역에서 부품을 찾는다. 도색보다 뚜렷하게 어둡거나 (Y < PART_LUM) 채도가 높은 (S > PART_SAT) 덩어리 가운데
+    넓이 PART_MIN_AREA 이상인 것, 또는 길이 20 cm 이상의 거의 곧은 가는 선이다. excl은 찾지 않을 구역 (바퀴 둘레).
+    area는 텍셀 넓이 (m²), pr·pc는 행·열 한 칸의 길이 (m)."""
+    lum = region @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    mx = region.max(axis=2)
+    mn = region.min(axis=2)
+    sat = (mx - mn) / np.maximum(mx, 1e-6)
+    cand = (lum < PART_LUM) | (sat > PART_SAT)
+    if excl is not None:
+        cand &= ~excl
+    keep = np.zeros(cand.shape, dtype=bool)
+    lab, n = ndi.label(cand, structure=np.ones((3, 3), dtype=bool))
+    if n == 0:
+        return keep
+    flat = lab.ravel()
+    counts = np.bincount(flat, minlength=n + 1)
+    areas = np.bincount(flat, weights=area.ravel(), minlength=n + 1)
+    big = areas >= PART_MIN_AREA
+    big[0] = False
+    keep |= big[lab]
+    small = (~big) & (counts >= 30)
+    small[0] = False
+    order = np.argsort(flat, kind="stable")
+    starts = np.concatenate([[0], np.cumsum(counts)])
+    w = cand.shape[1]
+    for l in np.nonzero(small)[0]:
+        idx = order[starts[l]:starts[l + 1]]
+        r, c = np.divmod(idx, w)
+        if _is_long_straight(c * pc, r * pr):
+            keep[r, c] = True
+    return keep
+
+def _margin(keep, pr, pc):
+    """부품 밖으로 PART_MARGIN_M (1 cm) 안쪽까지 포함한 마스크."""
+    if not keep.any():
+        return keep
+    d = ndi.distance_transform_edt(~keep, sampling=(pr, pc))
+    return keep | (d <= PART_MARGIN_M)
 
 def _rounded_rect_points(cx, cy, w, h, angle_deg, radius_frac=0.32, per_corner=10):
     """모서리가 둥근 사각형 둘레 점 (k, 2)."""
@@ -234,7 +294,7 @@ def _cap_y(rows, size, height):
 
 def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None):
     """도색 아틀라스를 정리한 새 배열을 돌려준다 (입력 atlas는 바꾸지 않는다).
-    atlas: (S, S, 3) 0..1 float (sRGB 인코딩 그대로), body_mask: True인 행 (v < BODY_V),
+    atlas: (S, S, 3) 0..1 float (sRGB 인코딩 그대로), body_mask: True인 행 (v < BODY_V) (쓰지 않는다),
     grid: 차체 단면 그리드 (nst, LOOP+1, 3) m, arch: [(z, y, r), ...] 바퀴 아치 중심과 바퀴 반지름 (m),
     kind: 차종 이름 (주유구처럼 따로 그리는 디테일 표를 고를 때만 쓴다. 없어도 된다)."""
     src = np.asarray(atlas, dtype=np.float32)
@@ -244,32 +304,55 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None):
     ys_all = g[..., 1]
     h_est = float(ys_all.max())                     # 지붕 높이 (m)
     y_min = float(ys_all.min())
+    w_est = float(g[..., 0].max() - g[..., 0].min())  # 차 폭 (m)
 
     out = src.copy()
-    # ---- 1. 옆면 띠: 바탕 + 맨 아래/아치 부드러운 어둡게 ----
+    keep = np.zeros((size, size), dtype=bool)       # True: 사진 원색을 그대로 둔다 (부품, 아치 테두리)
+    # 한 칸의 실제 길이 (m): 옆면 띠는 그리드에서, 덮개는 높이·폭을 덮개 열·행 수로 나눈다
     P = _side_positions(g, rows, size)              # (rows, size, 3)
     y, z = P[..., 1], P[..., 2]
+    dpc = np.gradient(P, axis=1)
+    dpr = np.gradient(P, axis=0)
+    pc_b = float(np.median(np.linalg.norm(dpc, axis=-1)))
+    pr_b = float(np.median(np.linalg.norm(dpr, axis=-1)))
+    area_b = np.linalg.norm(np.cross(dpc, dpr), axis=-1).astype(np.float32)
+    pr_c = h_est / (size - rows)
+    pc_c = w_est / (CAP_COLS // 2)
+    # ---- 1. 옆면 띠: 바탕 + 맨 아래 부드러운 어둡게 + 바퀴 아치 감쇠 ----
     s_hi = np.clip((y - y_min) / max(h_est - y_min, 1e-6), 0.0, 1.0)
     f_bottom = 1.0 - BOTTOM_DARK * (1.0 - _smoothstep(s_hi / BOTTOM_FRAC)) ** 1.2
     f_arch = np.ones((rows, size), dtype=np.float32)
-    arch_zone = np.zeros((rows, size), dtype=bool)  # 선을 넣지 않을 구역
+    arch_zone = np.zeros((rows, size), dtype=bool)  # 부품·선을 찾지 않을 구역
     for zc, yc, r in arch:
-        r_eff = ARCH_SCALE * float(r)
+        rr = ARCH_SCALE * float(r)
         dist = np.sqrt((y - float(yc)) ** 2 + (z - float(zc)) ** 2)
-        t = np.clip((dist - r_eff) / (ARCH_FADE * r_eff), 0.0, 1.0)
+        t = np.clip((dist - rr) / ARCH_FADE_M, 0.0, 1.0)
         fa = ARCH_DARK + (1.0 - ARCH_DARK) * _smoothstep(t)
         f_arch = np.minimum(f_arch, fa)
-        arch_zone |= dist < (1.0 + ARCH_FADE) * r_eff
+        arch_zone |= dist < rr + ARCH_FADE_M
+        keep[:rows] |= np.abs(dist - rr) <= ARCH_RIM_M   # 아치 테두리 선은 원색
     fade = f_bottom * f_arch
     out[:rows] = BASE[None, None, :] * fade[..., None]
     # ---- 2. 앞·뒤 덮개: 바탕 + 맨 아래 부드러운 어둡게 ----
     ycap = _cap_y(size - rows, size, h_est)[:, None]
     f_cap = 1.0 - BOTTOM_DARK * (1.0 - _smoothstep((ycap / h_est) / BOTTOM_FRAC)) ** 1.2
     out[rows:, :CAP_COLS] = BASE[None, None, :] * f_cap[..., None]
-    # ---- 3. 선: 원본에서 뽑아 바탕 위에 다시 입힌다 ----
-    side_sup = arch_zone | (s_hi < BOTTOM_FRAC * 0.75)
+    # ---- 3. 부품 보존: 어둡거나 채도 높은 큰 덩어리와 곧은 긴 선은 원색으로 둔다 (가장자리 1 cm 포함) ----
+    keep[:rows] |= _part_mask(src[:rows], area_b, pr_b, pc_b, excl=arch_zone)
+    half = CAP_COLS // 2
+    area_c = np.full((size - rows, half), pr_c * pc_c, dtype=np.float32)
+    for c0 in (0, half):
+        sl = np.s_[rows:, c0:c0 + half]
+        keep[sl] |= _part_mask(src[sl], area_c, pr_c, pc_c)
+    keep[:rows] = _margin(keep[:rows], pr_b, pc_b)
+    for c0 in (0, half):
+        sl = np.s_[rows:, c0:c0 + half]
+        keep[sl] = _margin(keep[sl], pr_c, pc_c)
+    # ---- 4. 이음선: 곧고 긴 것만 다시 입힌다 (얼룩 경계 같은 휘어진 선은 버린다) ----
+    front_zone = z > (float(z.max()) - FRONT_SEAM_ZONE_M)   # 앞 모서리: 얼룩 경계가 선으로 남던 곳, 선을 긋지 않는다
+    side_sup = arch_zone | (s_hi < BOTTOM_FRAC * 0.75) | front_zone
     alpha = np.zeros((size, size), dtype=np.float32)
-    alpha[:rows] = seam_alpha(src[:rows], side_sup)
+    alpha[:rows] = seam_alpha(src[:rows], pr_b, pc_b, side_sup)
     flap = FUEL_FLAPS.get(kind)
     if flap is not None:
         cx, cy, w, h, ang = flap
@@ -277,9 +360,11 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None):
         poly_l = poly_r.copy()
         poly_l[:, 1] = SIDE_MIRROR_ROW - poly_l[:, 1]
         alpha[:rows] = np.maximum(alpha[:rows], _shape_alpha(rows, size, [poly_r, poly_l]))
-    cap_sup = np.broadcast_to(ycap < BOTTOM_FRAC * 0.75 * h_est, (size - rows, CAP_COLS))
-    alpha[rows:, :CAP_COLS] = seam_alpha(src[rows:, :CAP_COLS], cap_sup)
+    cap_sup = np.broadcast_to(ycap < BOTTOM_FRAC * 0.75 * h_est, (size - rows, CAP_COLS)).copy()
+    cap_sup[:, :CAP_COLS // 2] = True   # 앞 덮개에는 선을 긋지 않는다 (보닛 틈선은 옆면 띠에 있다)
+    alpha[rows:, :CAP_COLS] = seam_alpha(src[rows:, :CAP_COLS], pr_c, pc_c, cap_sup)
     out = out * (1.0 - LINE_DARK * alpha[..., None])
-    # ---- 4. 자유 영역은 원본 유지 ----
+    out = np.where(keep[..., None], src, out)
+    # ---- 5. 자유 영역은 원본 유지 ----
     out[rows:, CAP_COLS:] = src[rows:, CAP_COLS:]
     return np.clip(out, 0.0, 1.0).astype(np.float32)
