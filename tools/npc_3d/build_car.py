@@ -853,7 +853,8 @@ def build_car(args, report):
             decal_geo[sig_mat] = (sp[keep], sn[keep], su[keep])
         else:
             del decal_geo[sig_mat]
-    # 지붕 면 (법선 y > ROOF_NY, 높이 75% 이상)의 도색 삼각형은 옆 중간 높이의 깨끗한 도색 텍셀 한 점으로 UV를 고정한다
+    # 지붕 UV 고정: 도색 삼각형 중 높이가 ROOF_HEIGHT_FRAC x H보다 위인 것은 옆 중간 높이의 깨끗한 도색 텍셀 한 점으로 고정한다.
+    # 기준은 높이 하나다. 법선으로 가르면 옆면과 지붕이 만나는 띠에서 삼각형마다 번갈아 적용돼 톱니 줄무늬가 생긴다 (승합차).
     # (옆 사진 윗부분의 검은 에어컨·몰딩 픽셀이 지붕에 번지는 것을 막는다. 텍스처는 그대로 둔다)
     tri_n_avg = tri_nrm.mean(axis=1)
     tri_n_avg = tri_n_avg / np.maximum(np.linalg.norm(tri_n_avg, axis=1, keepdims=True), 1e-12)
@@ -861,8 +862,7 @@ def build_car(args, report):
     tri_cz = tri_pos[:, :, 2].mean(axis=1)
     mid_side = (tri_mat == MAT_PAINT) & side_t & (np.abs(tri_n_avg[:, 0]) > 0.9) & \
         (np.abs(tri_cy - 0.5 * H) < 0.05 * H) & (np.abs(tri_cz) < 0.25 * L)
-    # 옆 벽 (side_t)은 고정하지 않고 사진 텍스처를 그대로 쓴다. 옆 벽까지 넣으면 삼각형마다 다른 텍셀이 번갈아 붙어 승합차 옆면에 세로 줄무늬가 생긴다
-    roof = (tri_mat == MAT_PAINT) & (tri_n_avg[:, 1] > ROOF_NY) & (tri_cy > ROOF_HEIGHT_FRAC * H)
+    roof = (tri_mat == MAT_PAINT) & (tri_cy > ROOF_HEIGHT_FRAC * H)
     # 보닛: 앞쪽 위 도색 (지붕 UV 고정 텍셀의 밝기 기준)
     hood = (tri_mat == MAT_PAINT) & (tri_n_avg[:, 1] > ROOF_NY) & (tri_cz > 0.25 * L) & (tri_cy < 0.8 * H)
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
@@ -935,7 +935,6 @@ def build_car(args, report):
             "pbrMetallicRoughness": {"baseColorFactor": [rgb, rgb, rgb, 1.0],
                                      "metallicFactor": metal, "roughnessFactor": rough},
         })
-
 
     body_prims = []
     tri_by_mat = {}
