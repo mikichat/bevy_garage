@@ -66,6 +66,7 @@ ROOF_NY = 0.7               # 지붕 면: 면 법선 y가 이보다 크고
 ROOF_HEIGHT_FRAC = 0.70     # 높이가 차 높이의 이 비율보다 위인 도색 텍셀은 지붕 색으로 바꾼다 (0.75에서는 검은 띠 4개가 빠졌다)
 ROOF_TOL = 0.10             # 지붕에 고정한 텍셀의 밝기가 보닛·문 중앙값에서 이 비율을 넘으면 빌드를 실패시킨다
 ROOF_BLEND_M = 0.10         # 지붕 색으로 바꾸는 높이 경계는 텍셀 단위로 이 거리(m) 동안 부드럽게 섞는다
+ROOF_Y_REF_FRAC = {"truck": 0.88}   # 지붕 색으로 바꾸는 높이 기준 (차 높이 비율). 트럭은 지붕 가장자리 도색 외곽선을 덮는다
 SIGNAL_SIDE = {"car_signal_l": 1.0, "car_signal_r": -1.0}   # 방향지시등 재질의 쪽 (x 부호)
 WHEEL_OUT = 0.02            # 바퀴 바깥 면이 차체 벽보다 나오는 양 (m)
 PAINT_DEFAULT = (1.0, 1.0, 1.0)
@@ -407,7 +408,15 @@ def grid_normals(grid, center):
     sign = np.sign(np.einsum("ijk,ijk->ij", acc, grid - np.asarray(center)))
     sign[sign == 0] = 1.0
     acc = acc * sign[..., None]
-    return acc / np.maximum(np.linalg.norm(acc, axis=-1, keepdims=True), 1e-12)
+    n = acc / np.maximum(np.linalg.norm(acc, axis=-1, keepdims=True), 1e-12)
+    # 바닥 옆 모서리 정점(j=0, j=LOOP-2) 법선은 옆면 방향 수평으로 둔다.
+    # 옆면과 바닥면을 평균한 사선 법선은 아래로 뾰족한 어두운 삼각 톱니를 만든다 (승합차 밑단).
+    for j in (0, LOOP - 2):
+        vx = n[:, j, 0].copy(); vz = n[:, j, 2].copy()
+        ln = np.maximum(np.hypot(vx, vz), 1e-12)
+        n[:, j, 0] = vx / ln; n[:, j, 1] = 0.0; n[:, j, 2] = vz / ln
+    n[:, -1] = n[:, 0]
+    return n
 
 
 def sample_channels(img, rows, cols):
@@ -744,6 +753,10 @@ def build_car(args, report):
     # 지붕 윤곽: 중앙값 필터로 튀는 정점을 없앤 뒤 완만하게 한다 (뒤 모서리의 뾰족한 조각 원인)
     tops = np.clip(ndi.gaussian_filter1d(ndi.median_filter(np.interp(zs, zc, top_m), size=7, mode="nearest"), 2.0, mode="nearest"), SILL + 0.3, H)
     bots = np.clip(np.interp(zs, zc, bot_m), SILL * 0.6, SILL + 0.1)
+    if kind in ("bus", "van"):
+        # 바퀴 그림자·바퀴 열 보간으로 꺼진 밑선을 편다 (버스 문 아래·앞바퀴 뒤 물결, 승합차 밑단 노치)
+        bots = np.maximum(bots, SILL * 0.95)
+        bots = ndi.gaussian_filter1d(bots, 1.2, mode="nearest")
     e_rear = np.clip((-zs - (L / 2 - 0.35)) / 0.35, 0, 1)      # 뒤 끝 아래 모서리를 올려 상자 바닥을 둥글린다 (뒤쪽만)
     bots = bots + 0.10 * e_rear ** 2
 
@@ -874,7 +887,10 @@ def build_car(args, report):
     tri_pos = all_v[tri_view]
     tri_nrm = all_n[tri_view]
     tri_uvv = all_uv[tri_view]
-    side_t = np.abs(tri_nrm.mean(axis=1)[:, 0]) > 0.5
+    # 옆면 판정은 면 법선으로 한다 (바닥면 삼각형은 yz 투영 면적이 0이라 아치 자르기에서 빼야 한다)
+    fn0 = np.cross(tri_pos[:, 1] - tri_pos[:, 0], tri_pos[:, 2] - tri_pos[:, 0])
+    fn0 = fn0 / np.maximum(np.linalg.norm(fn0, axis=1, keepdims=True), 1e-12)
+    side_t = np.abs(fn0[:, 0]) > 0.5
     # 측면 아치: 아치 원 (32각형)으로 자른다. 삼각형 단위 톱니를 없앤다
     tri_pos, tri_nrm, tri_uvv, tri_mat, side_t = carve_arches(
         tri_pos, tri_nrm, tri_uvv, tri_mat, side_t, [(zc, yc, r) for zc, yc, r in arch], ARCH_SCALE, M=32)
@@ -958,12 +974,26 @@ def build_car(args, report):
     side_zones = side_zones_from_regions(args.regions or REGION_FILE, kind, rgb_s, amap, ground, hpx, H)
     atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind, side_zones=side_zones)
     # 지붕 UV 고정: 최종 아틀라스(도색 정리 뒤)에서 옆 중간 높이 도색 텍셀 하나를 고른다 (정리 뒤에 골라야 밝기가 맞다)
-    if mid_side.any() and roof.any() and hood.any():
-        roof_uv, roof_info = pick_clean_uv(atlas, tri_uvv[mid_side].reshape(-1, 2),
-                                           tri_uvv[hood].reshape(-1, 2), tri_uvv[mid_side].reshape(-1, 2))
+    roof_uv = None
+    if mid_side.any() and roof.any():
+        if kind == "truck":
+            # 트럭은 보닛이 없어 문 밝기(0.878)가 지붕 흰색(1.0)과 다르다. 지붕 삼각형의 밝은 텍셀을 그대로 지붕 색으로 쓴다.
+            ruv = tri_uvv[roof].reshape(-1, 2)
+            tc = np.clip((ruv[:, 0] * ATLAS).astype(int), 0, ATLAS - 1)
+            tr_ = np.clip((ruv[:, 1] * ATLAS).astype(int), 0, ATLAS - 1)
+            rcol = atlas[tr_, tc]
+            rlum = rcol.mean(axis=1)
+            hi = rlum >= np.median(rlum)
+            roof_rgb = np.median(rcol[hi], axis=0)
+            ri = np.nonzero(hi)[0][int(np.argmin(np.abs(rlum[hi] - float(np.median(rlum[hi])))))]
+            roof_uv = ruv[ri]
+            roof_info = {"roof_median": round(float(np.median(rlum[hi])), 4), "texels": int(len(ruv))}
+        else:
+            door_uv = tri_uvv[mid_side].reshape(-1, 2)
+            roof_uv, roof_info = pick_clean_uv(atlas, door_uv, tri_uvv[hood].reshape(-1, 2), door_uv)
+            roof_rgb = atlas[int(roof_uv[1] * ATLAS), int(roof_uv[0] * ATLAS)]
         # 지붕 색은 텍셀 높이로 부드럽게 섞어 칠한다 (삼각형 UV 고정을 쓰지 않는다: 경계 삼각형 톱니 줄무늬 방지)
-        roof_rgb = atlas[int(roof_uv[1] * ATLAS), int(roof_uv[0] * ATLAS)]
-        atlas = blend_roof_band(atlas, grid, roof_rgb, ROOF_HEIGHT_FRAC * H, H)
+        atlas = blend_roof_band(atlas, grid, roof_rgb, ROOF_Y_REF_FRAC.get(kind, ROOF_HEIGHT_FRAC) * H, H)
         report["roof_uv"] = roof_info
     report["decal_cover_pct"] = car_decals.cover_check(regions, tri_pos)
     report["decal_check"] = car_decals.decal_summary(regions)
@@ -1125,6 +1155,59 @@ def build_car(args, report):
         extra.append(ellipsoid_prim(glb, ctr, radii, AMBER_UV, mat_sig, seg=8, rings=4))
         add_gap("signal", box_corners(ctr, radii))
     report["part_gap_m"] = {k: [round(min(a for a, _ in v), 4), round(max(b for _, b in v), 4)] for k, v in gaps.items()}
+    # 지붕 가장자리로 감싸 올라간 덮개 삼각형은 지우면 차체를 눌러 만든 홈이 드러난다.
+    # 같은 자리를 차체 도색(깨끗한 지붕 텍셀)으로 다시 칠해 덮는다 (재질은 car_paint, 아틀라스는 차체 것).
+    wrap_parts = []
+    if roof_uv is not None:
+        from scipy.spatial import cKDTree
+        bk = grid[:, :LOOP, :].reshape(-1, 3)
+        bn = nrm[:, :LOOP, :].reshape(-1, 3)
+        kd = cKDTree(bk)
+
+        def wrap_sel(dp, dn):
+            tri = dp
+            cen = tri.mean(axis=1)
+            fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            fn = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+            vn = dn.mean(axis=1)
+            sg = np.sign(np.einsum("ij,ij->i", fn, vn)); sg[sg == 0] = 1.0
+            fn = fn * sg[:, None]
+            _, bi = kd.query(cen)
+            bny = bn[bi, 1]; bnx = np.abs(bn[bi, 0])
+            x, y, z = cen[:, 0], cen[:, 1], cen[:, 2]
+            if kind == "bus":        # 지붕 앞뒤 돔으로 넘어온 유리 덮개
+                return (fn[:, 1] > 0.45) & (y > 0.72 * H)
+            if kind == "van":        # 앞유리 상단(지붕 앞 능선) + 옆 유리 상단 지붕 모서리
+                return ((fn[:, 1] > 0.50) & (z > 0.9) & (y > 0.77 * H)) | \
+                       ((np.abs(fn[:, 0]) > 0.50) & (fn[:, 1] > 0.20) & (y > 0.79 * H))
+            if kind == "sedan":      # 지붕 가장자리 재도색은 창문을 지워 흰 구멍이 생겨 제외한다
+                return np.zeros(len(y), dtype=bool)
+            if kind == "truck":      # 트럭은 지붕 가장자리 도색만 섞는다 (앞유리 검은 테두리는 그대로 둔다)
+                return np.zeros(len(y), dtype=bool)
+            return np.zeros(len(y), dtype=bool)
+
+        for mat_name in list(decal_geo.keys()):
+            if mat_name not in ("car_glass", "car_trim"):
+                continue
+            dp, dn, du = decal_geo[mat_name]
+            if len(dp) == 0:
+                continue
+            sel = wrap_sel(dp, dn)
+            if sel.any():
+                wrap_parts.append((dp[sel], dn[sel]))
+                if (~sel).any():
+                    decal_geo[mat_name] = (dp[~sel], dn[~sel], du[~sel])
+                else:
+                    del decal_geo[mat_name]
+        if wrap_parts:
+            wp = np.concatenate([p for p, _ in wrap_parts])
+            # 법선은 덮개 것을 쓰지 않고 차체 격자 법선을 다시 찾는다 (유리 평면 법선은 어둡게 음영된다)
+            _, wi = kd.query(wp.reshape(-1, 3))
+            wn = bn[wi].reshape(wp.shape)
+            wu = np.tile(roof_uv, (len(wp) * 3, 1))
+            extra.append(make_primitive(glb, wp.reshape(-1, 3), wn.reshape(-1, 3), wu,
+                                        np.arange(len(wp) * 3), mat_paint))
+            report["decal_roof_repaint"] = int(len(wp))
     for mat_name, (dp, dn, du) in decal_geo.items():
         if mat_name in SIGNAL_SIDE and (dp.mean(axis=1)[:, 0] * SIGNAL_SIDE[mat_name] <= 0).any():
             raise SystemExit(f"{mat_name} 삼각형이 제 쪽(x 부호)에 없다")
