@@ -43,6 +43,23 @@ def glb_problems(path):
     return problems
 
 
+def tire_flip_count(wheel_b):
+    """타이어(rubber)에서 인접한 두 면의 법선이 서로 반대인 모서리 수. 뒤집힌 면이 있으면 0이 아니다."""
+    import collections
+    bad = 0
+    for geo in wheel_b.parts.get("rubber", []):
+        t = B.fix_winding(geo.pos, geo.nrm, geo.tri)
+        p = geo.pos
+        fn = np.cross(p[t[:, 1]] - p[t[:, 0]], p[t[:, 2]] - p[t[:, 0]])
+        fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+        edges = collections.defaultdict(list)
+        for ti, tri in enumerate(t):
+            for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
+                edges[(min(a, b), max(a, b))].append(ti)
+        bad += sum(1 for lst in edges.values() if len(lst) == 2 and np.dot(fn[lst[0]], fn[lst[1]]) < -0.5)
+    return bad
+
+
 def glb_check():
     bad = 0
     print("== GLB attribute counts and index range ==")
@@ -171,8 +188,11 @@ def min_vertex_gap(body_tris, wheel_t, label):
 
 def main():
     glb_bad = glb_check()
+    flips = tire_flip_count(B.build_wheel())
+    print(f"== tire faces: {flips} shared edges with opposite normals ({'FAIL' if flips else 'OK'})")
+    glb_bad += flips
     if "--glb-only" in sys.argv:
-        print("RESULT:", "FAIL" if glb_bad else "PASS", f"({glb_bad} GLB problems)")
+        print("RESULT:", "FAIL" if glb_bad else "PASS", f"({glb_bad} GLB/tire problems)")
         return 1 if glb_bad else 0
     print("== builder counts ==")
     wb = B.build_wheel()
