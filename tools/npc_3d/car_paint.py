@@ -60,7 +60,7 @@ FILL_BOX_M = {   # 차종별 주변 도색 채움 범위 목록 (z0, z1, y0, y1)
 }
 STAIN_SAT = 0.35             # 승합차·버스·트럭: 채도 이하인 도색 텍셀의 색만 회색 (밝기 그대로)
 FLAT_BOX_M = {   # 부품 규칙 없는 차종: 이 (z, y) 범위 옆 도색을 둘레 도색 밝기 한 값으로 고르게 (앞 기둥 얼룩)
-    "van": [(2.10, 2.34, 0.90, 1.15)],
+    "van": [(2.02, 2.42, 0.80, 1.22)],
     "truck": [(3.30, 3.60, 1.34, 1.68)],   # 미러 밑 검은 덩어리 자리와 회색 네모 자국
 }
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
@@ -353,8 +353,12 @@ def _flatten_boxes(img, P, boxes, rows):
         if not inb.any() or not ring.any():
             continue
         band = out[:rows]   # 옆면 띠 (P와 같은 행 범위)
-        lum = band[ring] @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
-        band[inb] = float(np.median(lum))
+        rgb = band[ring]
+        lum = rgb @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        mx, mn = rgb.max(axis=1), rgb.min(axis=1)
+        paint = (lum > 0.55) & ((mx - mn) / np.maximum(mx, 1e-6) <= STAIN_SAT)   # 어둡거나 채도 높은 부품·얼룩은 기준에서 뺀다
+        ref = lum[paint] if paint.any() else lum
+        band[inb] = float(np.median(ref))
     return out
 
 
