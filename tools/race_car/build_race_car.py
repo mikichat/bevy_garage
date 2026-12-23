@@ -651,20 +651,27 @@ def build_wheel():
         tread += [(0.500, y0 + hw + 0.022), (0.480, y0 + hw), (0.480, y0 - hw), (0.500, y0 - hw - 0.022)]
     tread.append((0.500, -0.365))
     # assemble loop: +y bead -> +y sidewall -> +y shoulder (+0.365) -> tread -> -y shoulder -> ...
-    prof = [(0.335, 0.440)] + half[1:] + tread + [(r, -y) for (r, y) in reversed(half[1:])]
+    # closed loop: the last point closes the inner bead wall back to the first point
+    prof = [(0.335, 0.440)] + half[1:] + tread + [(r, -y) for (r, y) in reversed(half[1:])] + [(0.335, -0.440)]
     prof = np.array(prof)
-    # rotate profile so loop starts at the seam; then duplicate seam to close ring
+    # outward normal of each segment (-dy, dr), averaged at each point; loft's centre-based sign
+    # flips the normals of the groove walls and floor inward, which made the tread see-through
+    seg = np.roll(prof, -1, axis=0) - prof
+    seg_n = np.stack([-seg[:, 1], seg[:, 0]], axis=1)
+    seg_n /= np.linalg.norm(seg_n, axis=1, keepdims=True)
+    pt_n = seg_n + np.roll(seg_n, 1, axis=0)
+    pt_n /= np.linalg.norm(pt_n, axis=1, keepdims=True)
     M = 28
-    thetas = np.linspace(0.0, TAU, M, endpoint=False)
     rings = []
-    for th in thetas:
+    nrms = []
+    for th in np.linspace(0.0, TAU, M, endpoint=False):
         c, s = math.cos(th), math.sin(th)
         ring = np.column_stack([prof[:, 0] * c, prof[:, 1], prof[:, 0] * s])
-        ring = np.vstack([ring, ring[0]])
-        rings.append(ring)
+        rings.append(np.vstack([ring, ring[0]]))
+        nrm = np.column_stack([pt_n[:, 0] * c, pt_n[:, 1], pt_n[:, 0] * s])
+        nrms.append(np.vstack([nrm, nrm[0]]))
     tire = loft(rings, loop_i=True)
-    # tire normals via centroid ring works (profile loop is star-shaped around its centre)
-    b.add("rubber", tire)
+    b.add("rubber", Geo(tire.pos, np.array(nrms).reshape(-1, 3), tire.uv, tire.tri))
 
     # --- rim barrel: closed revolved section (lips + inner barrel)
     rim_prof = np.array([
@@ -726,26 +733,29 @@ def build_wheel():
             tri += [(base, base + 1, base + 2), (base, base + 2, base + 3)]
         b.add("silver", Geo(pos, nrm, np.zeros((len(pos), 2)), tri))
 
-    # --- color band on the tire sidewall (both faces)
+    # --- color band on the tire sidewall (both faces): follows the sidewall curve, 4 mm proud of it
+    band_src = [(0.405, 0.498), (0.450, 0.490), (0.482, 0.455)]
     for sy in (1.0, -1.0):
-        r0, y0 = 0.385, sy * 0.4995
-        r1, y1 = 0.440, sy * 0.4935
-        pos = []
-        nrm = []
-        tri = []
-        for i in range(Mr):
-            th1 = TAU * i / Mr
-            th2 = TAU * (i + 1) / Mr
-            c1, s1 = math.cos(th1), math.sin(th1)
-            c2, s2 = math.cos(th2), math.sin(th2)
-            base = len(pos)
-            pos += [
-                (r0 * c1, y0, r0 * s1), (r0 * c2, y0, r0 * s2),
-                (r1 * c2, y1, r1 * s2), (r1 * c1, y1, r1 * s1),
-            ]
-            nrm += [(0.0, sy, 0.0)] * 4
-            tri += [(base, base + 1, base + 2), (base, base + 2, base + 3)]
-        b.add("paint_red", Geo(pos, nrm, np.zeros((len(pos), 2)), tri))
+        pts_rz = np.array([(r, sy * y) for (r, y) in band_src])
+        if sy < 0:
+            pts_rz = pts_rz[::-1]  # reverse so the offset normal still points outward
+        t = np.gradient(pts_rz, axis=0)
+        n_rz = np.stack([-t[:, 1], t[:, 0]], axis=1)
+        n_rz /= np.linalg.norm(n_rz, axis=1, keepdims=True)
+        off_rz = pts_rz + 0.004 * n_rz
+        pos, nrm, tri = [], [], []
+        for i in range(M):  # same facet count as the tire, so chord sag stays below the 4 mm offset
+            th1 = TAU * i / M
+            th2 = TAU * (i + 1) / M
+            for k in range(len(off_rz) - 1):
+                base = len(pos)
+                for kk, th in ((k, th1), (k, th2), (k + 1, th2), (k + 1, th1)):
+                    r, y = off_rz[kk]
+                    nr, ny = n_rz[kk]
+                    pos.append((r * math.cos(th), y, r * math.sin(th)))
+                    nrm.append((nr * math.cos(th), ny, nr * math.sin(th)))
+                tri += [(base, base + 1, base + 2), (base, base + 2, base + 3)]
+        b.add("band_red", Geo(pos, nrm, np.zeros((len(pos), 2)), tri))
 
     # --- hub + 10 spokes + center nut on both faces
     def cylinder_y(r, y0, y1, sides=12, mat="rim_graphite"):
@@ -774,7 +784,7 @@ def build_wheel():
 
     for sy in (1.0,):
         # hub body (outer face only; the inner side stays open like the original wheel scene)
-        cylinder_y(0.085, sy * 0.25, sy * 0.455, sides=12, mat="rim_graphite")
+        cylinder_y(0.085, sy * 0.25, sy * 0.455, sides=12, mat="spoke_metal")
         # ten spokes: tapered prism from hub to rim, slightly dished outward
         nsp = 10
         for k in range(nsp):
@@ -814,7 +824,7 @@ def build_wheel():
                 pos += quad
                 nrm += [n] * 4
                 tri += [(base, base + 1, base + 2), (base, base + 2, base + 3)]
-            b.add("silver", Geo(pos, nrm, np.zeros((len(pos), 2)), tri))
+            b.add("spoke_metal", Geo(pos, nrm, np.zeros((len(pos), 2)), tri))
         # hex center nut
         cylinder_y(0.052, sy * 0.452, sy * 0.500, sides=6, mat="silver")
 
@@ -1378,8 +1388,9 @@ def wheel_materials():
     return {
         "rubber": (mat_pbr((0.016, 0.016, 0.018), 0.0, 0.88), {}),
         "rim_graphite": (mat_pbr((0.055, 0.058, 0.065), 0.88, 0.34), {}),
-        "silver": (mat_pbr((0.72, 0.74, 0.77), 1.0, 0.24), {}),
-        "paint_red": (mat_pbr((0.551, 0.0152, 0.0152), 0.35, 0.22), {}),
+        "spoke_metal": (mat_pbr((0.40, 0.41, 0.43), 0.5, 0.38), {}),
+        "silver": (mat_pbr((0.78, 0.80, 0.83), 1.0, 0.22), {}),
+        "band_red": (mat_pbr((0.85, 0.06, 0.05), 0.0, 0.40), {}),
     }
 
 
