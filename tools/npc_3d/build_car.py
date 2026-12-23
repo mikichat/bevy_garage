@@ -526,10 +526,10 @@ def paint_b_pillar_dark(rgb, pts_list):
 
 def side_zones_from_regions(path, kind, rgb_s, amap, ground, hpx, H):
     """옆 사진의 창·등·사이드미러 다각형을 차체 (z, y) 좌표 (m)로 바꾼다 (car_paint의 채움·선 구역). 뒤집힌 옆 사진 (side_front right)은 열을 뒤집는다.
-    반환에 차종의 채움 범위 (car_paint.FILL_BOX_M, 없으면 None)를 넣는다."""
-    fill_box = car_paint.FILL_BOX_M.get(kind)
+    반환에 차종의 채움 범위 목록 (car_paint.FILL_BOX_M, 없으면 빈 목록)을 넣는다."""
+    fill_boxes = car_paint.FILL_BOX_M.get(kind, [])
     if not os.path.exists(path):
-        return {"windows": {}, "lamps": [], "mirror": [], "fill_box": fill_box}
+        return {"windows": {}, "lamps": [], "mirror": [], "fill_boxes": fill_boxes}
     with open(path, encoding="utf-8") as fh:
         regs = json.load(fh).get(kind, {}).get("side", {}).get("regions", [])
     flip = KINDS[kind]["side_front"] == "right"
@@ -539,7 +539,7 @@ def side_zones_from_regions(path, kind, rgb_s, amap, ground, hpx, H):
         if flip:
             p = np.column_stack([wpx - 1 - p[:, 0], p[:, 1]])
         return np.column_stack([amap.z_of_col(p[:, 0]), (ground - p[:, 1]) / hpx * H])
-    zones = {"windows": {}, "lamps": [], "mirror": [], "fill_box": fill_box}
+    zones = {"windows": {}, "lamps": [], "mirror": [], "fill_boxes": fill_boxes}
     for r in regs:
         name = r["name"]
         if name in ("front_window", "rear_window", "quarter_window"):
