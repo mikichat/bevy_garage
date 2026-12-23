@@ -9,6 +9,7 @@ pub mod drive_harness;
 mod drive_tests;
 pub mod car;
 pub mod esp;
+mod hold;
 pub mod joint;
 pub mod spawn;
 pub mod spec;

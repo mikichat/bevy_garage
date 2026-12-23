@@ -3604,17 +3604,17 @@ mod kind_drive_tests {
     use crate::VehicleKind;
     use bevy_garage_car::drive_harness::{idle_drift, measure, median_metrics};
 
-    const SETTLE_S: f32 = 2.0;
+    const SETTLE_S: f32 = 3.0;
 
     #[test]
     fn parked_vehicles_of_every_kind_stay_put_for_60s_without_input() {
         let mut failures = Vec::new();
         for kind in VehicleKind::ALL {
             let d = idle_drift(vehicle_spec(kind), kind.mass(), SETTLE_S);
-            if d.displacement > 1.5 || d.max_avg_speed_1s > 0.05 {
+            if d.displacement > 0.05 || d.max_yaw_deg > 0.5 || d.max_speed_3d >= 0.05 {
                 failures.push(format!(
-                    "{kind:?}: 순이동 {:.3} m, 1 s 평균 최대 {:.4} m/s",
-                    d.displacement, d.max_avg_speed_1s
+                    "{kind:?}: 순이동 {:.4} m, 최대 yaw {:.3}도, 3D 속도 최대 {:.4} m/s",
+                    d.displacement, d.max_yaw_deg, d.max_speed_3d
                 ));
             }
         }

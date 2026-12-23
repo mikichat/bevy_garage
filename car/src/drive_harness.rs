@@ -106,6 +106,16 @@ impl Rig {
         entity.get_mut::<Velocity>().unwrap().linear = linear;
     }
 
+    /// 정지 유지가 걸려 있는지.
+    pub fn holding(&self) -> bool {
+        self.app
+            .world()
+            .entity(self.car)
+            .get::<Car>()
+            .unwrap()
+            .holding
+    }
+
     pub fn velocity(&self) -> Velocity {
         *self.app.world().entity(self.car).get::<Velocity>().unwrap()
     }
@@ -199,6 +209,10 @@ pub struct IdleDrift {
     pub displacement: f32,
     /// 1 s 창 안 수평 속도 크기의 평균들 중 최대(m/s).
     pub max_avg_speed_1s: f32,
+    /// 측정 구간 동안 전방 방향이 시작 방향에서 벗어난 최대 각(도).
+    pub max_yaw_deg: f32,
+    /// 측정 구간 동안 3D 속도 크기 최대(m/s). 속도계가 보여 주는 값과 같은 기준이다.
+    pub max_speed_3d: f32,
 }
 
 fn signed_angle(from: Vec2, to: Vec2) -> f32 {
@@ -333,18 +347,25 @@ pub fn idle_drift(spec: CarSpec, mass: f32, settle_s: f32) -> IdleDrift {
     let mut rig = Rig::new(spec, mass);
     rig.run(settle_s);
     let start = rig.pos_xz();
+    let start_forward = rig.forward_xz();
     let steps_per_s = (1.0 / DT).round() as usize;
     let mut max_avg = 0.0f32;
+    let mut max_yaw = 0.0f32;
+    let mut max_speed_3d = 0.0f32;
     for _ in 0..60 {
         let mut sum = 0.0f32;
         for _ in 0..steps_per_s {
             rig.step();
             sum += rig.speed();
+            max_yaw = max_yaw.max(signed_angle(start_forward, rig.forward_xz()).abs());
+            max_speed_3d = max_speed_3d.max(rig.velocity().linear.length());
         }
         max_avg = max_avg.max(sum / steps_per_s as f32);
     }
     IdleDrift {
         displacement: (rig.pos_xz() - start).length(),
         max_avg_speed_1s: max_avg,
+        max_yaw_deg: max_yaw.to_degrees(),
+        max_speed_3d,
     }
 }
