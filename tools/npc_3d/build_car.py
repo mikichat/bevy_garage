@@ -66,7 +66,6 @@ ROOF_NY = 0.7               # 지붕 면: 면 법선 y가 이보다 크고
 ROOF_HEIGHT_FRAC = 0.70     # 높이가 차 높이의 이 비율보다 위인 도색 텍셀은 지붕 색으로 바꾼다 (0.75에서는 검은 띠 4개가 빠졌다)
 ROOF_TOL = 0.10             # 지붕에 고정한 텍셀의 밝기가 보닛·문 중앙값에서 이 비율을 넘으면 빌드를 실패시킨다
 ROOF_BLEND_M = 0.10         # 지붕 색으로 바꾸는 높이 경계는 텍셀 단위로 이 거리(m) 동안 부드럽게 섞는다
-ROOF_Y_REF_FRAC = {"truck": 0.88}   # 지붕 색으로 바꾸는 높이 기준 (차 높이 비율). 트럭은 지붕 가장자리 도색 외곽선을 덮는다
 SIGNAL_SIDE = {"car_signal_l": 1.0, "car_signal_r": -1.0}   # 방향지시등 재질의 쪽 (x 부호)
 WHEEL_OUT = 0.02            # 바퀴 바깥 면이 차체 벽보다 나오는 양 (m)
 PAINT_DEFAULT = (1.0, 1.0, 1.0)
@@ -974,26 +973,12 @@ def build_car(args, report):
     side_zones = side_zones_from_regions(args.regions or REGION_FILE, kind, rgb_s, amap, ground, hpx, H)
     atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind, side_zones=side_zones)
     # 지붕 UV 고정: 최종 아틀라스(도색 정리 뒤)에서 옆 중간 높이 도색 텍셀 하나를 고른다 (정리 뒤에 골라야 밝기가 맞다)
-    roof_uv = None
-    if mid_side.any() and roof.any():
-        if kind == "truck":
-            # 트럭은 보닛이 없어 문 밝기(0.878)가 지붕 흰색(1.0)과 다르다. 지붕 삼각형의 밝은 텍셀을 그대로 지붕 색으로 쓴다.
-            ruv = tri_uvv[roof].reshape(-1, 2)
-            tc = np.clip((ruv[:, 0] * ATLAS).astype(int), 0, ATLAS - 1)
-            tr_ = np.clip((ruv[:, 1] * ATLAS).astype(int), 0, ATLAS - 1)
-            rcol = atlas[tr_, tc]
-            rlum = rcol.mean(axis=1)
-            hi = rlum >= np.median(rlum)
-            roof_rgb = np.median(rcol[hi], axis=0)
-            ri = np.nonzero(hi)[0][int(np.argmin(np.abs(rlum[hi] - float(np.median(rlum[hi])))))]
-            roof_uv = ruv[ri]
-            roof_info = {"roof_median": round(float(np.median(rlum[hi])), 4), "texels": int(len(ruv))}
-        else:
-            door_uv = tri_uvv[mid_side].reshape(-1, 2)
-            roof_uv, roof_info = pick_clean_uv(atlas, door_uv, tri_uvv[hood].reshape(-1, 2), door_uv)
-            roof_rgb = atlas[int(roof_uv[1] * ATLAS), int(roof_uv[0] * ATLAS)]
+    if mid_side.any() and roof.any() and hood.any():
+        roof_uv, roof_info = pick_clean_uv(atlas, tri_uvv[mid_side].reshape(-1, 2),
+                                           tri_uvv[hood].reshape(-1, 2), tri_uvv[mid_side].reshape(-1, 2))
         # 지붕 색은 텍셀 높이로 부드럽게 섞어 칠한다 (삼각형 UV 고정을 쓰지 않는다: 경계 삼각형 톱니 줄무늬 방지)
-        atlas = blend_roof_band(atlas, grid, roof_rgb, ROOF_Y_REF_FRAC.get(kind, ROOF_HEIGHT_FRAC) * H, H)
+        roof_rgb = atlas[int(roof_uv[1] * ATLAS), int(roof_uv[0] * ATLAS)]
+        atlas = blend_roof_band(atlas, grid, roof_rgb, ROOF_HEIGHT_FRAC * H, H)
         report["roof_uv"] = roof_info
     report["decal_cover_pct"] = car_decals.cover_check(regions, tri_pos)
     report["decal_check"] = car_decals.decal_summary(regions)
