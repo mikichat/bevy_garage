@@ -24,10 +24,10 @@ pub const LIGHT_UPDATE_RANGE: f32 = 90.0;
 pub const SIGNAL_HALF_PERIOD: f32 = 0.35;
 
 /// Light glass tint (sRGB hex): the photo texture shows through, dimmed.
-const GLASS_COLOR: &str = "7f7f7f";
-const GLASS_ROUGHNESS: f32 = 0.4;
+const GLASS_COLOR: &str = "a6a6a6";
+const GLASS_ROUGHNESS: f32 = 0.08;
 const GLASS_METALLIC: f32 = 0.0;
-const GLASS_REFLECTANCE: f32 = 0.3;
+const GLASS_REFLECTANCE: f32 = 0.5;
 
 /// Near-white trim tint (sRGB hex): the photo texture shows through, plate stays bright.
 const TRIM_COLOR: &str = "f2f2f2";
@@ -922,8 +922,8 @@ mod tests {
         );
 
         let glass = entity_material(&app, parts_a[CAR_GLASS_MATERIAL]);
-        assert!(glass.perceptual_roughness >= 0.35 && glass.perceptual_roughness <= 0.5);
-        assert!((0.2..=0.6).contains(&glass.reflectance));
+        assert!((0.05..=0.12).contains(&glass.perceptual_roughness));
+        assert!((0.4..=0.6).contains(&glass.reflectance));
         let g = glass.base_color.to_linear();
         assert!(g.red > 0.15 && g.green > 0.15 && g.blue > 0.15);
 
