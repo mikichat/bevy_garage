@@ -45,7 +45,7 @@ GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 +
 DEPTH_LIM_M = 0.08    # 이웃·부위 기준보다 이만큼 안쪽으로 꺼진 덮개 깊이 점은 고친다
 DIST_LIM_M = 0.03    # 덮개 꼭짓점은 원래 차체 표면에서 이보다 멀면 안 된다 (고정 취소 또는 삼각형 버림)
 NO_LONG_CHECK = {"windshield", "rear_window", "plate"}   # 기울어진 유리·번호판 면은 긴 변 삼각형 제거에서 뺀다
-SIDE_LAMP_SKIP = {("van", "headlight"), ("suv", "headlight"), ("suv", "taillight"), ("bus", "taillight"), ("bus", "headlight")}   # 정면·후면 덮개가 이미 덮는 옆 등화: 옆 덮개를 투사하지 않고 차체 도색으로 둔다
+SIDE_LAMP_SKIP = {("van", "headlight"), ("suv", "headlight"), ("suv", "taillight"), ("bus", "taillight"), ("bus", "headlight"), ("sedan", "headlight"), ("hatchback", "headlight")}   # 정면·후면 덮개가 이미 덮는 옆 등화: 옆 덮개를 투사하지 않고 차체 도색으로 둔다
 LONG_EDGE_M = 0.6   # 이보다 긴 변을 가진 덮개 삼각형은 버린다 (등화 안쪽 삼각형은 0.5 m 안팎, 본넷으로 늘어난 것은 0.6 m 넘음)
 ROW_COS = float(np.cos(np.radians(75.0)))   # 행 자르기: 법선이 투영 축과 이보다 작게 cos 하면 (75도 넘게 기운) 그 행은 불합격
 STEEP_COS = float(np.cos(np.radians(80.0)))   # 투영 축과 이보다 작게 cos 하면 80도 넘게 기운 면
