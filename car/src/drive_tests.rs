@@ -3,23 +3,76 @@ use crate::drive_harness::{idle_drift, measure, Rig};
 use crate::CarSpec;
 use crate::{coasting_rolling_force, Car};
 use bevy::prelude::*;
+use bevy_rapier3d::prelude::{ActiveEvents, Collider, ColliderMassProperties, RigidBody, Velocity};
 
 const RACE_CAR_MASS: f32 = 1000.0;
-/// 착지 후 안정화 시간(s). 경주차는 0.5 s 안에 착지한다.
-const SETTLE_S: f32 = 2.0;
+/// 착지 후 안정화 시간(s). 경주차는 0.5 s 안에 착지하고, 정지 유지가 1 s 판정과 0.5 s 램프로 걸리는 시간을 더 둔다.
+const SETTLE_S: f32 = 3.0;
 
 #[test]
 fn parked_race_car_stays_put_for_60s_without_input() {
     let drift = idle_drift(CarSpec::default(), RACE_CAR_MASS, SETTLE_S);
     assert!(
-        drift.displacement <= 1.5,
-        "입력 없이 60 s 순이동 {:.3} m",
+        drift.displacement <= 0.05,
+        "입력 없이 60 s 순이동 {:.4} m",
         drift.displacement
     );
     assert!(
-        drift.max_avg_speed_1s <= 0.05,
-        "1 s 평균 수평 속도 최대 {:.4} m/s",
-        drift.max_avg_speed_1s
+        drift.max_yaw_deg <= 0.5,
+        "60 s 동안 최대 yaw 변화 {:.3}도",
+        drift.max_yaw_deg
+    );
+    assert!(
+        drift.max_speed_3d < 0.05,
+        "속도계(3D) 최대 {:.4} m/s",
+        drift.max_speed_3d
+    );
+}
+
+#[test]
+fn pressing_gas_on_held_car_releases_hold_at_once() {
+    let mut rig = Rig::new(CarSpec::default(), RACE_CAR_MASS);
+    rig.run(SETTLE_S);
+    assert!(rig.holding(), "정지 유지가 걸리지 않았다");
+    rig.set_input(1.0, 0.0, 0.0);
+    rig.step();
+    assert!(
+        !rig.holding(),
+        "가스를 밟았는데 한 프레임 안에 풀리지 않았다"
+    );
+}
+
+#[test]
+fn heavy_body_hitting_held_car_releases_hold_and_moves_it() {
+    let mut rig = Rig::new(CarSpec::default(), RACE_CAR_MASS);
+    rig.run(SETTLE_S);
+    assert!(rig.holding(), "정지 유지가 걸리지 않았다");
+    rig.app.world_mut().spawn((
+        Transform::from_xyz(-6.0, 0.5, 0.0),
+        RigidBody::Dynamic,
+        Collider::ball(0.5),
+        ColliderMassProperties::Mass(800.0),
+        ActiveEvents::COLLISION_EVENTS,
+        Velocity {
+            linear: Vec3::X * 5.0,
+            angular: Vec3::ZERO,
+        },
+    ));
+    let mut released = false;
+    for _ in 0..(3.0 / crate::drive_harness::DT) as usize {
+        rig.step();
+        if !rig.holding() {
+            released = true;
+            break;
+        }
+    }
+    assert!(released, "부딪혔는데 정지 유지가 풀리지 않았다");
+    let start = rig.pos_xz();
+    rig.run(1.0);
+    let moved = (rig.pos_xz() - start).length();
+    assert!(
+        moved > 0.05,
+        "풀린 뒤에도 차가 움직이지 않았다 ({moved:.4} m)"
     );
 }
 

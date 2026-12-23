@@ -11,6 +11,16 @@ const DEFAULT_PRINCIPAL_INERTIA: Vec3 = Vec3::new(5000., 5000., 2000.);
 const DEFAULT_WHEEL_MASS: f32 = 15.0;
 const DEFAULT_WHEEL_INERTIA: f32 = 0.3;
 const DEFAULT_WHEEL_RADIUS: f32 = 0.35;
+/// 차체의 평상시 감쇠. 정지 유지가 풀리면 이 값으로 돌아간다.
+pub(crate) const BODY_DAMPING: Damping = Damping {
+    linear_damping: 0.05,
+    angular_damping: 0.1,
+};
+/// 바퀴의 평상시 감쇠. 정지 유지가 풀리면 이 값으로 돌아간다.
+pub(crate) const WHEEL_DAMPING: Damping = Damping {
+    linear_damping: 0.05,
+    angular_damping: 0.05,
+};
 
 #[derive(Component, Reflect)]
 #[reflect(Component)]
@@ -26,6 +36,10 @@ pub struct Car {
     pub prev_steering: f32,
     pub prev_torque: f32,
     pub prev_dir: f32,
+    /// 입력 없이 거의 멈춘 상태가 이어진 시간(s). 정지 유지 판정에 쓴다.
+    pub idle_secs: f32,
+    /// 정지 유지(차체·바퀴 강한 감쇠)가 걸려 있는지.
+    pub holding: bool,
 }
 impl Default for Car {
     fn default() -> Self {
@@ -37,6 +51,8 @@ impl Default for Car {
             prev_torque: 0.,
             prev_dir: 0.,
             spawn_transform: Transform::default(),
+            idle_secs: 0.,
+            holding: false,
         }
     }
 }
@@ -228,10 +244,7 @@ fn spawn_car_body_with_spec(
                 principal_inertia,
                 ..default()
             }),
-            Damping {
-                linear_damping: 0.05,
-                angular_damping: 0.1,
-            },
+            BODY_DAMPING,
             Friction::coefficient(0.5),
             Restitution::coefficient(0.),
             CollisionGroups::new(CAR_TRAINING_GROUP, STATIC_GROUP),
