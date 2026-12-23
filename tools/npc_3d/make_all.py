@@ -6,10 +6,9 @@
   vehicles/{kind}_{side,front,rear}.png      차종 옆·앞·뒤 사진 (34는 쓰지 않는다)
 출력:
   out-dir/person_{N}.glb, person_{N}_far.glb  사람 (근거리·원거리 LOD)
-  out-dir/car_{kind}.glb                      차량 근거리 (도색·유리·등화·하부 재질, 바퀴 노드, 안쪽 막 포함)
+  out-dir/car_{kind}.glb                      차량 근거리 (도색·유리·등화·하부 재질, 바퀴 노드)
   out-dir/car_{kind}_far.glb                  차량 원거리 (텍스처 한 장, 껍데기 760면)
-차량 순서: build_car.py (근거리 기본, 껍데기 npz 저장) -> build_car_far.py (원거리, 막 없는 근거리에서 굽는다)
-  -> add_car_membrane.py (근거리에 막을 붙인다). 막을 먼저 붙이면 원거리 굽기에 섞이므로 이 순서를 지킨다.
+차량 순서: build_car.py (근거리, 차체는 자르지 않고 덮개 아래로 누른다, 누른 뒤 닫힌 껍데기 npz를 저장) -> build_car_far.py (원거리).
   덮개 간격 배율: CAR_SPACING_SCALE (suv 1.2, bus 1.35). 차종은 CAR_WORKERS개씩 병렬로 빌드하고 차종마다 로그를 work-root/logs/car_<차종>.log에 쓴다.
 작업 파일은 work-root 아래에 만든다 (TripoSR 원시 메시, 정리된 컷아웃, 텍스처, 보고서, 껍데기 npz).
 
@@ -21,6 +20,7 @@
 import argparse
 import concurrent.futures
 import os
+import shutil
 import subprocess
 import sys
 
@@ -89,7 +89,6 @@ def make_car(kind, art, work, out, shell_dir, dry):
     wdir = os.path.join(work, "vehicles", kind)
     base_dir = os.path.join(wdir, "base")
     base = os.path.join(base_dir, f"car_{kind}.glb")
-    shell = os.path.join(shell_dir, kind, f"{kind}_shell.npz")
     log = car_log(kind, work, dry)
     try:
         run([sys.executable, os.path.join(HERE, "build_car.py"), "--kind", kind,
@@ -100,17 +99,16 @@ def make_car(kind, art, work, out, shell_dir, dry):
              "--spacing-scale", str(CAR_SPACING_SCALE.get(kind, 1.0))], dry, log)
         run([sys.executable, os.path.join(HERE, "build_car_far.py"), "--src-dir", base_dir, "--out-dir", out,
              "--shell-dir", shell_dir, "--kinds", kind], dry, log)
-        run([sys.executable, os.path.join(HERE, "add_car_membrane.py"), "--src", base, "--shell", shell,
-             "--out", os.path.join(out, f"car_{kind}.glb"),
-             "--near-tris-max", str(NEAR_TRIS_MAX)], dry, log)
         if not dry:
-            check_attributes([os.path.join(out, f"car_{kind}.glb"), os.path.join(out, f"car_{kind}_far.glb")])
+            shutil.copyfile(base, os.path.join(out, f"car_{kind}.glb"))
+            check_attributes([os.path.join(out, f"car_{kind}.glb"), os.path.join(out, f"car_{kind}_far.glb")],
+                             near_max=NEAR_TRIS_MAX)
     finally:
         if log:
             log.close()
 
 
-def check_attributes(paths):
+def check_attributes(paths, near_max=None):
     """GLB의 프리미티브마다 정점 속성 수가 같은지, 인덱스가 범위 안인지 본다 (다르면 게임에서 덩어리로 깨진다, 실패).
     뒤집힌 면 (감김 불일치, 법선 역방향)은 경고로 출력한다 (원거리 몸체에는 이전부터 있던 것이 있다)."""
     from build_car_far import attribute_counts
@@ -123,6 +121,8 @@ def check_attributes(paths):
         hard = [i for i in issues if i[2].startswith(("속성", "인덱스"))]
         if hard:
             raise SystemExit(f"{path}: {hard}")
+        if near_max is not None and path.endswith(".glb") and "_far" not in os.path.basename(path) and total > near_max:
+            raise SystemExit(f"{path}: 근거리 삼각형 {total} > 상한 {near_max}")
         print(f"  속성 수 {counts[0]} 확인, 삼각형 {total}: {os.path.basename(path)}", flush=True)
         for mesh, i, pr in issues:
             print(f"  경고 {os.path.basename(path)} {mesh} 프리미티브 {i}: {pr}", flush=True)

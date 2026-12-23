@@ -451,3 +451,127 @@ def fill_small_holes(v, f, max_n=6):
     v3 = np.vstack([v2, np.array(new_pts)])
     f3 = np.vstack([f2, np.array(new_faces, dtype=np.int64)])
     return v3, f3, len(new_pts)
+
+
+def fill_open_boundaries(v, f, max_n=400, min_face_area=1e-8):
+    """남은 열린 경계(다리 분리 절단면 같은 슬릿)를 평면 삼각분할로 막는다. 반환: (v, f, info).
+
+    경계 루프의 정점만 써서 면을 만들므로 새 정점은 원칙적으로 생기지 않는다.
+    평면 투영이 단순 다각형이 아니면 중심점 부채꼴로 대신 막는다.
+    새 삼각형의 방향은 기존 경계 반변과 반대가 되도록 맞춘다.
+    """
+    from shapely.geometry import Polygon
+    from shapely.ops import triangulate
+
+    v2 = np.asarray(v, dtype=np.float64)
+    f2 = np.asarray(f, dtype=np.int64)
+    he = set()
+    for a, b, c in f2:
+        he.add((int(a), int(b))); he.add((int(b), int(c))); he.add((int(c), int(a)))
+    loops = boundary_loops(f2)
+    new_faces = []
+    new_pts = []
+    info = {"loops": len(loops), "filled_loops": 0, "filled_tris": 0, "fan_loops": 0}
+    for loop in loops:
+        L = len(loop)
+        if L < 3 or L > max_n:
+            continue
+        pts = v2[loop]
+        cen = pts.mean(0)
+        _, _, vt = np.linalg.svd(pts - cen, full_matrices=False)
+        e1 = vt[0]; e2 = vt[1]
+        p2 = np.stack([(pts - cen) @ e1, (pts - cen) @ e2], axis=1)
+        tris = []
+        try:
+            poly = Polygon(p2)
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            if poly.is_valid and poly.area > 1e-7 and poly.geom_type == "Polygon":
+                key = {}
+                for i, p in enumerate(p2):
+                    key[(round(float(p[0]), 7), round(float(p[1]), 7))] = loop[i]
+                for t in triangulate(poly):
+                    if poly.contains(t.representative_point()):
+                        cs = list(t.exterior.coords)[:3]
+                        idx = []
+                        ok = True
+                        for c in cs:
+                            k = (round(float(c[0]), 7), round(float(c[1]), 7))
+                            if k not in key:
+                                ok = False; break
+                            idx.append(key[k])
+                        if ok and len(set(idx)) == 3:
+                            a_, b_, c_ = idx
+                            area = 0.5 * np.linalg.norm(np.cross(v2[b_] - v2[a_], v2[c_] - v2[a_]))
+                            if area > min_face_area:
+                                tris.append([a_, b_, c_])
+        except Exception:
+            tris = []
+        if tris:
+            bdir = set((loop[i], loop[(i + 1) % L]) for i in range(L))
+            edge_tris = {}
+            for ti, (a_, b_, c_) in enumerate(tris):
+                for u_, w_ in ((a_, b_), (b_, c_), (c_, a_)):
+                    edge_tris.setdefault((min(u_, w_), max(u_, w_)), []).append(ti)
+
+            def has_dir(t, u_, w_):
+                a_, b_, c_ = t
+                return (a_, b_) == (u_, w_) or (b_, c_) == (u_, w_) or (c_, a_) == (u_, w_)
+
+            def flip(t):
+                return [t[0], t[2], t[1]]
+
+            start = None
+            for ti, t in enumerate(tris):
+                for u_, w_ in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                    if (u_, w_) in bdir:
+                        start = ti; break
+                    if (w_, u_) in bdir:
+                        tris[ti] = flip(t); start = ti; break
+                if start is not None:
+                    break
+            oriented = [None] * len(tris)
+            if start is not None:
+                stack = [start]
+                while stack:
+                    ti = stack.pop()
+                    if oriented[ti] is not None:
+                        continue
+                    t = tris[ti]
+                    oriented[ti] = t
+                    for u_, w_ in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                        for tj in edge_tris.get((min(u_, w_), max(u_, w_)), []):
+                            if tj == ti or oriented[tj] is not None:
+                                continue
+                            t2 = tris[tj]
+                            if not has_dir(t2, w_, u_):
+                                t2 = flip(t2)
+                            tris[tj] = t2
+                            stack.append(tj)
+            for t in oriented:
+                if t is not None:
+                    new_faces.append(t)
+            info["filled_loops"] += 1
+        else:
+            ci = len(v2) + len(new_pts)
+            new_pts.append(cen)
+            for i in range(L):
+                p, q = loop[i], loop[(i + 1) % L]
+                new_faces.append([q, p, ci])
+            info["fan_loops"] += 1
+            info["filled_loops"] += 1
+    if not new_faces:
+        return v2, f2, info
+    fixed = 0
+    for t in new_faces:
+        for u_, w_ in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+            if (u_, w_) in he:
+                t[0], t[1], t[2] = t[0], t[2], t[1]
+                fixed += 1
+                break
+    f3 = np.vstack([f2, np.array(new_faces, dtype=np.int64)])
+    v3 = np.vstack([v2, np.array(new_pts, dtype=np.float64)]) if new_pts else v2
+    info["filled_tris"] = int(len(new_faces))
+    info["new_verts"] = int(len(new_pts))
+    info["feedback_flips"] = fixed
+    return v3, f3, info

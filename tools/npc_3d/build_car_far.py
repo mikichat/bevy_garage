@@ -134,8 +134,6 @@ def mesh_prims(g, mesh_name):
     out = []
     for p in gl["meshes"][mi]["primitives"]:
         mat = gl["materials"][p.get("material", 0)]
-        if mat.get("extras", {}).get("membrane"):
-            continue    # 안쪽 막 (add_car_membrane.py)은 원거리에 넣지 않는다
         pos = np.asarray(g.accessor(p["attributes"]["POSITION"]), dtype=np.float64) @ M[:3, :3].T + M[:3, 3]
         idx = np.asarray(g.accessor(p["indices"]), dtype=np.int64).reshape(-1, 3)
         uv = np.zeros((len(pos), 2))
