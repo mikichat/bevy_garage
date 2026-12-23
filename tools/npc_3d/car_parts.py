@@ -96,12 +96,27 @@ def handle_prim(glb, x_sign, wall_x, y_h, z_h, uv, material):
     return box_prim(glb, center, axes, [0.01, 0.012, 0.06], uv, material)
 
 
-def arch_liner_prim(glb, x_sign, wall_x, yc, zc, r_arch, uv, material, seg=24, depth=0.24):
-    """바퀴 아치 안쪽 라이너: 아치 원 (r_arch)을 따라 차체 안으로 파고 든 원통 면 (법선은 축 쪽). 차체 벽 바깥 1 cm에서 시작한다."""
+def arch_span(yc, r_arch, y_min):
+    """아치 원에서 높이 y_min 위에 놓인 호의 반각 (0은 꼭대기). y_min이 None이면 전체 원 (pi), 원 전체가 y_min 아래면 None."""
+    if y_min is None:
+        return math.pi
+    c = (y_min - yc) / r_arch
+    if c >= 1.0:
+        return None
+    return math.pi if c <= -1.0 else math.acos(c)
+
+
+def arch_liner_prim(glb, x_sign, wall_x, yc, zc, r_arch, uv, material, seg=24, depth=0.24, y_min=None):
+    """바퀴 아치 안쪽 라이너: 아치 원 (r_arch)을 따라 차체 안으로 파고 든 원통 면 (법선은 축 쪽). 차체 벽 바깥 1 cm에서 시작한다.
+    y_min 아래의 호는 뺀다 (차체 아랫선 위쪽만 덮고, 그 아래는 타이어만 보인다). 덮을 호가 없으면 None."""
+    half = arch_span(yc, r_arch, y_min)
+    if half is None:
+        return None
     x0 = x_sign * (wall_x + 0.01)
     x1 = x_sign * (wall_x - depth)
     tris, uvs = [], []
-    ang = np.linspace(0.0, 2 * math.pi, seg + 1)
+    seg = max(2, int(round(seg * half / math.pi)))
+    ang = np.linspace(-half, half, seg + 1)
     for s in range(seg):
         a0, a1 = ang[s], ang[s + 1]
         am = 0.5 * (a0 + a1)

@@ -28,8 +28,8 @@ from scipy import ndimage as ndi
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
-from car_parts import (arch_liner_prim, box_corners, carve_arches, closest_on_mesh, ellipsoid_prim,  # noqa: E402
-                        mirror_parts, wheel_prims)
+from car_parts import (arch_liner_prim, arch_span, box_corners, carve_arches, closest_on_mesh,  # noqa: E402
+                        ellipsoid_prim, mirror_parts, wheel_prims)
 import car_decals  # noqa: E402
 
 # 차종별 치수 (길이 Z, 폭 X, 높이 Y), 앞축 z, 뒤축 z 목록, 바퀴 반지름·폭 (world/src/vehicle.rs와 같은 값).
@@ -44,7 +44,7 @@ KINDS = {
 }
 
 N_ST = 80
-N_ST_KIND = {"suv": 64, "van": 64, "bus": 64, "truck": 64}   # 큰 차는 길이 방향 단면을 줄여 삼각형 8000개 이하를 지킨다
+N_ST_KIND = {"suv": 64, "van": 64, "bus": 60, "truck": 64}   # 큰 차는 길이 방향 단면을 줄여 삼각형 8000개 이하를 지킨다
 S_LEVELS = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 0.9, 1.0)   # 옆 단면 높이 (바닥~지붕 비율), 아치·지붕 모서리용으로 촘촘하게
 LOOP = 2 * len(S_LEVELS) + 4                                            # 고리 점 수: 오른쪽 n + 지붕 3 + 왼쪽 모서리 1 + 왼쪽 n-1 + 바닥 1
 ROOF_FILLET = 0.05  # 지붕 가장자리 둥글림 반지름 (m)
@@ -870,13 +870,18 @@ def build_car(args, report):
 
     extra = []
     wall_w = float(wfun(cfg["radius"])) + WHEEL_OUT - 0.01
-    for zc, yc, r in arch:                           # 아치 안쪽 라이너 (차체 색 아닌 어두운 트림)
+    for zc, yc, r in arch:                           # 아치 안쪽 라이너 (차체 색 아닌 어두운 트림), 차체 아랫선 위쪽만
+        y_min = float(np.interp(zc, zs[::-1], bots[::-1]))
+        half = arch_span(yc, ARCH_SCALE * r, y_min)
         for sx in (1.0, -1.0):
-            extra.append(arch_liner_prim(glb, sx, wall_w, yc, zc, ARCH_SCALE * r, DARK_UV, mat_trim))
-            ang = np.linspace(0, 2 * math.pi, 25)
-            ring = np.stack([np.full(25, sx * (wall_w + 0.01)), yc + ARCH_SCALE * r * np.cos(ang),
-                             zc + ARCH_SCALE * r * np.sin(ang)], axis=1)
-            add_gap("arch_liner", ring)
+            prim = arch_liner_prim(glb, sx, wall_w, yc, zc, ARCH_SCALE * r, DARK_UV, mat_trim, y_min=y_min)
+            if prim is not None:
+                extra.append(prim)
+            if half is not None:
+                ang = np.linspace(-half, half, 25)
+                ring = np.stack([np.full(25, sx * (wall_w + 0.01)), yc + ARCH_SCALE * r * np.cos(ang),
+                                 zc + ARCH_SCALE * r * np.sin(ang)], axis=1)
+                add_gap("arch_liner", ring)
     # 사이드미러: 앞 유리 앞 열 뒤쪽 (앞문 앞 모서리), 차체 표면에 스냅
     mz, my = pp["mirror"]
     mrad = (0.05, 0.04, 0.075)
