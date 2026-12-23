@@ -526,10 +526,14 @@ def pick_clean_uv(atlas, cand_uv, hood_uv, door_uv):
     cl, cs = lum[cr, cc], std[cr, cc]
     ok = (cl >= lo) & (cl <= hi)
     info = {"hood_median": round(ref_hood, 4), "door_median": round(ref_door, 4), "band": [round(lo, 4), round(hi, 4)]}
+    mid = 0.5 * (lo + hi)
     if not ok.any():
-        raise SystemExit(f"지붕 텍셀 후보가 없다: 보닛 중앙값 {ref_hood:.3f}, 문 중앙값 {ref_door:.3f}, 허용 구간 {lo:.3f}~{hi:.3f}")
+        # 보닛과 문의 밝기가 서로 달라 허용 구간에 텍셀이 없으면 (승합차: 보닛이 어두운 사진), 문 밝기에 가장 가까운 텍셀을 쓴다
+        ok = np.ones(cl.shape, dtype=bool)
+        mid = ref_door
+        info["fallback"] = "door_lum"
     idx = np.nonzero(ok)[0]
-    j = idx[np.argmin(cs[idx] + 1e-3 * np.abs(cl[idx] - 0.5 * (lo + hi)))]
+    j = idx[np.argmin(cs[idx] + 1e-3 * np.abs(cl[idx] - mid))]
     info.update({"texel": [int(cc[j]), int(cr[j])], "lum": round(float(cl[j]), 4), "std9": round(float(cs[j]), 4)})
     return np.array([(cc[j] + 0.5) / S, (cr[j] + 0.5) / S]), info
 
@@ -862,7 +866,8 @@ def build_car(args, report):
     # 차체 영역 (v < BODY_V)의 넓은 어두운 면만 올린다. 자유 영역 (표시등 색 칸)은 건드리지 않는다
     body_rows = np.zeros(atlas.shape[:2], dtype=bool)
     body_rows[: int(round(BODY_V * atlas.shape[0]))] = True
-    atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind)
+    mz0, my0 = PARTS[kind]["mirror"]   # 사이드미러 자리 (부품 규칙 차종은 표 값을 쓴다)
+    atlas = car_paint.clean_paint_atlas(atlas, body_rows, grid, arch, kind, mirror_yz=(my0, mz0, 0.04, 0.075))
     # 지붕 UV 고정: 최종 아틀라스(도색 정리 뒤)에서 옆 중간 높이 도색 텍셀 하나를 고른다 (정리 뒤에 골라야 밝기가 맞다)
     if mid_side.any() and roof.any() and hood.any():
         roof_uv, roof_info = pick_clean_uv(atlas, tri_uvv[mid_side].reshape(-1, 2),

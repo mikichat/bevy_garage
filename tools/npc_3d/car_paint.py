@@ -23,6 +23,8 @@ import cv2
 import numpy as np
 from scipy import ndimage as ndi
 
+import car_decals
+
 BASE = np.array([0.88, 0.88, 0.88], dtype=np.float32)   # 밝은 무채색 (sRGB 약 224)
 BODY_V = 0.75                 # 행 0..1535 = 옆면 띠 (build_car.BODY_V)
 LOOP = 24                     # 단면 고리 점 수 (build_car.LOOP)
@@ -40,6 +42,10 @@ PART_MARGIN_M = 0.01         # 부품 가장자리 1 cm는 원색 그대로 둔�
 LINE_MIN_LEN_M = 0.20        # 남길 선: 길이 20 cm 이상이고
 FRONT_SEAM_ZONE_M = 0.35     # 앞 모서리 (끝에서 35 cm)에서는 이음선을 긋지 않는다
 LINE_STRAIGHT = 0.15         # 폭/길이 15% 이하인 거의 곧은 선만 남긴다
+RULE_KINDS = ("sedan", "hatchback", "suv")   # 부품 규칙을 쓰는 차종 (앞·옆 사진 영역만. 뒤는 고치기 전 상태)
+REAR_ZONE_M = 0.70           # 뒤 끝에서 이 거리 안 (뒤 사진 영역)은 고치기 전 상태 그대로 둔다
+MIRROR_PAD_M = 0.05          # 사이드미러 타원체 둘레를 이만큼 넓힌 구역은 부품 규칙을 끄고 주변 도색으로 채운다
+STAIN_SAT = 0.35             # 승합차·버스·트럭: 채도 이하인 도색 텍셀의 색만 회색 (밝기 그대로)
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
 HOUGH_MIN_LEN = 36            # Hough 최소 직선 길이 (px)
@@ -292,14 +298,34 @@ def _cap_y(rows, size, height):
     return height * (1.0 - (v - BODY_V) / (1.0 - BODY_V))
 
 
-def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None):
+def _stain_only(base, rows):
+    """승합차·버스·트럭: 밝기는 그대로 두고 채도 STAIN_SAT 이하인 도색 텍셀의 색만 회색 (Y)으로 바꾼다.
+    자유 영역과 채도 높은 등·반사판은 건드리지 않는다."""
+    out = np.array(base, dtype=np.float32)
+    mask = np.zeros(out.shape[:2], dtype=bool)
+    mask[:rows] = True
+    mask[rows:, :CAP_COLS] = True
+    lum = out @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    mx = out.max(axis=2)
+    mn = out.min(axis=2)
+    sat = (mx - mn) / np.maximum(mx, 1e-6)
+    gray = mask & (sat <= STAIN_SAT)
+    out[gray] = lum[gray][:, None]
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, mirror_yz=None):
     """도색 아틀라스를 정리한 새 배열을 돌려준다 (입력 atlas는 바꾸지 않는다).
     atlas: (S, S, 3) 0..1 float (sRGB 인코딩 그대로), body_mask: True인 행 (v < BODY_V) (쓰지 않는다),
     grid: 차체 단면 그리드 (nst, LOOP+1, 3) m, arch: [(z, y, r), ...] 바퀴 아치 중심과 바퀴 반지름 (m),
-    kind: 차종 이름 (주유구처럼 따로 그리는 디테일 표를 고를 때만 쓴다. 없어도 된다)."""
+    kind: 차종 이름 (부품 규칙 차종인지, 주유구 표를 고를 때 쓴다).
+    mirror_yz: (y, z, ry, rz) 사이드미러 타원체 반지름 (m). 이 구역 둘레 5 cm 안은 부품 규칙을 끈다."""
     src = np.asarray(atlas, dtype=np.float32)
     size = src.shape[0]
     rows = int(round(BODY_V * size))               # 1536
+    before = car_decals.soften_dark(src, body_mask)   # 고치기 전 상태 (넓은 어두운 면만 올린 아틀라스)
+    if kind not in RULE_KINDS:
+        return _stain_only(before, rows)
     g = np.asarray(grid, dtype=np.float32)
     ys_all = g[..., 1]
     h_est = float(ys_all.max())                     # 지붕 높이 (m)
@@ -311,6 +337,10 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None):
     # 한 칸의 실제 길이 (m): 옆면 띠는 그리드에서, 덮개는 높이·폭을 덮개 열·행 수로 나눈다
     P = _side_positions(g, rows, size)              # (rows, size, 3)
     y, z = P[..., 1], P[..., 2]
+    mir = np.zeros((rows, size), dtype=bool)
+    if mirror_yz is not None:
+        my, mz, ry, rz = mirror_yz
+        mir = (np.abs(y - my) <= ry + MIRROR_PAD_M) & (np.abs(z - mz) <= rz + MIRROR_PAD_M)
     dpc = np.gradient(P, axis=1)
     dpr = np.gradient(P, axis=0)
     pc_b = float(np.median(np.linalg.norm(dpc, axis=-1)))
@@ -338,19 +368,19 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None):
     f_cap = 1.0 - BOTTOM_DARK * (1.0 - _smoothstep((ycap / h_est) / BOTTOM_FRAC)) ** 1.2
     out[rows:, :CAP_COLS] = BASE[None, None, :] * f_cap[..., None]
     # ---- 3. 부품 보존: 어둡거나 채도 높은 큰 덩어리와 곧은 긴 선은 원색으로 둔다 (가장자리 1 cm 포함) ----
-    keep[:rows] |= _part_mask(src[:rows], area_b, pr_b, pc_b, excl=arch_zone)
+    keep[:rows] |= _part_mask(src[:rows], area_b, pr_b, pc_b, excl=arch_zone | mir)
     half = CAP_COLS // 2
     area_c = np.full((size - rows, half), pr_c * pc_c, dtype=np.float32)
     for c0 in (0, half):
         sl = np.s_[rows:, c0:c0 + half]
         keep[sl] |= _part_mask(src[sl], area_c, pr_c, pc_c)
-    keep[:rows] = _margin(keep[:rows], pr_b, pc_b)
+    keep[:rows] = _margin(keep[:rows], pr_b, pc_b) & ~mir
     for c0 in (0, half):
         sl = np.s_[rows:, c0:c0 + half]
         keep[sl] = _margin(keep[sl], pr_c, pc_c)
     # ---- 4. 이음선: 곧고 긴 것만 다시 입힌다 (얼룩 경계 같은 휘어진 선은 버린다) ----
     front_zone = z > (float(z.max()) - FRONT_SEAM_ZONE_M)   # 앞 모서리: 얼룩 경계가 선으로 남던 곳, 선을 긋지 않는다
-    side_sup = arch_zone | (s_hi < BOTTOM_FRAC * 0.75) | front_zone
+    side_sup = arch_zone | (s_hi < BOTTOM_FRAC * 0.75) | front_zone | mir
     alpha = np.zeros((size, size), dtype=np.float32)
     alpha[:rows] = seam_alpha(src[:rows], pr_b, pc_b, side_sup)
     flap = FUEL_FLAPS.get(kind)
@@ -365,6 +395,11 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None):
     alpha[rows:, :CAP_COLS] = seam_alpha(src[rows:, :CAP_COLS], pr_c, pc_c, cap_sup)
     out = out * (1.0 - LINE_DARK * alpha[..., None])
     out = np.where(keep[..., None], src, out)
-    # ---- 5. 자유 영역은 원본 유지 ----
+    # ---- 5. 뒤: 고치기 전 상태 그대로 (뒤 끝 REAR_ZONE_M 옆면 띠와 뒤 덮개) ----
+    rear_b = z < float(z.min()) + REAR_ZONE_M
+    out[:rows][rear_b] = before[:rows][rear_b]
+    half = CAP_COLS // 2
+    out[rows:, half:CAP_COLS] = src[rows:, half:CAP_COLS]
+    # ---- 6. 자유 영역은 원본 유지 ----
     out[rows:, CAP_COLS:] = src[rows:, CAP_COLS:]
     return np.clip(out, 0.0, 1.0).astype(np.float32)
