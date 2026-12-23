@@ -1155,59 +1155,6 @@ def build_car(args, report):
         extra.append(ellipsoid_prim(glb, ctr, radii, AMBER_UV, mat_sig, seg=8, rings=4))
         add_gap("signal", box_corners(ctr, radii))
     report["part_gap_m"] = {k: [round(min(a for a, _ in v), 4), round(max(b for _, b in v), 4)] for k, v in gaps.items()}
-    # 지붕 가장자리로 감싸 올라간 덮개 삼각형은 지우면 차체를 눌러 만든 홈이 드러난다.
-    # 같은 자리를 차체 도색(깨끗한 지붕 텍셀)으로 다시 칠해 덮는다 (재질은 car_paint, 아틀라스는 차체 것).
-    wrap_parts = []
-    if roof_uv is not None:
-        from scipy.spatial import cKDTree
-        bk = grid[:, :LOOP, :].reshape(-1, 3)
-        bn = nrm[:, :LOOP, :].reshape(-1, 3)
-        kd = cKDTree(bk)
-
-        def wrap_sel(dp, dn):
-            tri = dp
-            cen = tri.mean(axis=1)
-            fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-            fn = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
-            vn = dn.mean(axis=1)
-            sg = np.sign(np.einsum("ij,ij->i", fn, vn)); sg[sg == 0] = 1.0
-            fn = fn * sg[:, None]
-            _, bi = kd.query(cen)
-            bny = bn[bi, 1]; bnx = np.abs(bn[bi, 0])
-            x, y, z = cen[:, 0], cen[:, 1], cen[:, 2]
-            if kind == "bus":        # 지붕 앞뒤 돔으로 넘어온 유리 덮개
-                return (fn[:, 1] > 0.45) & (y > 0.72 * H)
-            if kind == "van":        # 앞유리 상단(지붕 앞 능선) + 옆 유리 상단 지붕 모서리
-                return ((fn[:, 1] > 0.50) & (z > 0.9) & (y > 0.77 * H)) | \
-                       ((np.abs(fn[:, 0]) > 0.50) & (fn[:, 1] > 0.20) & (y > 0.79 * H))
-            if kind == "sedan":      # 지붕 가장자리 재도색은 창문을 지워 흰 구멍이 생겨 제외한다
-                return np.zeros(len(y), dtype=bool)
-            if kind == "truck":      # 트럭은 지붕 가장자리 도색만 섞는다 (앞유리 검은 테두리는 그대로 둔다)
-                return np.zeros(len(y), dtype=bool)
-            return np.zeros(len(y), dtype=bool)
-
-        for mat_name in list(decal_geo.keys()):
-            if mat_name not in ("car_glass", "car_trim"):
-                continue
-            dp, dn, du = decal_geo[mat_name]
-            if len(dp) == 0:
-                continue
-            sel = wrap_sel(dp, dn)
-            if sel.any():
-                wrap_parts.append((dp[sel], dn[sel]))
-                if (~sel).any():
-                    decal_geo[mat_name] = (dp[~sel], dn[~sel], du[~sel])
-                else:
-                    del decal_geo[mat_name]
-        if wrap_parts:
-            wp = np.concatenate([p for p, _ in wrap_parts])
-            # 법선은 덮개 것을 쓰지 않고 차체 격자 법선을 다시 찾는다 (유리 평면 법선은 어둡게 음영된다)
-            _, wi = kd.query(wp.reshape(-1, 3))
-            wn = bn[wi].reshape(wp.shape)
-            wu = np.tile(roof_uv, (len(wp) * 3, 1))
-            extra.append(make_primitive(glb, wp.reshape(-1, 3), wn.reshape(-1, 3), wu,
-                                        np.arange(len(wp) * 3), mat_paint))
-            report["decal_roof_repaint"] = int(len(wp))
     for mat_name, (dp, dn, du) in decal_geo.items():
         if mat_name in SIGNAL_SIDE and (dp.mean(axis=1)[:, 0] * SIGNAL_SIDE[mat_name] <= 0).any():
             raise SystemExit(f"{mat_name} 삼각형이 제 쪽(x 부호)에 없다")
