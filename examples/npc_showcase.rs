@@ -3,9 +3,10 @@
 //!
 //! Without arguments it lines up the eight real people (walking in place) and the six
 //! car kinds in three paints, then saves still frames under `target/`: the people, the
-//! cars, and per car kind a front view, the brake, the left and right signals, and the near
-//! and far models side by side. It exits with status 1 when the models do not load within
-//! `LOAD_TIMEOUT_SECS`.
+//! cars, and per car kind a front view, the brake, the left and right signals, the near and
+//! far models side by side, and a white front and rear view (not the bus). With
+//! `BEVY_GARAGE_CAR_LOD=0` the near and far pairs are skipped. It exits with status 1 when
+//! the models do not load within `LOAD_TIMEOUT_SECS`.
 //!
 //! With `--bench` it measures the frame work time for capsule NPCs and for real-model
 //! NPCs. Work time runs from `First` to `Last`, just before the limiter, so the
@@ -60,6 +61,10 @@ const CAR_LINEUP_GAP: f32 = 1.5;
 const COMPARE_ROW_Z: f32 = -66.;
 const PAIR_GAP: f32 = 1.0;
 const COMPARE_GAP: f32 = 2.0;
+/// White row, behind the compare row. `WHITE_PAINT` is the `ecf0f1` index in `BODY_COLORS`.
+/// The bus always takes its own paint, so it has no white view.
+const WHITE_ROW_Z: f32 = -80.;
+const WHITE_PAINT: usize = 2;
 
 const SHOT_PEOPLE: &str = "target/npc_showcase_people.png";
 const SHOT_PEOPLE_CLOSE: &str = "target/npc_showcase_people_close.png";
@@ -420,13 +425,23 @@ fn bench_system(
     if run.done {
         return;
     }
+    let now = time.elapsed_secs();
+    let ready = match (&npc, &vehicles, &capsule) {
+        (Some(npc), Some(_), Some(_)) => npc.people_ready(&server) && npc.cars_ready(&server),
+        _ => false,
+    };
+    match load_wait(now, ready) {
+        LoadWait::Waiting => return,
+        LoadWait::TimedOut => {
+            eprintln!("NPC_BENCH models did not load within {LOAD_TIMEOUT_SECS} s");
+            exit.write(AppExit::error());
+            return;
+        }
+        LoadWait::Ready => {}
+    }
     let (Some(npc), Some(vehicles), Some(capsule)) = (npc, vehicles, capsule) else {
         return;
     };
-    if !(npc.people_ready(&server) && npc.cars_ready(&server)) {
-        return;
-    }
-    let now = time.elapsed_secs();
     let Some(&(name, crowd)) = SCENARIOS.get(run.index) else {
         run.done = true;
         exit.write(AppExit::Success);
@@ -514,10 +529,11 @@ fn still(camera: Transform, path: &str) -> ShotSpec {
     }
 }
 
-/// Shots in order: the wide views, then per car kind a front view, the brake from the rear
-/// right, the left and right signals from the rear left and rear right, and the near and
-/// far models side by side from the rear.
-fn showcase_shots() -> Vec<ShotSpec> {
+/// Shots in order: the wide views, then per car kind a front 3/4 view, the brake from the
+/// rear right, the left and right signals from the rear left and rear right, and, when the
+/// far models are on, the near and far models side by side from the rear. Every kind but the
+/// bus also gets a front and a rear 3/4 view of its plain white car.
+fn showcase_shots(far_pairs: bool) -> Vec<ShotSpec> {
     let mut shots = vec![
         still(people_wide_camera(), SHOT_PEOPLE),
         still(people_close_camera(), SHOT_PEOPLE_CLOSE),
@@ -526,26 +542,34 @@ fn showcase_shots() -> Vec<ShotSpec> {
     for (index, kind) in VehicleKind::ALL.iter().enumerate() {
         let name = format!("{kind:?}").to_lowercase();
         let path = |view: &str| format!("target/npc_showcase_{name}_{view}.png");
-        shots.push(still(kind_close_camera(index, false, false), &path("front")));
+        let lineup = |rear, from_left| kind_close_camera(CAR_ROW_Z[0], index, rear, from_left);
+        shots.push(still(lineup(false, false), &path("front")));
         shots.push(ShotSpec {
-            camera: kind_close_camera(index, true, false),
+            camera: lineup(true, false),
             light: ShowLight::Brake,
             blink_lit: None,
             path: path("brake"),
         });
         shots.push(ShotSpec {
-            camera: kind_close_camera(index, true, true),
+            camera: lineup(true, true),
             light: ShowLight::TurnLeft,
             blink_lit: Some(true),
             path: path("left"),
         });
         shots.push(ShotSpec {
-            camera: kind_close_camera(index, true, false),
+            camera: lineup(true, false),
             light: ShowLight::TurnRight,
             blink_lit: Some(true),
             path: path("right"),
         });
-        shots.push(still(compare_camera(index), &path("near_far")));
+        if far_pairs {
+            shots.push(still(compare_camera(index), &path("near_far")));
+        }
+        if *kind != VehicleKind::Bus {
+            let white = |rear| kind_close_camera(WHITE_ROW_Z, index, rear, false);
+            shots.push(still(white(false), &path("white_front")));
+            shots.push(still(white(true), &path("white_rear")));
+        }
     }
     shots
 }
@@ -636,7 +660,8 @@ fn showcase_system(
         return;
     }
     if show.shots.is_empty() {
-        match load_wait(waited, far_models_ready(&far_visuals)) {
+        let far_ready = !lod.enabled || far_models_ready(&far_visuals);
+        match load_wait(waited, far_ready) {
             LoadWait::Waiting => {}
             LoadWait::TimedOut => {
                 eprintln!(
@@ -645,7 +670,7 @@ fn showcase_system(
                 exit.write(AppExit::error());
             }
             LoadWait::Ready => {
-                show.shots = showcase_shots();
+                show.shots = showcase_shots(lod.enabled);
                 show.next_at = now + SETTLE_SECS;
             }
         }
@@ -697,9 +722,9 @@ fn cars_camera() -> Transform {
 
 /// Eye-height 3/4 view of one kind in its lineup slot, from the car's left (`from_left`) or
 /// right side, at the front (`rear == false`) or the rear, at a distance from the body size.
-fn kind_close_camera(index: usize, rear: bool, from_left: bool) -> Transform {
+fn kind_close_camera(row_z: f32, index: usize, rear: bool, from_left: bool) -> Transform {
     let dims = VehicleKind::ALL[index].dims();
-    let center = Vec3::new(lineup_x()[index], 0., CAR_ROW_Z[0]);
+    let center = Vec3::new(lineup_x()[index], 0., row_z);
     let z = dims.length * 0.5 + 1.8;
     let side = if from_left { 1. } else { -1. };
     let local_eye = Vec3::new(side * (dims.width * 0.5 + 1.8), 1.6, if rear { -z } else { z });
@@ -796,6 +821,25 @@ fn spawn_showcase(commands: &mut Commands, npc: &NpcModelAssets, lod: &mut CarLo
             spawn_car_model(commands, parent, npc, *kind, paint, dims.height * 0.5, true);
         }
     }
+    // Plain white cars. The bus always takes its own paint, so it is left out.
+    for (kind, &x) in VehicleKind::ALL.iter().zip(&xs) {
+        if *kind == VehicleKind::Bus {
+            continue;
+        }
+        let dims = kind.dims();
+        let parent = commands
+            .spawn((
+                Name::new(format!("showcase-white-{kind:?}")),
+                Transform::from_xyz(x, dims.height * 0.5, WHITE_ROW_Z).with_rotation(yaw),
+                Visibility::Inherited,
+            ))
+            .id();
+        spawn_car_model(commands, parent, npc, *kind, WHITE_PAINT, dims.height * 0.5, true);
+    }
+    // The compare row needs the far models. Without them there is no far view to compare.
+    if !lod.enabled {
+        return;
+    }
     lod.far_range = 0.;
     let xs = compare_x();
     for (kind, &x) in VehicleKind::ALL.iter().zip(&xs) {
@@ -826,6 +870,7 @@ fn spawn_showcase(commands: &mut Commands, npc: &NpcModelAssets, lod: &mut CarLo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_garage_world::BODY_COLORS;
     use std::collections::HashSet;
 
     /// Half period of the turn signal blink (`car_lights`), used to estimate the run time.
@@ -833,7 +878,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_front_brake_left_right_and_pair_shots() {
-        let shots = showcase_shots();
+        let shots = showcase_shots(true);
         for (index, kind) in VehicleKind::ALL.iter().enumerate() {
             let name = format!("{kind:?}").to_lowercase();
             let find = |view: &str| {
@@ -851,6 +896,10 @@ mod tests {
             assert_eq!((right.light, right.blink_lit), (ShowLight::TurnRight, Some(true)));
             find("front");
             find("near_far");
+            if *kind != VehicleKind::Bus {
+                find("white_front");
+                find("white_rear");
+            }
 
             // Left is the car's +X side and right its -X side, in the lineup yaw frame.
             let centre = Vec3::new(lineup_x()[index], 0., CAR_ROW_Z[0]);
@@ -865,8 +914,31 @@ mod tests {
     }
 
     #[test]
+    fn white_views_cover_every_kind_but_the_bus() {
+        assert_eq!(BODY_COLORS[WHITE_PAINT], "ecf0f1");
+        let shots = showcase_shots(false);
+        for kind in VehicleKind::ALL {
+            let name = format!("{kind:?}").to_lowercase();
+            for view in ["white_front", "white_rear"] {
+                let path = format!("target/npc_showcase_{name}_{view}.png");
+                let shot = shots.iter().any(|shot| shot.path == path);
+                assert_eq!(shot, kind != VehicleKind::Bus, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_far_pairs_are_shot_only_when_the_far_models_are_on() {
+        let pairs = |shots: &[ShotSpec]| {
+            shots.iter().filter(|shot| shot.path.ends_with("_near_far.png")).count()
+        };
+        assert_eq!(pairs(&showcase_shots(true)), VehicleKind::ALL.len());
+        assert_eq!(pairs(&showcase_shots(false)), 0);
+    }
+
+    #[test]
     fn shot_paths_are_unique_and_the_run_fits_a_minute() {
-        let shots = showcase_shots();
+        let shots = showcase_shots(true);
         let unique: HashSet<&str> = shots.iter().map(|shot| shot.path.as_str()).collect();
         assert_eq!(unique.len(), shots.len());
         let estimate = SETTLE_SECS + shots.len() as f32 * (2. * SHOT_GAP_SECS + BLINK_WAIT_SECS);

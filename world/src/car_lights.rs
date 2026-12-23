@@ -42,9 +42,6 @@ const REAR_BRIGHT_EMISSIVE: LinearRgba = LinearRgba::rgb(3.2, 0.16, 0.08);
 /// Plain amber glow for the turn signal. It is not multiplied by the lens photo, so it stays
 /// amber instead of clipping to white.
 const SIGNAL_ON_EMISSIVE: LinearRgba = LinearRgba::rgb(1.6, 0.85, 0.03);
-/// Brake light of a source without a lens texture (far models). The lens photo of the
-/// textured brake light averages about 0.39 of its factor, so this lands at the same red.
-const UNTEXTURED_REAR_BRIGHT_EMISSIVE: LinearRgba = LinearRgba::rgb(1.26, 0.063, 0.032);
 /// Lit turn-signal lens colour (sRGB hex). Off keeps the photo pattern of the lens.
 const SIGNAL_ON_COLOR: &str = "ff8c1f";
 const SIGNAL_OFF_EMISSIVE: LinearRgba = LinearRgba::BLACK;
@@ -77,12 +74,11 @@ enum LightVariant {
 }
 
 impl LightVariant {
-    fn emissive(self, textured: bool) -> LinearRgba {
+    fn emissive(self) -> LinearRgba {
         match self {
             LightVariant::FrontDim => FRONT_EMISSIVE,
             LightVariant::RearDim => REAR_DIM_EMISSIVE,
-            LightVariant::RearBright if textured => REAR_BRIGHT_EMISSIVE,
-            LightVariant::RearBright => UNTEXTURED_REAR_BRIGHT_EMISSIVE,
+            LightVariant::RearBright => REAR_BRIGHT_EMISSIVE,
             LightVariant::SignalOn => SIGNAL_ON_EMISSIVE,
             LightVariant::SignalOff => SIGNAL_OFF_EMISSIVE,
         }
@@ -158,7 +154,18 @@ impl CarMaterialCache {
         }
         let mut material = materials.get(base).cloned().unwrap_or_default();
         let textured = material.base_color_texture.is_some();
-        material.emissive = variant.emissive(textured);
+        material.emissive = variant.emissive();
+        if !textured && matches!(variant, LightVariant::RearDim | LightVariant::RearBright) {
+            // Without a lens texture the rear lamps take the GLB lens colour as their brightness,
+            // so each car's lamps match its own lens.
+            let lens = material.base_color.to_linear();
+            let lamp = material.emissive;
+            material.emissive = LinearRgba::rgb(
+                lamp.red * lens.red,
+                lamp.green * lens.green,
+                lamp.blue * lens.blue,
+            );
+        }
         if textured && variant == LightVariant::SignalOn {
             material.base_color = Srgba::hex(SIGNAL_ON_COLOR).expect("signal hex is valid").into();
         }
@@ -284,10 +291,15 @@ impl MotionTracker {
         self.brake_hold > 0.0
     }
 
-    fn observe_yaw(&mut self, yaw: f32, dt: f32) -> TurnSignal {
+    /// `reversing` flips the yaw sign. A reversing car's nose swings the opposite way to its
+    /// wheels, so the signal follows the wheels and the path, as it does when driving forward.
+    fn observe_yaw(&mut self, yaw: f32, dt: f32, reversing: bool) -> TurnSignal {
         let mut turn = TurnSignal::None;
         if let Some(prev) = self.prev_yaw {
-            let rate = (wrap_angle(yaw - prev) / dt).clamp(-MAX_YAW_RATE, MAX_YAW_RATE);
+            let mut rate = (wrap_angle(yaw - prev) / dt).clamp(-MAX_YAW_RATE, MAX_YAW_RATE);
+            if reversing {
+                rate = -rate;
+            }
             if self.yaw_rate.signum() != rate.signum() && rate.abs() > TURN_YAW_RATE {
                 // Turning the other way: switch the side at once instead of waiting
                 // for the smoothing filter to cross zero.
@@ -309,7 +321,7 @@ impl MotionTracker {
 
     fn observe_pose(&mut self, speed: f32, yaw: f32, dt: f32) -> (bool, TurnSignal) {
         let braking = self.observe_speed(speed, dt);
-        let turn = self.observe_yaw(yaw, dt);
+        let turn = self.observe_yaw(yaw, dt, false);
         (braking, turn)
     }
 
@@ -319,10 +331,13 @@ impl MotionTracker {
             self.prev_yaw = Some(yaw);
             return (false, TurnSignal::None);
         };
-        let speed = (pos.distance(prev) / dt).min(MAX_REMOTE_SPEED);
+        let step = pos - prev;
+        let speed = (step.length() / dt).min(MAX_REMOTE_SPEED);
+        // Moving against the nose means reversing. The nose points along (sin yaw, cos yaw).
+        let reversing = step.dot(Vec2::new(yaw.sin(), yaw.cos())) < 0.0;
         self.prev_pos = Some(pos);
         let braking = self.observe_speed(speed, dt);
-        let turn = self.observe_yaw(yaw, dt);
+        let turn = self.observe_yaw(yaw, dt, reversing);
         (braking, turn)
     }
 }
@@ -799,6 +814,17 @@ mod tests {
         app
     }
 
+    /// GLB colour of the untextured test materials (`contract_bases`).
+    fn grey_lens() -> Color {
+        Srgba::hex("808080").expect("grey hex").into()
+    }
+
+    /// Emission of an untextured lamp: the lamp factor times the GLB lens colour.
+    fn lens_lit(factor: LinearRgba, lens: Color) -> LinearRgba {
+        let lens = lens.to_linear();
+        LinearRgba::rgb(factor.red * lens.red, factor.green * lens.green, factor.blue * lens.blue)
+    }
+
     fn add_material(app: &mut App, color: &str) -> Handle<StandardMaterial> {
         app.world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
@@ -986,14 +1012,14 @@ mod tests {
         let front = entity_material(&app, parts_a[CAR_LIGHT_FRONT_MATERIAL]);
         assert_eq!(front.emissive, FRONT_EMISSIVE);
         let rear_dim = entity_material(&app, parts_a[CAR_LIGHT_REAR_MATERIAL]);
-        assert_eq!(rear_dim.emissive, REAR_DIM_EMISSIVE);
+        assert_eq!(rear_dim.emissive, lens_lit(REAR_DIM_EMISSIVE, grey_lens()));
         // Bright and blink-on variants exist in the shared cache before any use.
         let bright = app
             .world()
             .resource::<Assets<StandardMaterial>>()
             .get(&lights_a.rear.as_ref().expect("rear").parts[0].on)
             .expect("bright material");
-        assert_eq!(bright.emissive, UNTEXTURED_REAR_BRIGHT_EMISSIVE);
+        assert_eq!(bright.emissive, lens_lit(REAR_BRIGHT_EMISSIVE, grey_lens()));
         let blink_on = app
             .world()
             .resource::<Assets<StandardMaterial>>()
@@ -1083,6 +1109,13 @@ mod tests {
                     entity_material(&app, child).base_color_texture,
                     Some(texture.clone()),
                     "{name} must keep the texture of its own GLB"
+                );
+                // The tint multiplies the texture, so a textured glass or trim carries it.
+                let tint = if name == CAR_GLASS_MATERIAL { GLASS_COLOR } else { TRIM_COLOR };
+                assert_eq!(
+                    entity_material(&app, child).base_color,
+                    Color::from(Srgba::hex(tint).expect("tint hex")),
+                    "{name} must carry its tint"
                 );
             }
         }
@@ -1295,13 +1328,19 @@ mod tests {
 
         let front_before = entity_handle(&app, parts[CAR_LIGHT_FRONT_MATERIAL]);
         let dim = entity_handle(&app, parts[CAR_LIGHT_REAR_MATERIAL]);
-        assert_eq!(entity_material(&app, parts[CAR_LIGHT_REAR_MATERIAL]).emissive, REAR_DIM_EMISSIVE);
+        assert_eq!(
+            entity_material(&app, parts[CAR_LIGHT_REAR_MATERIAL]).emissive,
+            lens_lit(REAR_DIM_EMISSIVE, grey_lens())
+        );
         assert_eq!(entity_material(&app, parts[CAR_LIGHT_FRONT_MATERIAL]).emissive, FRONT_EMISSIVE);
 
         app.world_mut().entity_mut(parent).get_mut::<Car>().expect("Car").brake = 1.0;
         app.update();
         let bright = entity_handle(&app, parts[CAR_LIGHT_REAR_MATERIAL]);
-        assert_eq!(entity_material(&app, parts[CAR_LIGHT_REAR_MATERIAL]).emissive, UNTEXTURED_REAR_BRIGHT_EMISSIVE);
+        assert_eq!(
+            entity_material(&app, parts[CAR_LIGHT_REAR_MATERIAL]).emissive,
+            lens_lit(REAR_BRIGHT_EMISSIVE, grey_lens())
+        );
         assert_ne!(bright, dim);
         assert_eq!(entity_handle(&app, parts[CAR_LIGHT_FRONT_MATERIAL]), front_before);
 
@@ -1534,6 +1573,31 @@ mod tests {
     }
 
     #[test]
+    fn reversing_remote_car_signals_the_side_its_wheels_point_to() {
+        // Bicycle model: yaw rate = speed * tan(wheel angle) / wheelbase, with a positive
+        // wheel angle for a left lock. The path bends the same way in both gears, so the
+        // signal side depends only on the wheels.
+        const WHEELBASE: f32 = 2.7;
+        for (speed, wheel, expected) in [
+            (3.0_f32, -0.3_f32, TurnSignal::Right),
+            (-3.0, -0.3, TurnSignal::Right),
+            (3.0, 0.3, TurnSignal::Left),
+            (-3.0, 0.3, TurnSignal::Left),
+        ] {
+            let mut tracker = MotionTracker::default();
+            let mut pos = Vec2::ZERO;
+            let mut yaw = 0.0f32;
+            let mut seen = TurnSignal::None;
+            for _ in 0..120 {
+                yaw += speed * wheel.tan() / WHEELBASE * DT;
+                pos += Vec2::new(yaw.sin(), yaw.cos()) * speed * DT;
+                seen = tracker.observe_remote(pos, yaw, DT).1;
+            }
+            assert_eq!(seen, expected, "speed {speed} wheel {wheel}");
+        }
+    }
+
+    #[test]
     fn remote_vehicle_infers_deceleration_and_turn_from_transform() {
         let mut app = test_app(None);
         let bases = contract_bases(&mut app);
@@ -1650,7 +1714,7 @@ mod tests {
             for _ in 0..60 {
                 angle += step;
                 heading = Quat::from_rotation_y(angle) * start;
-                seen = tracker.observe_yaw(yaw_of_dir(heading), DT);
+                seen = tracker.observe_yaw(yaw_of_dir(heading), DT, false);
             }
             // The heading has moved towards the left of the start heading for a left turn.
             let moved_left = right_of(start).dot(heading) < 0.0;
@@ -1698,10 +1762,16 @@ mod tests {
             .get(&lights.rear.as_ref().expect("rear").parts[0].on)
             .expect("rear on")
             .clone();
-        // Near brake light averages about 1.26 in red after the lens texture; the untextured
-        // source must land near that, not at the textured factor (3.2).
-        assert!((1.2..=1.35).contains(&bright.emissive.red), "{:?}", bright.emissive);
+        // The untextured lamp is lit by the GLB lens colour, for both the brake and the tail light.
+        assert_eq!(bright.emissive, lens_lit(REAR_BRIGHT_EMISSIVE, gltf_red));
         assert_eq!(bright.emissive_texture, None);
+        let dim = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&lights.rear.as_ref().expect("rear").parts[0].off)
+            .expect("rear off")
+            .clone();
+        assert_eq!(dim.emissive, lens_lit(REAR_DIM_EMISSIVE, gltf_red));
     }
 
     #[test]
@@ -1750,11 +1820,9 @@ mod tests {
     #[test]
     fn paint_is_shared_only_by_cars_with_the_same_source_material() {
         let mut app = test_app(None);
-        let tex_near = add_image(&mut app);
-        let tex_far = add_image(&mut app);
-        let near_body = textured_material(&mut app, &tex_near);
+        let near_body = add_material(&mut app, "c0392b");
         let near_body_again = near_body.clone();
-        let far_body = textured_material(&mut app, &tex_far);
+        let far_body = add_material(&mut app, "2e86de");
         let parent_a = app.world_mut().spawn(Transform::IDENTITY).id();
         let parent_b = app.world_mut().spawn(Transform::from_xyz(5., 0., 0.)).id();
         let parent_c = app.world_mut().spawn(Transform::from_xyz(10., 0., 0.)).id();
@@ -1773,11 +1841,10 @@ mod tests {
         let near_a = entity_handle(&app, parts_a[0]);
         assert_eq!(near_a, entity_handle(&app, parts_b[0]));
         assert_ne!(near_a, entity_handle(&app, parts_c[0]));
-        // The far body keeps its own (untextured) material and still takes the paint colour.
-        assert_eq!(
-            entity_material(&app, parts_c[0]).base_color_texture,
-            Some(tex_far)
-        );
+        // The far body is another source material: it has no texture and takes the paint colour.
+        let far_paint = entity_material(&app, parts_c[0]);
+        assert_eq!(far_paint.base_color_texture, None);
+        assert_eq!(far_paint.base_color, Color::from(Srgba::hex(BODY_COLORS[2]).expect("paint")));
     }
 
     #[test]
