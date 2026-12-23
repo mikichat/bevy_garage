@@ -1,18 +1,22 @@
-# 차 원거리 모델 (_far)을 만든다: build_car.py가 남긴 닫힌 차체 껍데기로 구멍 없는 몸체를, 근거리 GLB로 재질·바퀴를 준다
-"""차 원거리 모델 생성 (껍데기 방식).
+# 차 원거리 모델 (_far)을 만든다: 닫힌 차체 껍데기를 줄이고, 근거리 차를 다섯 방향에서 구운 텍스처 한 장을 입힌다
+"""차 원거리 모델 생성 (텍스처 굽기 방식).
 
 예: python tools/npc_3d/build_car_far.py --src-dir assets/npc --out-dir assets/npc --shell-dir <작업 루트>/vehicles
 
 입력:
-  --src-dir    car_<차종>.glb (근거리). 바퀴 노드, 재질 계수, 텍스처 색, 면마다 재질을 정하는 데 쓴다.
+  --src-dir    car_<차종>.glb (근거리). 차체 삼각형의 재질·텍스처·정점 색을 읽어 텍스처를 굽는다. 바퀴 메시를 쓴다.
   --shell-dir  <차종>/<차종>_shell.npz. build_car.py가 아치·덮개를 자르기 전에 쓴 닫힌 차체 껍데기 (정점 공유).
-출력: car_<차종>_far.glb. 노드 구조는 근거리와 같다 (car_body, 바퀴 노드 4개).
-  car_body_mesh: 껍데기 삼각형을 단순화한 것 (닫힌 면은 유지된다). 면마다 가장 가까운 근거리 삼각형의 재질을 고른다
-    (car_paint: 흰 계수, car_glass·car_light_rear: 재질 계수, car_trim: 정점 색 COLOR_0). 껍데기에서 떨어진 도색 부품 (사이드미러)은 그대로 둔다.
-  wheel_L_mesh, wheel_R_mesh: 근거리 바퀴를 따로 단순화한 것.
-검사 (빌드 끝): 여섯 방향과 3/4 네 방향에서 근거리와 원거리를 렌더해 비교한다.
-  근거리에 차가 있는데 원거리에 배경이나 뒤집힌 면이 보이는 픽셀이 0.5% 이하, 창문 픽셀의 재질 일치가 80% 이상이어야 한다.
-  앞·옆·위 실루엣 넓이도 5% 안이어야 한다. 실패하면 예산을 FAR_TRIS_MAX까지 늘려 다시 만들고, 그래도 실패하면 종료 코드 1로 끝난다.
+출력: car_<차종>_far.glb. 노드 구조는 근거리와 같다 (car_body, 바퀴 노드).
+  car_body_mesh: car_paint 한 재질 (512x512 JPEG 텍스처 한 장, 게임이 차 색을 곱한다).
+    껍데기를 SHELL_FACES 면으로 줄인 것과 껍데기 밖 부품 (거울 등)을 평면 투영으로 입힌다.
+    투영 방향은 면 법선과 가장 가까운 앞·뒤·왼쪽·오른쪽·위 다섯 가지다. 칸마다 근거리를 직교 투영해 구운 그림이다.
+    아래면은 어두운 텍셀 한 점을 가리킨다. 유리·등화 색은 텍스처에 들어 있다.
+  car_light_rear, car_light_front, car_signal_l, car_signal_r: 렌즈마다 외곽 사각형 (텍스처 없음, 껍데기 위 1 cm).
+  wheel_*_mesh: 바퀴마다 10각 원통 (car_trim, 정점 색).
+  모든 프리미티브는 정점 속성 4개 (POSITION, NORMAL, TEXCOORD_0, COLOR_0)를 가진다. 속성 수가 다르면 게임에서 덩어리로 깨진다.
+검사 (빌드 끝): 근거리 차체와 원거리 차체를 같은 방향에서 찍어 평균 밝기 차이 (다섯 방향, BRIGHT_TOL 이하),
+  구멍 면적 (HOLE_EXTRA_M2 이하), 앞·옆·위 실루엣 넓이 (SIL_TOL 이하), 프리미티브 속성 수 (하나만 있어야 함)를 본다.
+  실패하면 종료 코드 1로 끝난다.
 """
 import argparse
 import io
@@ -21,9 +25,8 @@ import sys
 
 import numpy as np
 import fast_simplification
-from PIL import Image, ImageDraw
+from PIL import Image
 from scipy import ndimage as ndi
-from scipy.ndimage import uniform_filter
 from scipy.spatial import cKDTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,103 +35,132 @@ from glb_reader import Glb, global_matrices  # noqa: E402
 from glb_writer import GlbBuilder, make_primitive  # noqa: E402
 
 CAR_KINDS = ["sedan", "hatchback", "suv", "bus", "truck", "van"]
-FAR_TRIS = 1200          # 몸체 + 부품 + 바퀴의 목표 삼각형 수 (900~1200)
-FAR_TRIS_MAX = 1200      # 검사에 실패하면 이만큼까지 늘린다
-WHEEL_SEGS = 10         # 바퀴 원통의 분할 수 (8~12각, 바퀴 하나 면 수 = 8 x 분할 수)
-PART_TRIS = 100         # 껍데기 밖 부품 (거울, 라이너 아래쪽)의 목표 삼각형 수
-PART_DIST_M = 0.015      # 껍데기 표면에서 이보다 떨어진 도색 삼각형은 부품이다
-CRIT_M = 0.010           # 이 안에 도색이 아닌 덮개 꼭짓점이 있는 껍데기 면은 단순화하지 않는다 (0.015에서는 세단·해치백이 예산을 넘는다)
-PAINT_BIAS_M = 0.004     # 면의 재질을 고를 때 도색 삼각형에 더하는 거리 (덮개가 이 안이면 덮개가 이긴다)
-GLASS_TINT = [0.28, 0.30, 0.32]   # 원거리 유리 틴트: 사진 평균 선형색에 곱한다 (도색보다 어둡게)
+SHELL_FACES = 760        # 껍데기 목표 면 수. 차체 전체 (껍데기 + 부품)는 600~900 면 안에 든다
+PART_TRIS = 100          # 껍데기 밖 부품 (거울 등)의 목표 면 수
+PART_DIST_M = 0.015      # 껍데기 표면에서 이보다 멀리 떨어진 차체 삼각형은 부품이다
+LIGHT_CLUSTER_M = 0.06   # 같은 렌즈로 묶는 삼각형 사이 거리
+LIGHT_OFFSET_M = 0.01    # 렌즈 사각형을 껍데기 바깥으로 띄우는 거리
+WHEEL_SEGS = 10          # 바퀴 원통의 분할 수
+ATLAS = 512              # 텍스처 한 변 (픽셀)
+CELL = 170               # 방향 한 칸 (픽셀). 3열 x 2행, 여섯째 칸은 아래면 (어두운 색)
+MARGIN = 2               # 칸 가장자리 여백 (픽셀)
+JPEG_MAX_BYTES = 80 * 1024
+JPEG_QUALITY = (90, 85, 80, 75, 70)
+DARK = 0.12              # 가려진 픽셀과 아래면 칸의 어두운 색 (sRGB 0~1)
+BG = np.array([0.92, 0.92, 0.94])    # 검사 렌더의 배경색
+GLASS_TINT_LIN = np.array([0.28, 0.30, 0.32])   # 유리 텍셀 = 근거리 텍셀 x 틴트 (선형). 근거리 유리를 어둡게 보이게 한다
+BRIGHT_TOL = 0.08        # 다섯 방향마다 근거리·원거리 평균 밝기 차 허용치
+HOLE_EXTRA_M2 = 0.03     # 방향마다 원거리 구멍 면적은 근거리 구멍 면적 + 이 값 (m2) 이하
 SIL_TOL = 0.05           # 실루엣 넓이 허용 차이 (근거리 대비)
 RES_M = 0.01             # 실루엣 래스터 한 칸 (m)
-VIEW_AXES = {"front": (0, 1), "side": (2, 1), "top": (0, 2)}   # 앞: x·y, 옆: z·y, 위: x·z
 RENDER_PX = 256          # 검사 렌더 한 변 (픽셀)
-HOLE_EXTRA_M2 = 0.03     # 방향마다 원거리 구멍 면적은 근거리 구멍 면적 + 이 값 (m2) 이하
-GLASS_MIN = 0.70         # 방향마다 원거리 유리 면적은 근거리 유리 면적의 이 비율 이상
-GLASS_MIN_AREA_M2 = 0.02 # 근거리 유리 면적이 이보다 작은 방향 (아래에서 보는 방향)은 비율 검사에서 뺀다
-# (방위각, 고도) 도: 여섯 방향 + 3/4 네 방향. 앞은 +Z, 왼쪽은 +X
-VIEWS = [(0, 0), (180, 0), (90, 0), (270, 0), (0, 90), (0, -90),
-         (45, 25), (135, 25), (225, 25), (315, 25)]
-CAT_PAINT, CAT_GLASS, CAT_LIGHT_R, CAT_TRIM = 0, 1, 2, 3
-CAT_NAMES = ["car_paint", "car_glass", "car_light_rear", "car_trim"]
-CAT_RGB = np.array([[200, 60, 50], [40, 70, 95], [255, 130, 60], [130, 130, 130]], np.uint8)
-BG_RGB = np.array([235, 235, 240], np.uint8)
-BACK_RGB = np.array([255, 0, 255], np.uint8)
+VIEW_AXES = {"front": (0, 1), "side": (2, 1), "top": (0, 2)}   # 앞: x·y, 옆: z·y, 위: x·z
+# (방위각, 고도) 도. 앞은 +Z, 왼쪽은 +X (왼쪽에서 보면 차의 앞이 화면 왼쪽)
+VIEWS = [(0, 0), (180, 0), (90, 0), (270, 0), (0, 90), (0, -90), (45, 25), (135, 25), (225, 25), (315, 25)]
+CHECK_DIRS = ["front", "back", "left", "right", "top"]    # 구운 방향 = 밝기 검사 방향
+DIR_AZEL = {"front": (0, 0), "back": (180, 0), "left": (90, 0), "right": (270, 0), "top": (0, 90), "bottom": (0, -90)}
+CELL_RC = {"front": (0, 0), "back": (1, 0), "left": (2, 0), "right": (0, 1), "top": (1, 1)}   # (열, 행)
+DIR_ORDER = ["front", "back", "left", "right", "top", "bottom"]
+LIGHT_NAMES = ["car_light_rear", "car_light_front", "car_signal_l", "car_signal_r"]
+BODY_MATERIALS = ["car_paint", "car_light_front", "car_light_rear", "car_signal_l", "car_signal_r", "car_trim"]
+CAT_PAINT = "paint"
 
 
-def category(name):
-    """근거리 재질 이름 -> 원거리 범주. 트림류 (트림, 렌즈 앞, 방향지시등, 바퀴)는 정점 색을 쓴다."""
-    if name == "car_paint":
-        return CAT_PAINT
-    if name == "car_glass":
-        return CAT_GLASS
-    if name == "car_light_rear":
-        return CAT_LIGHT_R
-    return CAT_TRIM
+def srgb_to_lin(x):
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
 
 
-_tex_cache_key = "_linear_tex"
+def lin_to_srgb(x):
+    x = np.clip(x, 0.0, 1.0)
+    return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(x, 1 / 2.4) - 0.055)
 
 
-def linear_texture(g, mat):
-    """재질의 기본색 텍스처를 선형 RGB 배열로 돌려준다 (5x5 평균으로 흐린 값). 텍스처가 없으면 None.
-    캐시는 GLB 객체마다 따로 둔다 (id(g)를 키로 쓰면 해제된 객체의 주소가 다음 차종에 재사용되어 다른 텍스처를 읽는다)."""
+def texture_of(g, mat):
+    """재질의 기본색 텍스처 (uint8 RGB, 원본 값 그대로). 없으면 None. 이미지마다 한 번만 디코드한다."""
     tex = mat.get("pbrMetallicRoughness", {}).get("baseColorTexture")
     if tex is None:
         return None
     src = g.gltf["textures"][tex["index"]]["source"]
-    cache = g.__dict__.setdefault(_tex_cache_key, {})
+    cache = g.__dict__.setdefault("_tex_cache", {})
     if src not in cache:
         data, _ = g.image_bytes(src)
-        rgb = np.asarray(Image.open(io.BytesIO(bytes(data))).convert("RGB"), dtype=np.float32) / 255.0
-        lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4).astype(np.float32)
-        cache[src] = uniform_filter(lin, size=(5, 5, 1), mode="wrap")
+        cache[src] = np.asarray(Image.open(io.BytesIO(bytes(data))).convert("RGB"))
     return cache[src]
 
 
-def sample_linear(img, uv):
-    """UV (glTF: 왼쪽 위가 0,0)에서 가장 가까운 텍셀의 선형 RGB."""
-    h, w = img.shape[:2]
+def sample(tex, uv):
+    """UV (glTF: 왼쪽 위가 0,0)에서 가장 가까운 텍셀의 sRGB 값 (0~1). tex는 uint8 (H, W, 3)."""
+    h, w = tex.shape[:2]
     col = np.clip((np.mod(uv[:, 0], 1.0) * w).astype(np.int64), 0, w - 1)
     row = np.clip((np.mod(uv[:, 1], 1.0) * h).astype(np.int64), 0, h - 1)
-    return img[row, col].astype(np.float64)
+    return tex[row, col].astype(np.float64) / 255.0
+
+
+def mesh_prims(g, mesh_name):
+    """메시의 프리미티브마다 월드 삼각형, 정점 UV, 정점 색 (있으면), 재질 이름·텍스처·계수를 돌려준다."""
+    gl = g.gltf
+    mi = next(i for i, m in enumerate(gl["meshes"]) if m["name"] == mesh_name)
+    mats, _ = global_matrices(gl)
+    ni = next(i for i, n in enumerate(gl["nodes"]) if n.get("mesh") == mi)
+    M = mats[ni]
+    out = []
+    for p in gl["meshes"][mi]["primitives"]:
+        mat = gl["materials"][p.get("material", 0)]
+        pos = np.asarray(g.accessor(p["attributes"]["POSITION"]), dtype=np.float64) @ M[:3, :3].T + M[:3, 3]
+        idx = np.asarray(g.accessor(p["indices"]), dtype=np.int64).reshape(-1, 3)
+        uv = np.zeros((len(pos), 2))
+        if "TEXCOORD_0" in p["attributes"]:
+            uv = np.asarray(g.accessor(p["attributes"]["TEXCOORD_0"]), dtype=np.float64)
+        vcol = None
+        if "COLOR_0" in p["attributes"]:
+            vcol = np.asarray(g.accessor(p["attributes"]["COLOR_0"]), dtype=np.float64)[:, :3]
+            if vcol.max() > 1.5:
+                vcol = vcol / 255.0
+        pbr = mat.get("pbrMetallicRoughness", {})
+        out.append({
+            "name": mat.get("name", ""), "tris": pos[idx], "uv": uv[idx],
+            "vcol": None if vcol is None else vcol[idx],
+            "tex": texture_of(g, mat), "factor": np.asarray(pbr.get("baseColorFactor", [1, 1, 1, 1]), float)[:3],
+        })
+    return out
 
 
 def vertex_colors(g, mat, prim):
-    """프리미티브 정점의 선형 색: 텍스처가 있으면 정점 UV에서 샘플, 없으면 재질 계수."""
+    """바퀴 메시의 정점 색 (선형): 텍스처가 있으면 5x5 평균으로 흐린 값, 없으면 재질 계수."""
     fac = np.asarray(mat.get("pbrMetallicRoughness", {}).get("baseColorFactor", [1, 1, 1, 1]), float)[:3]
     n = len(g.accessor(prim["attributes"]["POSITION"]))
-    img = linear_texture(g, mat)
-    if img is None or "TEXCOORD_0" not in prim["attributes"]:
+    tex = texture_of(g, mat)
+    if tex is None or "TEXCOORD_0" not in prim["attributes"]:
         return np.tile(fac, (n, 1))
     uv = np.asarray(g.accessor(prim["attributes"]["TEXCOORD_0"]), dtype=np.float64)
-    return sample_linear(img, uv) * fac
+    return srgb_to_lin(sample(tex, uv)) * fac
 
 
-def material_factors(g):
-    """렌즈·유리 재질의 계수. 렌즈는 붉은 텍셀(R > 1.8 G)의 선형 평균, 유리는 사진 선형 평균 x 틴트다.
-    근거리 텍스처를 쓰는 정점에서 샘플한다. 붉은 텍셀이 없으면 렌즈는 전체 평균을 쓴다."""
+def light_factors(g):
+    """등화 재질의 계수 (선형 RGB). 뒤 등은 붉은 텍셀 (R > 1.8 G)의 평균, 나머지는 밝은 텍셀의 평균.
+    텍스처가 없으면 흰색."""
     gl = g.gltf
-    samples = {"car_light_rear": [], "car_glass": []}
+    samples = {n: [] for n in LIGHT_NAMES}
     for m in gl["meshes"]:
         for p in m["primitives"]:
-            name = gl["materials"][p.get("material", 0)].get("name", "")
-            if name not in samples:
-                continue
-            img = linear_texture(g, gl["materials"][p.get("material", 0)])
-            if img is None:
+            mat = gl["materials"][p.get("material", 0)]
+            name = mat.get("name", "")
+            tex = texture_of(g, mat)
+            if name not in samples or tex is None:
                 continue
             uv = np.asarray(g.accessor(p["attributes"]["TEXCOORD_0"]), dtype=np.float64)
-            samples[name].append(sample_linear(img, uv))
+            samples[name].append(srgb_to_lin(sample(tex, uv)))
     out = {}
     for name, parts in samples.items():
-        s = np.concatenate(parts) if parts else np.ones((1, 3))
+        if not parts:
+            out[name] = [1.0, 1.0, 1.0, 1.0]
+            continue
+        s = np.concatenate(parts)
         if name == "car_light_rear":
-            red = (s[:, 0] > 1.8 * s[:, 1]) & (s[:, 0] > 0.05)
-            mean = s[red].mean(axis=0) if red.any() else s.mean(axis=0)
+            pick = (s[:, 0] > 1.8 * s[:, 1]) & (s[:, 0] > 0.05)
         else:
-            mean = s.mean(axis=0) * np.asarray(GLASS_TINT)
+            pick = s.sum(axis=1) > 0.3
+        mean = s[pick].mean(axis=0) if pick.any() else s.mean(axis=0)
         out[name] = [round(float(v), 4) for v in mean] + [1.0]
     return out
 
@@ -171,9 +203,8 @@ def closest_pt_tri(p, a, b, c):
     return out
 
 
-def nearest_tri(points, tris, tree, k=16, bias=None):
-    """점들 (N,3)에서 가장 가까운 삼각형 (tris (T,3,3))의 번호와 거리. 무게중심 k개 후보에서 고른다.
-    bias (T,)가 있으면 고를 때만 거리에 더한다 (반환 거리는 실제 거리)."""
+def nearest_tri(points, tris, tree, k=16):
+    """점들 (N,3)에서 가장 가까운 삼각형 (tris (T,3,3))의 번호와 거리. 무게중심 k개 후보에서 고른다."""
     k = min(k, len(tris))
     _, cand = tree.query(points, k=k)
     cand = cand.reshape(len(points), k)
@@ -181,89 +212,56 @@ def nearest_tri(points, tris, tree, k=16, bias=None):
     flat = cand.reshape(-1)
     q = closest_pt_tri(rep, tris[flat, 0], tris[flat, 1], tris[flat, 2])
     d = np.linalg.norm(q - rep, axis=1).reshape(len(points), k)
-    score = d if bias is None else d + bias[cand]
-    j = score.argmin(axis=1)
+    j = d.argmin(axis=1)
     rows = np.arange(len(points))
     return cand[rows, j], d[rows, j]
 
 
-def label_nearest(points, tris, cent_tree, vert_tree, owner, bias, k=24):
-    """재질을 고르는 최근접 삼각형: 무게중심 가까운 k개와 꼭짓점 가까운 k개의 주인 삼각형을 후보로 쓴다.
-    큰 덮개 삼각형은 무게중심이 멀어도 꼭짓점이 가까울 수 있어서 두 후보를 합친다. 반환: 삼각형 번호 (N), 거리 (N)."""
-    _, c1 = cent_tree.query(points, k=min(k, len(tris)))
-    _, v1 = vert_tree.query(points, k=min(k, len(owner)))
-    cand = np.concatenate([c1.reshape(len(points), -1), owner[v1.reshape(len(points), -1)]], axis=1)
-    rep_p = np.repeat(points[:, None, :], cand.shape[1], axis=1).reshape(-1, 3)
-    flat = cand.reshape(-1)
-    q = closest_pt_tri(rep_p, tris[flat, 0], tris[flat, 1], tris[flat, 2])
-    d = np.linalg.norm(q - rep_p, axis=1).reshape(len(points), -1)
-    score = d + bias[cand]
-    j = score.argmin(axis=1)
-    rows = np.arange(len(points))
-    return cand[rows, j], d[rows, j]
+def clusters(points, dist):
+    """거리 dist 안에서 이어진 점들의 묶음 (union-find). 반환: 묶음마다 점 번호 배열."""
+    tree = cKDTree(points)
+    parent = list(range(len(points)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for i, j in tree.query_pairs(dist):
+        parent[find(i)] = find(j)
+    groups = {}
+    for i in range(len(points)):
+        groups.setdefault(find(i), []).append(i)
+    return [np.asarray(v) for v in groups.values()]
 
 
-def weld(pos, nrm, uv, col, faces):
-    """위치가 같은(0.1 mm 안) 정점을 합치고 면을 다시 잇는다. 합친 정점의 법선·UV·색은 평균이다."""
+def weld(pos, faces):
+    """위치가 같은 (0.1 mm 안) 정점을 합치고 면을 다시 잇는다. 반환: 위치, 면."""
     key = np.round(pos * 1e4).astype(np.int64)
     uniq, inv = np.unique(key, axis=0, return_inverse=True)
     inv = inv.reshape(-1)
     n = len(uniq)
+    wpos = np.zeros((n, 3))
     cnt = np.bincount(inv, minlength=n).astype(np.float64)
-
-    def avg(a):
-        s = np.zeros((n, a.shape[1]))
-        np.add.at(s, inv, a)
-        return s / cnt[:, None]
-    wpos = avg(pos)
-    wnrm = avg(nrm)
-    wnrm = wnrm / (np.linalg.norm(wnrm, axis=1, keepdims=True) + 1e-12)
-    wuv = avg(uv)
-    wcol = avg(col) if col is not None else None
+    np.add.at(wpos, inv, pos)
+    wpos /= cnt[:, None]
     f2 = inv[faces]
     ok = (f2[:, 0] != f2[:, 1]) & (f2[:, 1] != f2[:, 2]) & (f2[:, 0] != f2[:, 2])
-    return wpos, wnrm, wuv, wcol, f2[ok]
+    return wpos, f2[ok]
 
 
-def simplify_keep(pos, faces, keep, target):
-    """keep (면마다 True)인 면은 그대로 두고 나머지만 줄인다. 두 영역의 경계는 고정되어 (preserve_border) 틈이 생기지 않는다.
-    반환: 위치, 면."""
-    kf = faces[keep]
-    df = faces[~keep]
-    if len(df) == 0:
-        return pos, faces
-    used, inv = np.unique(df.reshape(-1), return_inverse=True)
-    sub_pos, sub_f = pos[used], inv.reshape(-1, 3)
-    target_dec = max(int(target) - len(kf), 64)
-    if len(sub_f) > target_dec:
-        sub_pos, sub_f = simplify_mesh(sub_pos, sub_f, target_dec)
-    all_pos = np.concatenate([pos, sub_pos])
-    base = len(pos)
-    f_dec = sub_f + base
-    all_f = np.concatenate([kf, f_dec])
-    # 고정 경계의 정점은 원래 자리에 있으므로 위치로 하나로 합친다
-    key = np.round(all_pos * 1e5).astype(np.int64)
-    uniq, first, inv2 = np.unique(key, axis=0, return_index=True, return_inverse=True)
-    inv2 = inv2.reshape(-1)
-    out_pos = all_pos[first]
-    out_f = inv2[all_f]
-    ok = (out_f[:, 0] != out_f[:, 1]) & (out_f[:, 1] != out_f[:, 2]) & (out_f[:, 0] != out_f[:, 2])
-    return out_pos, out_f[ok]
-
-
-def simplify_mesh(pos, faces, target):
-    """정점 위치를 줄인다. preserve_border=True여야 닫힌 껍데기가 열리지 않는다 (False면 목표 1000에서 가장자리 90개가 열렸다).
-    반환: 위치, 면."""
+def simplify_mesh(pos, faces, target, closed=True):
+    """정점 위치를 줄인다. 닫힌 껍데기 (closed)는 preserve_border=True여야 열리지 않는다 (False면 목표 1000에서 가장자리 90개가 열렸다).
+    열린 부품은 가장자리를 풀어도 된다 (그래야 목표 면 수에 닿는다). 반환: 위치, 면."""
     vs, fs = fast_simplification.simplify(
         np.ascontiguousarray(pos, dtype=np.float32), np.ascontiguousarray(faces, dtype=np.int64),
-        target_count=int(target), agg=7, preserve_border=True,
+        target_count=int(target), agg=7, preserve_border=closed,
     )
     return np.asarray(vs, dtype=np.float64), np.asarray(fs, dtype=np.int64)
 
 
 def orient_to_shell(faces, pos, shell_tris, shell_n, s_tree):
-    """연결된 감김 (orient_faces)이 바깥쪽을 보도록 전체를 뒤집을지 정한다: 가장 가까운 원래 껍데기 면과의 법선 내적 다수결.
-    반환: 면."""
+    """연결된 감김 (orient_faces)이 바깥쪽을 보도록 전체를 뒤집을지 정한다: 가장 가까운 원래 껍데기 면과의 법선 내적 다수결."""
     near, _ = nearest_tri(pos[faces].mean(axis=1), shell_tris, s_tree, k=12)
     fn = np.cross(pos[faces[:, 1]] - pos[faces[:, 0]], pos[faces[:, 2]] - pos[faces[:, 0]])
     agree = np.einsum("ij,ij->i", fn, shell_n[near]) > 0
@@ -316,49 +314,269 @@ def vertex_normals(pos, faces):
     return n / (np.linalg.norm(n, axis=1, keepdims=True) + 1e-12)
 
 
-def compact(pos, faces, *attrs):
-    """쓰는 정점만 남기고 번호를 다시 매긴다."""
-    used, inv = np.unique(faces.reshape(-1), return_inverse=True)
-    return (pos[used],) + tuple(a[used] for a in attrs) + (inv.reshape(-1, 3),)
+def view_basis(az_deg, el_deg):
+    """카메라 방향 d (차에서 카메라로), 화면 오른쪽 r, 화면 위 u."""
+    az, el = np.radians(az_deg), np.radians(el_deg)
+    d = np.array([np.sin(az) * np.cos(el), np.sin(el), np.cos(az) * np.cos(el)])
+    up = np.array([0.0, 1.0, 0.0]) if abs(d[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
+    r = np.cross(up, d)
+    r /= np.linalg.norm(r)
+    u = np.cross(d, r)
+    return d, r, u
 
 
-def body_db(g):
-    """근거리 car_body_mesh의 모든 삼각형: 위치 (T,3,3), 삼각형 색 (T,3) 선형, 범주 (T)."""
-    gl = g.gltf
-    mesh = next(m for m in gl["meshes"] if m["name"] == "car_body_mesh")
-    P, C, K = [], [], []
-    for p in mesh["primitives"]:
-        mat = gl["materials"][p.get("material", 0)]
-        pos = np.asarray(g.accessor(p["attributes"]["POSITION"]), dtype=np.float64)
-        idx = np.asarray(g.accessor(p["indices"]), dtype=np.int64).reshape(-1, 3)
-        col = vertex_colors(g, mat, p)
-        P.append(pos[idx])
-        C.append(col[idx].mean(axis=1))
-        K.append(np.full(len(idx), category(mat.get("name", ""))))
-    return np.concatenate(P), np.concatenate(C), np.concatenate(K)
+def project(pts, d, r, u, frame):
+    """정투영. frame = (xmin, ymax, s, ox, oy): 픽셀 = ((X - xmin) s + ox, (ymax - Y) s + oy). 반환: 픽셀 x, 픽셀 y, 깊이 Z."""
+    X = pts @ r
+    Y = pts @ u
+    Z = pts @ d
+    xmin, ymax, s, ox, oy = frame
+    return (X - xmin) * s + ox, (ymax - Y) * s + oy, Z
 
 
-def scene_tris(path):
-    """GLB의 모든 삼각형을 노드 변환을 적용한 월드 좌표로 돌려준다: 위치 (T,3,3), 범주 (T)."""
-    g = Glb(path)
-    gl = g.gltf
-    mats, _ = global_matrices(gl)
-    P, K = [], []
-    for ni, node in enumerate(gl["nodes"]):
-        if "mesh" not in node:
+def make_frame(pts, d, r, u, W, H, margin=0.04):
+    """검사 렌더용 프레임: 점들이 화면 안에 맞게 들어간다."""
+    X = pts @ r
+    Y = pts @ u
+    xmin, xmax, ymin, ymax = X.min(), X.max(), Y.min(), Y.max()
+    dx, dy = max(xmax - xmin, 1e-6), max(ymax - ymin, 1e-6)
+    s = min(W * (1 - 2 * margin) / dx, H * (1 - 2 * margin) / dy)
+    ox = (W - dx * s) / 2
+    oy = (H - dy * s) / 2
+    return xmin, ymax, s, ox, oy
+
+
+def atlas_frame(pts, d, r, u):
+    """아틀라스 칸용 프레임: 점들이 한 칸 (CELL - 여백) 안에 가운데 맞게 들어간다. 픽셀 좌표는 칸 안 기준."""
+    X = pts @ r
+    Y = pts @ u
+    xmin, xmax, ymin, ymax = X.min(), X.max(), Y.min(), Y.max()
+    dx, dy = xmax - xmin, ymax - ymin
+    avail = CELL - 2 * MARGIN
+    s = avail / max(dx, dy)
+    ox = MARGIN + (avail - dx * s) / 2
+    oy = MARGIN + (avail - dy * s) / 2
+    return xmin, ymax, s, ox, oy
+
+
+def rasterize(tris, d, r, u, frame, W, H, cull=False):
+    """깊이 버퍼: 픽셀마다 가장 가까운 삼각형의 번호 (없으면 -1)와 그 무게중심 좌표 (H, W, 3).
+    cull=True면 뒷면 삼각형은 그리지 않는다."""
+    px, py, Z = project(tris.reshape(-1, 3), d, r, u, frame)
+    px, py, Z = px.reshape(-1, 3), py.reshape(-1, 3), Z.reshape(-1, 3)
+    nrm = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    front_t = (nrm @ d) > 0
+    zb = np.full((H, W), -np.inf)
+    tid = np.full((H, W), -1, dtype=np.int64)
+    bary = np.zeros((H, W, 3))
+    for t in range(len(tris)):
+        if cull and not front_t[t]:
             continue
-        M = mats[ni]
-        for p in gl["meshes"][node["mesh"]]["primitives"]:
-            pos = np.asarray(g.accessor(p["attributes"]["POSITION"]), dtype=np.float64)
-            idx = np.asarray(g.accessor(p["indices"]), dtype=np.int64).reshape(-1, 3)
-            name = gl["materials"][p.get("material", 0)].get("name", "")
-            P.append(pos[idx] @ M[:3, :3].T + M[:3, 3])
-            K.append(np.full(len(idx), category(name)))
-    return np.concatenate(P), np.concatenate(K)
+        x, y, z = px[t], py[t], Z[t]
+        xa, xb = max(int(np.floor(x.min())), 0), min(int(np.ceil(x.max())), W - 1)
+        ya, yb = max(int(np.floor(y.min())), 0), min(int(np.ceil(y.max())), H - 1)
+        if xa > xb or ya > yb:
+            continue
+        den = (y[1] - y[2]) * (x[0] - x[2]) + (x[2] - x[1]) * (y[0] - y[2])
+        if abs(den) < 1e-12:
+            continue
+        gx, gy = np.meshgrid(np.arange(xa, xb + 1) + 0.5, np.arange(ya, yb + 1) + 0.5)
+        l0 = ((y[1] - y[2]) * (gx - x[2]) + (x[2] - x[1]) * (gy - y[2])) / den
+        l1 = ((y[2] - y[0]) * (gx - x[2]) + (x[0] - x[2]) * (gy - y[2])) / den
+        l2 = 1.0 - l0 - l1
+        ins = (l0 >= -1e-6) & (l1 >= -1e-6) & (l2 >= -1e-6)
+        if not ins.any():
+            continue
+        dep = l0 * z[0] + l1 * z[1] + l2 * z[2]
+        zsub = zb[ya:yb + 1, xa:xb + 1]
+        tsub = tid[ya:yb + 1, xa:xb + 1]
+        bsub = bary[ya:yb + 1, xa:xb + 1]
+        upd = ins & (dep > zsub)
+        zsub[upd] = dep[upd]
+        tsub[upd] = t
+        bsub[upd] = np.stack([l0, l1, l2], axis=-1)[upd]
+    return tid, bary
+
+
+def stack_prims(prims):
+    """프리미티브들을 한 배열로: 삼각형, 소속 번호, 정점 UV (T,3,2), 정점 색 (T,3,3)."""
+    tris = np.concatenate([p["tris"] for p in prims])
+    owner = np.concatenate([np.full(len(p["tris"]), i) for i, p in enumerate(prims)])
+    uvs = np.concatenate([p["uv"] for p in prims])
+    vcs = np.concatenate([p["vcol"] if p["vcol"] is not None else np.ones((len(p["tris"]), 3, 3)) for p in prims])
+    return tris, owner, uvs, vcs
+
+
+def value_of(p, texel, vc, far):
+    """픽셀 값 (sRGB 0~1). 근거리: 도색은 텍셀 밝기 그대로 (회색), 나머지는 텍셀 x 계수 (유리는 틴트).
+    원거리: 도색은 구운 텍셀 그대로, 등화·바퀴는 계수 x 정점 색."""
+    name = p["name"]
+    if far:
+        if name == "car_paint":
+            return texel
+        lin = p["factor"] * (vc if vc is not None else 1.0)
+        return np.broadcast_to(lin_to_srgb(lin), texel.shape)
+    if name == "car_paint":
+        gray = (texel * p["factor"]).mean(axis=1, keepdims=True)
+        return np.repeat(gray, 3, axis=1)
+    lin = srgb_to_lin(texel) * p["factor"]
+    if name == "car_glass":
+        lin = lin * GLASS_TINT_LIN
+    if vc is not None:
+        lin = lin * vc
+    return lin_to_srgb(lin)
+
+
+def render(prims, d, r, u, frame, W, H, cull=False, far=False):
+    """프리미티브들을 그린다. 반환: 맞은 픽셀 (H, W) 와 픽셀 값 (H, W, 3). 맞지 않은 픽셀은 BG."""
+    tris, owner, uvs, vcs = stack_prims(prims)
+    tid, bary = rasterize(tris, d, r, u, frame, W, H, cull)
+    hit = tid >= 0
+    val = np.empty((H, W, 3))
+    val[:] = BG
+    own = np.where(hit, owner[np.maximum(tid, 0)], -1)
+    for i, p in enumerate(prims):
+        sel = own == i
+        if not sel.any():
+            continue
+        t, b = tid[sel], bary[sel]
+        uv = np.einsum("nk,nkc->nc", b, uvs[t])
+        texel = sample(p["tex"], uv) if p["tex"] is not None else np.ones((len(t), 3))
+        vc = np.einsum("nk,nkc->nc", b, vcs[t]) if p["vcol"] is not None else None
+        val[sel] = value_of(p, texel, vc, far)
+    return hit, val
+
+
+def fill_cell(val, hit):
+    """칸 빈 곳 채우기: 차에 가려진 안쪽 (아치 안 등)은 어두운 색, 가장자리와 이어진 바깥은 가장 가까운 차 색 (배경색이 번지지 않게)."""
+    lab, _ = ndi.label(~hit)
+    border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]])).tolist()) - {0}
+    outside = np.isin(lab, list(border)) & ~hit
+    inside = ~hit & ~outside
+    out = val.copy()
+    out[inside] = DARK
+    if outside.any() and hit.any():
+        _, (iy, ix) = ndi.distance_transform_edt(~hit, return_indices=True)
+        out[outside] = val[iy[outside], ix[outside]]
+    return out
+
+
+def bake_atlas(prims, frames):
+    """다섯 방향에서 근거리 차체를 직교 투영해 한 장의 아틀라스 (uint8 RGB, 512x512)로 굽는다. 아래면 칸은 어두운 색."""
+    atlas = np.full((ATLAS, ATLAS, 3), DARK)
+    for name in CHECK_DIRS:
+        d, r, u = view_basis(*DIR_AZEL[name])
+        hit, val = render(prims, d, r, u, frames[name], CELL, CELL, cull=False, far=False)
+        col, row = CELL_RC[name]
+        atlas[row * CELL:(row + 1) * CELL, col * CELL:(col + 1) * CELL] = fill_cell(val, hit)
+    return np.clip(atlas * 255 + 0.5, 0, 255).astype(np.uint8)
+
+
+def encode_atlas(atlas):
+    """JPEG로 쓴다. 80 KB 이하가 되는 가장 높은 품질을 고른다."""
+    for q in JPEG_QUALITY:
+        buf = io.BytesIO()
+        Image.fromarray(atlas).save(buf, "JPEG", quality=q)
+        if buf.tell() <= JPEG_MAX_BYTES:
+            return buf.getvalue()
+    raise ValueError(f"아틀라스가 {JPEG_MAX_BYTES} 바이트를 넘는다 (품질 {JPEG_QUALITY[-1]})")
+
+
+def atlas_uv(pts, frames, name):
+    """점들 (N,3)의 아틀라스 UV (N,2). 칸은 CELL_RC[name]에 놓인다."""
+    d, r, u = view_basis(*DIR_AZEL[name])
+    px, py, _ = project(pts, d, r, u, frames[name])
+    col, row = CELL_RC[name]
+    return np.stack([(col * CELL + px) / ATLAS, (row * CELL + py) / ATLAS], axis=1)
+
+
+def face_uv(tri, frames):
+    """면마다 법선과 가장 가까운 방향의 평면 투영 UV (F,3,2). 아래면은 어두운 텍셀 한 점."""
+    dirs = np.array([view_basis(*DIR_AZEL[n])[0] for n in DIR_ORDER])
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    n = n / (np.linalg.norm(n, axis=1, keepdims=True) + 1e-12)
+    k = (n @ dirs.T).argmax(axis=1)
+    uv = np.zeros((len(tri), 3, 2))
+    for i, name in enumerate(DIR_ORDER[:5]):
+        sel = k == i
+        if sel.any():
+            uv[sel] = atlas_uv(tri[sel].reshape(-1, 3), frames, name).reshape(-1, 3, 2)
+    col, row = 2, 1
+    uv[k == 5] = ((col * CELL + CELL / 2) / ATLAS, (row * CELL + CELL / 2) / ATLAS)
+    return uv
+
+
+def near_parts(prims, shell_tris, s_tree, shell_n):
+    """껍데기 밖 부품 (거울 등): 근거리 차체 삼각형 중 껍데기 표면에서 PART_DIST_M 넘게 떨어진 것.
+    연결된 면으로 잇고 PART_TRIS면으로 줄인다. 감김은 가장 가까운 껍데기 면의 바깥 법선에 맞춘다."""
+    tris = np.concatenate([p["tris"] for p in prims])
+    far = nearest_tri(tris.mean(axis=1), shell_tris, s_tree, k=12)[1] > PART_DIST_M
+    pp = tris[far].reshape(-1, 3)
+    if not len(pp):
+        return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64)
+    part_pos, part_faces = weld(pp, np.arange(len(pp)).reshape(-1, 3))
+    if len(part_faces) > PART_TRIS:
+        part_pos, part_faces = simplify_mesh(part_pos, part_faces, PART_TRIS, closed=False)
+    pcent = part_pos[part_faces].mean(axis=1)
+    near_s, _ = nearest_tri(pcent, shell_tris, s_tree, k=12)
+    pn = np.cross(part_pos[part_faces[:, 1]] - part_pos[part_faces[:, 0]],
+                  part_pos[part_faces[:, 2]] - part_pos[part_faces[:, 0]])
+    flip = np.einsum("ij,ij->i", pn, shell_n[near_s]) < 0
+    part_faces = part_faces.copy()
+    part_faces[flip] = part_faces[flip][:, [0, 2, 1]]
+    return part_pos, part_faces
+
+
+def quad_on_shell(points, tris_s, tree_s):
+    """렌즈 점들의 평면 외곽 사각형 네 꼭짓점을 껍데기 위로 옮기고 LIGHT_OFFSET_M 바깥으로 띄운다.
+    반환: 꼭짓점 (4,3), 면 (2,3) (바깥을 본다)."""
+    c = points.mean(axis=0)
+    _, _, vt = np.linalg.svd(points - c, full_matrices=False)
+    e1, e2 = vt[0], vt[1]
+    pa, pb = (points - c) @ e1, (points - c) @ e2
+    corners = np.array([c + a * e1 + b * e2 for a, b in
+                        ((pa.min(), pb.min()), (pa.max(), pb.min()), (pa.max(), pb.max()), (pa.min(), pb.max()))])
+    idx, _ = nearest_tri(corners, tris_s, tree_s, k=16)
+    t = tris_s[idx]
+    proj = closest_pt_tri(corners, t[:, 0], t[:, 1], t[:, 2])
+    sn = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    sn = sn / (np.linalg.norm(sn, axis=1, keepdims=True) + 1e-12)
+    q = proj + sn * LIGHT_OFFSET_M
+    quad = np.array([[0, 1, 2], [0, 2, 3]])
+    if np.cross(q[1] - q[0], q[2] - q[0]) @ sn.sum(axis=0) < 0:
+        quad = quad[:, [0, 2, 1]]
+    return q, quad
+
+
+def light_quads(prims, pos_s, faces_s):
+    """등화 이름마다 외곽 사각형들. 렌즈가 모서리를 감싸면 바라보는 축 (면 법선의 가장 큰 성분과 부호)으로 나눈다.
+    반환: 이름 -> (위치, 면)."""
+    tris_s = pos_s[faces_s]
+    tree_s = cKDTree(tris_s.mean(axis=1))
+    out = {}
+    for name in LIGHT_NAMES:
+        P, F = [], []
+        for p in [q for q in prims if q["name"] == name]:
+            tri = p["tris"]
+            if not len(tri):
+                continue
+            fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            for members in clusters(tri.mean(axis=1), LIGHT_CLUSTER_M):
+                fm = fn[members]
+                ax = np.abs(fm).argmax(axis=1)
+                key = ax * 2 + (fm[np.arange(len(fm)), ax] > 0)
+                for k in np.unique(key):
+                    sub = members[key == k]
+                    q, f = quad_on_shell(tri[sub].reshape(-1, 3), tris_s, tree_s)
+                    base = sum(len(x) for x in P)
+                    P.append(q)
+                    F.append(f + base)
+        out[name] = (np.concatenate(P), np.concatenate(F)) if P else (np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64))
+    return out
 
 
 def wheel_envelope(pos, colors, segs=WHEEL_SEGS):
-    """바퀴 메시를 감싸는 12각 원통 (축은 x). 타이어 고리 (바깥 반지름에서 0.75 R까지)는 타이어 평균색, 안쪽 원판은 휠 평균색.
+    """바퀴 메시를 감싸는 원통 (축은 x). 타이어 고리 (바깥 반지름에서 0.75 R까지)는 타이어 평균색, 안쪽 원판은 휠 평균색.
     반지름은 정점의 가장 먼 거리에 1% 더한 값이라 바깥이 줄지 않는다. 반환: 위치, 법선, 면 (바깥쪽 감김), 정점 색."""
     c = pos.mean(axis=0)
     rr = np.hypot(pos[:, 1] - c[1], pos[:, 2] - c[2])
@@ -398,166 +616,74 @@ def wheel_envelope(pos, colors, segs=WHEEL_SEGS):
     return v, n, np.asarray(f, dtype=np.int64), cols
 
 
-def lens_quads(db_p, db_k, db_c, lens_tris_idx):
-    """뒤 등 렌즈마다 외곽 사각형 하나: 렌즈 삼각형을 묶어 (거리 6 cm) 평면을 맞추고 1 cm 바깥으로 띄운 직사각형.
-    반환: 위치 (4 n, 3), 면 (2 n, 3), 범주는 CAT_LIGHT_R로 호출자가 붙인다."""
-    if not len(lens_tris_idx):
-        return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64)
-    cent = db_p[lens_tris_idx].mean(axis=1)
-    tree = cKDTree(cent)
-    parent = list(range(len(cent)))
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-    for i, j in tree.query_pairs(0.06):
-        parent[find(i)] = find(j)
-    groups = {}
-    for i in range(len(cent)):
-        groups.setdefault(find(i), []).append(i)
-    pos_out, face_out = [], []
-    for members in groups.values():
-        tri = db_p[lens_tris_idx[members]]
-        pts = tri.reshape(-1, 3)
-        c = pts.mean(axis=0)
-        _, _, vt = np.linalg.svd(pts - c, full_matrices=False)
-        e1, e2, nrm = vt[0], vt[1], vt[2]
-        fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]).sum(axis=0)
-        if fn @ nrm < 0:
-            nrm = -nrm
-        pa, pb = (pts - c) @ e1, (pts - c) @ e2
-        off = nrm * 0.01
-        corners = [c + pa.min() * e1 + pb.min() * e2 + off, c + pa.max() * e1 + pb.min() * e2 + off,
-                   c + pa.max() * e1 + pb.max() * e2 + off, c + pa.min() * e1 + pb.max() * e2 + off]
-        base = 4 * len(pos_out)
-        q = np.asarray(corners)
-        pos_out.append(q)
-        quad = [[base, base + 1, base + 2], [base, base + 2, base + 3]]
-        if np.cross(q[1] - q[0], q[2] - q[0]) @ nrm < 0:
-            quad = [[base, base + 2, base + 1], [base, base + 3, base + 2]]
-        face_out.extend(quad)
-    return np.concatenate(pos_out), np.asarray(face_out, dtype=np.int64)
-
-
-def build(src_path, shell_path, out_path, budget):
-    """원거리 모델을 쓴다. 면 수가 budget을 넘으면 껍데기 목표를 줄여 다시 만든다. 반환: 면 수."""
+def build(src_path, shell_path, out_path, shell_faces=SHELL_FACES):
+    """원거리 모델을 쓴다. 반환: (전체 면 수, 차체 면 수, 텍스처 바이트 수)."""
     g = Glb(src_path)
     gl = g.gltf
-    factors = material_factors(g)
-    db_p, db_c, db_k = body_db(g)
-    db_tree = cKDTree(db_p.mean(axis=1))
-    db_vtree = cKDTree(db_p.reshape(-1, 3))
-    db_owner = np.repeat(np.arange(len(db_p)), 3)
-    # 도색 삼각형은 덮개 밑에 남아 있을 수 있다 (덮개는 차체에서 3 mm 떠 있다). 덮개가 PAINT_BIAS_M 안이면 덮개를 고른다
-    paint_bias = np.where(db_k == CAT_PAINT, PAINT_BIAS_M, 0.0)
+    body = mesh_prims(g, "car_body_mesh")
+    lens = [p for p in body if p["name"] in LIGHT_NAMES]
+    paint_src = [p for p in body if p["name"] not in LIGHT_NAMES]
+    body_pts = np.concatenate([p["tris"].reshape(-1, 3) for p in body])
+    frames = {name: atlas_frame(body_pts, *view_basis(*DIR_AZEL[name])) for name in CHECK_DIRS}
+    jpeg = encode_atlas(bake_atlas(body, frames))
 
     d = np.load(shell_path)
     sv, sf = d["verts"].astype(np.float64), d["faces"].astype(np.int64)
     shell_tris = sv[sf]
     shell_n = np.cross(shell_tris[:, 1] - shell_tris[:, 0], shell_tris[:, 2] - shell_tris[:, 0])
     s_tree = cKDTree(shell_tris.mean(axis=1))
+    pos_s, faces_s = simplify_mesh(sv, sf, shell_faces)
+    faces_s = orient_faces(faces_s, pos_s)
+    faces_s = orient_to_shell(faces_s, pos_s, shell_tris, shell_n, s_tree)
 
-    # 껍데기 밖 부품 (사이드미러, 아치 라이너 아래쪽 등): 근거리 차체 삼각형 중 껍데기 표면에서 PART_DIST_M 넘게 떨어진 것
-    far_idx = np.nonzero(nearest_tri(db_p.mean(axis=1), shell_tris, s_tree, k=12)[1] > PART_DIST_M)[0]
-    pp = db_p[far_idx].reshape(-1, 3)
-    if len(far_idx):
-        part_pos, _, _, _, part_faces = weld(pp, np.zeros_like(pp), np.zeros((len(pp), 2)), None,
-                                             np.arange(len(pp)).reshape(-1, 3))
-        if len(part_faces) > PART_TRIS:
-            part_pos, part_faces = simplify_mesh(part_pos, part_faces, PART_TRIS)
-        # 부품 면의 감김: 가장 가까운 껍데기 면의 바깥 법선과 같은 쪽을 보게 한다 (근거리 덮개 쪽 감김은 믿을 수 없다)
-        shell_n = np.cross(shell_tris[:, 1] - shell_tris[:, 0], shell_tris[:, 2] - shell_tris[:, 0])
-        pcent = part_pos[part_faces].mean(axis=1)
-        near_s, _ = nearest_tri(pcent, shell_tris, s_tree, k=12)
-        pn = np.cross(part_pos[part_faces[:, 1]] - part_pos[part_faces[:, 0]],
-                      part_pos[part_faces[:, 2]] - part_pos[part_faces[:, 0]])
-        flip = np.einsum("ij,ij->i", pn, shell_n[near_s]) < 0
-        part_faces = part_faces.copy()
-        part_faces[flip] = part_faces[flip][:, [0, 2, 1]]
-    else:
-        part_pos, part_faces = np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64)
-
-    # 바퀴: 근거리 바퀴 메시마다 12각 원통 하나 (타이어 고리와 휠 원판 색)
-    wheel_out = []
+    part_pos, part_faces = near_parts(paint_src, shell_tris, s_tree, shell_n)
+    all_pos = np.concatenate([pos_s, part_pos])
+    all_faces = np.concatenate([faces_s, part_faces + len(pos_s)])
+    tri = all_pos[all_faces]
+    body_uv = face_uv(tri, frames)
+    body_nrm = vertex_normals(all_pos, all_faces)[all_faces]
+    body_faces = len(all_faces)
+    lights = light_quads(lens, pos_s, faces_s)
+    wheels = []
     for m in gl["meshes"]:
         if m["name"] == "car_body_mesh":
             continue
         p = m["primitives"][0]
         pos = np.asarray(g.accessor(p["attributes"]["POSITION"]), dtype=np.float64)
         colors = vertex_colors(g, gl["materials"][p.get("material", 0)], p)
-        v, n, f, cols = wheel_envelope(pos, colors)
-        wheel_out.append((m["name"], v, n, f, cols))
-    wheel_count = sum(len(f) for (_, _, _, f, _) in wheel_out)
-    # 뒤 등 렌즈: 렌즈마다 외곽 사각형 (단순화하지 않는다)
-    quad_p, quad_f = lens_quads(db_p, db_k, db_c, np.nonzero(db_k == CAT_LIGHT_R)[0])
-    shell_target = budget - wheel_count - len(part_faces) - len(quad_f)
-    # 도색이 아닌 덮개 (유리·등화·번호판·그릴)에 가까운 껍데기 면은 줄이지 않는다 (창문 모양을 지킨다)
-    nonpaint_tree = cKDTree(db_p[db_k != CAT_PAINT].reshape(-1, 3))
-    dv, _ = nonpaint_tree.query(sv, k=1)
-    keep_f = (dv < CRIT_M)[sf].any(axis=1)
-    for _ in range(12):
-        pos_s, faces_s = simplify_keep(sv, sf, keep_f, shell_target)
-        # 감김: 가장 가까운 원래 껍데기 면의 법선과 같은 쪽으로 맞춘다 (단순화 뒤 국소적으로 뒤집힌 면을 고친다)
-        faces_s = orient_faces(faces_s, pos_s)
-        faces_s = orient_to_shell(faces_s, pos_s, shell_tris, shell_n, s_tree)
-        # 껍데기와 부품을 한 정점 배열에 담아 같은 방식으로 재질을 정한다
-        pos_all = np.concatenate([pos_s, part_pos])
-        faces_all = np.concatenate([faces_s, part_faces + len(pos_s)])
-        cent = pos_all[faces_all].mean(axis=1)
-        best, _ = label_nearest(cent, db_p, db_tree, db_vtree, db_owner, paint_bias)
-        cat_all, col_all = db_k[best], db_c[best]
-        pos_all = np.concatenate([pos_all, quad_p])
-        faces_all = np.concatenate([faces_all, quad_f + len(pos_s) + len(part_pos)])
-        cat_all = np.concatenate([cat_all, np.full(len(quad_f), CAT_LIGHT_R)])
-        col_all = np.concatenate([col_all, np.ones((len(quad_f), 3))])
-        body_prims = []
-        for c in (CAT_PAINT, CAT_GLASS, CAT_LIGHT_R, CAT_TRIM):
-            sel = faces_all[cat_all == c]
-            if not len(sel):
-                continue
-            pv, fi = compact(pos_all, sel)
-            nv = vertex_normals(pv, fi)
-            cols = None
-            if c in (CAT_PAINT, CAT_TRIM):
-                # 정점 색: 근거리 텍스처의 밝기 (도색은 게임이 도색 색으로 덮으므로 밝기 차이를 정점 색으로 남긴다)
-                used, inv = np.unique(sel.reshape(-1), return_inverse=True)
-                acc = np.zeros((len(used), 3))
-                cnt = np.zeros(len(used))
-                fcol = np.repeat(col_all[cat_all == c], 3, axis=0)
-                np.add.at(acc, inv, fcol)
-                np.add.at(cnt, inv, 1.0)
-                cols = acc / np.maximum(cnt, 1)[:, None]
-            body_prims.append((pv, nv, np.zeros((len(pv), 2)), cols, fi, c))
-        total = sum(len(f) for (_, _, _, _, f, _) in body_prims) + wheel_count
-        if total <= budget:
-            break
-        shell_target -= int((total - budget) * 1.1) + 1
-    else:
-        raise ValueError(f"{budget} 면 안에 맞추지 못했다")
+        wheels.append((m["name"],) + wheel_envelope(pos, colors))
+    factors = light_factors(g)
 
     out = GlbBuilder()
+    img = out.add_image(jpeg, "image/jpeg", "car_paint_atlas")
+    tex = out.add_texture(img, out.add_sampler(wrap_s=33071, wrap_t=33071))
     mat_index = {}
-    for name in CAT_NAMES:
-        src_mat = next((m for m in gl["materials"] if target_name(m.get("name", "")) == name), None)
+    for name in BODY_MATERIALS:
+        src_mat = next((m for m in gl["materials"] if m.get("name") == name), None)
         pbr = dict(src_mat.get("pbrMetallicRoughness", {})) if src_mat else {}
         pbr.pop("baseColorTexture", None)
-        pbr["baseColorFactor"] = factors.get(name, [1.0, 1.0, 1.0, 1.0])
+        pbr["baseColorFactor"] = [1.0, 1.0, 1.0, 1.0] if name in ("car_paint", "car_trim") else factors[name]
+        if name == "car_paint":
+            pbr["baseColorTexture"] = {"index": tex}
         mat_index[name] = out.add_material({"name": name, "pbrMetallicRoughness": pbr})
 
-    def prim_of(pv, nv, uv, cols, fi, mat):
-        colors = None
-        if cols is not None:
-            rgba = np.ones((len(cols), 4))
-            rgba[:, :3] = np.clip(cols, 0.0, 1.0)
-            colors = np.round(rgba * 255).astype(np.uint8)
-        return make_primitive(out, pv, nv, uv, fi.reshape(-1), mat, colors=colors)
+    def prim_of(pos, nrm, uv, idx, mat, cols):
+        rgba = np.ones((len(pos), 4))
+        rgba[:, :3] = np.clip(cols, 0.0, 1.0)
+        colors = np.round(rgba * 255).astype(np.uint8)
+        return make_primitive(out, pos, nrm, uv, idx, mat_index[mat], colors=colors)
 
-    body = [prim_of(pv, nv, uv, cols, fi, mat_index[CAT_NAMES[c]]) for (pv, nv, uv, cols, fi, c) in body_prims]
-    out.add_mesh(body, "car_body_mesh")
-    for name, v, n, f, cols in wheel_out:
-        out.add_mesh([prim_of(v, n, np.zeros((len(v), 2)), cols, f, mat_index["car_trim"])], name)
+    body_prims = [prim_of(tri.reshape(-1, 3), body_nrm.reshape(-1, 3), body_uv.reshape(-1, 2),
+                          np.arange(3 * body_faces).reshape(-1, 3), "car_paint",
+                          np.ones((3 * body_faces, 3)))]
+    for name in LIGHT_NAMES:
+        lp, lf = lights[name]
+        if len(lf):
+            body_prims.append(prim_of(lp, vertex_normals(lp, lf), np.zeros((len(lp), 2)), lf, name,
+                                      np.ones((len(lp), 3))))
+    out.add_mesh(body_prims, "car_body_mesh")
+    for name, v, n, f, cols in wheels:
+        out.add_mesh([prim_of(v, n, np.zeros((len(v), 2)), f, "car_trim", cols)], name)
     for node in gl["nodes"]:
         nd = {k: v for k, v in node.items() if k in ("name", "mesh", "translation", "rotation", "scale", "children")}
         out.add_node(nd)
@@ -565,82 +691,39 @@ def build(src_path, shell_path, out_path, budget):
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "wb") as fh:
         fh.write(out.build())
-    return total
+    total = body_faces + sum(len(lights[n][1]) for n in LIGHT_NAMES) + sum(len(f) for (_, _, _, f, _) in wheels)
+    return total, body_faces, len(jpeg)
 
 
-def target_name(name):
-    return CAT_NAMES[category(name)]
+def render_check(src_path, dst_path, review_dir=None, name=""):
+    """근거리·원거리 차체를 같은 방향에서 찍어 비교한다. 반환: 방향별 결과 목록, 통과 여부."""
+    near = mesh_prims(Glb(src_path), "car_body_mesh")
+    far = mesh_prims(Glb(dst_path), "car_body_mesh")
+    pts = np.concatenate([p["tris"].reshape(-1, 3) for p in near])
+    W = H = RENDER_PX
+    rows, sheet = [], []
+    for az, el in VIEWS:
+        d, r, u = view_basis(az, el)
+        frame = make_frame(pts, d, r, u, W, H)
+        px_m2 = 1.0 / (frame[2] ** 2)
+        hn, vn = render(near, d, r, u, frame, W, H, cull=False, far=False)
+        hf, vf = render(far, d, r, u, frame, W, H, cull=True, far=True)
+        hole_n = float(enclosed(hn).sum()) * px_m2
+        hole_f = float(enclosed(hf).sum()) * px_m2
+        diff = float(np.abs(vn - vf).mean())
+        rows.append({"view": (az, el), "hole_near": hole_n, "hole_far": hole_f, "diff": diff})
+        if review_dir:
+            sheet.append(np.concatenate([to_u8(vn), np.full((H, 6, 3), 255, np.uint8), to_u8(vf)], axis=1))
+    ok_holes = all(row["hole_far"] <= row["hole_near"] + HOLE_EXTRA_M2 for row in rows)
+    ok_bright = all(row["diff"] <= BRIGHT_TOL for row in rows if row["view"] in [DIR_AZEL[n] for n in CHECK_DIRS])
+    if review_dir and sheet:
+        os.makedirs(review_dir, exist_ok=True)
+        Image.fromarray(np.concatenate(sheet, axis=0)).save(os.path.join(review_dir, f"{name}_views.png"))
+    return rows, ok_holes and ok_bright
 
 
-def view_basis(az_deg, el_deg):
-    """카메라 방향 d (차에서 카메라로), 화면 오른쪽 r, 화면 위 u."""
-    az, el = np.radians(az_deg), np.radians(el_deg)
-    d = np.array([np.sin(az) * np.cos(el), np.sin(el), np.cos(az) * np.cos(el)])
-    up = np.array([0.0, 1.0, 0.0]) if abs(d[1]) < 0.99 else np.array([0.0, 0.0, 1.0])
-    r = np.cross(up, d)
-    r /= np.linalg.norm(r)
-    u = np.cross(d, r)
-    return d, r, u
-
-
-def project(tris, d, r, u, frame):
-    """정투영. frame = (xmin, ymax, s, ox, oy): 픽셀 = ((X - xmin) s + ox, (ymax - Y) s + oy)."""
-    X = tris @ r
-    Y = tris @ u
-    Z = tris @ d
-    xmin, ymax, s, ox, oy = frame
-    return (X - xmin) * s + ox, (ymax - Y) * s + oy, Z
-
-
-def make_frame(tris, d, r, u, W, H, margin=0.04):
-    X = tris @ r
-    Y = tris @ u
-    xmin, xmax, ymin, ymax = X.min(), X.max(), Y.min(), Y.max()
-    dx, dy = max(xmax - xmin, 1e-6), max(ymax - ymin, 1e-6)
-    s = min(W * (1 - 2 * margin) / dx, H * (1 - 2 * margin) / dy)
-    ox = (W - dx * s) / 2
-    oy = (H - dy * s) / 2
-    return xmin, ymax, s, ox, oy
-
-
-def rasterize(tris, cats, d, r, u, frame, W, H, cull=False):
-    """깊이 버퍼: 픽셀마다 가장 가까운 삼각형의 번호 (없으면 -1), 범주, 앞면 여부 (법선이 카메라를 향함).
-    cull=True면 뒷면 삼각형은 그리지 않는다 (뒷면을 제거한 구멍 검사)."""
-    px, py, Z = project(tris, d, r, u, frame)
-    nrm = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
-    front_t = (nrm @ d) > 0
-    zb = np.full((H, W), -np.inf)
-    tid = np.full((H, W), -1, dtype=np.int64)
-    for t in range(len(tris)):
-        if cull and not front_t[t]:
-            continue
-        x, y, z = px[t], py[t], Z[t]
-        xa, xb = max(int(np.floor(x.min())), 0), min(int(np.ceil(x.max())), W - 1)
-        ya, yb = max(int(np.floor(y.min())), 0), min(int(np.ceil(y.max())), H - 1)
-        if xa > xb or ya > yb:
-            continue
-        den = (y[1] - y[2]) * (x[0] - x[2]) + (x[2] - x[1]) * (y[0] - y[2])
-        if abs(den) < 1e-12:
-            continue
-        gx, gy = np.meshgrid(np.arange(xa, xb + 1) + 0.5, np.arange(ya, yb + 1) + 0.5)
-        l0 = ((y[1] - y[2]) * (gx - x[2]) + (x[2] - x[1]) * (gy - y[2])) / den
-        l1 = ((y[2] - y[0]) * (gx - x[2]) + (x[0] - x[2]) * (gy - y[2])) / den
-        l2 = 1.0 - l0 - l1
-        ins = (l0 >= -1e-6) & (l1 >= -1e-6) & (l2 >= -1e-6)
-        if not ins.any():
-            continue
-        dep = l0 * z[0] + l1 * z[1] + l2 * z[2]
-        zsub = zb[ya:yb + 1, xa:xb + 1]
-        tsub = tid[ya:yb + 1, xa:xb + 1]
-        upd = ins & (dep > zsub)
-        zsub[upd] = dep[upd]
-        tsub[upd] = t
-    valid = tid >= 0
-    front = np.zeros((H, W), dtype=bool)
-    front[valid] = front_t[tid[valid]]
-    cat = np.full((H, W), -1, dtype=np.int64)
-    cat[valid] = cats[tid[valid]]
-    return tid, front, cat
+def to_u8(val):
+    return np.clip(val * 255 + 0.5, 0, 255).astype(np.uint8)
 
 
 def enclosed(hit):
@@ -650,61 +733,26 @@ def enclosed(hit):
     return (~hit) & ~np.isin(lab, list(border))
 
 
-def render_check(src_path, dst_path, review_dir=None, name=""):
-    """여섯 방향과 3/4 네 방향에서 근거리·원거리를 렌더해 구멍 면적과 유리 면적을 잰다.
-    원거리는 뒷면을 제거하고 그린다. 구멍 면적 (m2)은 원거리가 근거리보다 HOLE_EXTRA_M2를 넘게 크면 안 된다.
-    유리 면적은 근거리의 GLASS_MIN 이상이어야 한다. 반환: 방향별 결과 목록, 통과 여부."""
-    n_tris, n_cat = scene_tris(src_path)
-    f_tris, f_cat = scene_tris(dst_path)
-    rows = []
-    sheet_rows = []
-    W = H = RENDER_PX
-    for az, el in VIEWS:
-        d, r, u = view_basis(az, el)
-        frame = make_frame(n_tris, d, r, u, W, H)
-        px_m2 = 1.0 / (frame[2] ** 2)
-        tn, _, cn = rasterize(n_tris, n_cat, d, r, u, frame, W, H)
-        tf, ff, cf = rasterize(f_tris, f_cat, d, r, u, frame, W, H, cull=True)
-        near_hit = tn >= 0
-        far_hit = tf >= 0
-        hole_n = float(enclosed(near_hit).sum()) * px_m2
-        hole_f = float(enclosed(far_hit).sum()) * px_m2
-        glass_n = float(((cn == CAT_GLASS) & near_hit).sum()) * px_m2
-        glass_f = float(((cf == CAT_GLASS) & far_hit).sum()) * px_m2
-        rows.append({"view": (az, el), "hole_far": hole_f, "hole_near": hole_n,
-                     "glass_near": glass_n, "glass_far": glass_f,
-                     "glass_ratio": glass_f / glass_n if glass_n > 0 else 1.0})
-        if review_dir:
-            sheet_rows.append((colorize(tn, cn), colorize(tf, cf)))
-    ok = all(row["hole_far"] <= row["hole_near"] + HOLE_EXTRA_M2 for row in rows) and all(
-        row["glass_ratio"] >= GLASS_MIN for row in rows if row["glass_near"] >= GLASS_MIN_AREA_M2)
-    if review_dir and sheet_rows:
-        os.makedirs(review_dir, exist_ok=True)
-        grid = Image.new("RGB", (2 * W + 8, len(sheet_rows) * (H + 4)), (250, 250, 250))
-        for i, (a_, b_) in enumerate(sheet_rows):
-            grid.paste(Image.fromarray(a_), (0, i * (H + 4)))
-            grid.paste(Image.fromarray(b_), (W + 8, i * (H + 4)))
-        grid.save(os.path.join(review_dir, f"{name}_views.png"))
-    return rows, ok
-
-
-def colorize(tid, cat, back=None):
-    """범주 색으로 칠한 그림. back이 있으면 뒷면 픽셀을 자홍색으로 칠한다."""
-    img = np.tile(BG_RGB, (tid.shape[0], tid.shape[1], 1))
-    hit = tid >= 0
-    img[hit] = CAT_RGB[np.clip(cat[hit], 0, 3)]
-    if back is not None:
-        img[back] = BACK_RGB
-    return img
-
-
-def car_tris(path):
-    """실루엣용 월드 삼각형 (K,3,3)."""
-    return scene_tris(path)[0]
+def scene_tris(path):
+    """GLB의 모든 삼각형을 노드 변환을 적용한 월드 좌표로 돌려준다 (K,3,3)."""
+    g = Glb(path)
+    gl = g.gltf
+    mats, _ = global_matrices(gl)
+    P = []
+    for ni, node in enumerate(gl["nodes"]):
+        if "mesh" not in node:
+            continue
+        M = mats[ni]
+        for p in gl["meshes"][node["mesh"]]["primitives"]:
+            pos = np.asarray(g.accessor(p["attributes"]["POSITION"]), dtype=np.float64)
+            idx = np.asarray(g.accessor(p["indices"]), dtype=np.int64).reshape(-1, 3)
+            P.append(pos[idx] @ M[:3, :3].T + M[:3, 3])
+    return np.concatenate(P)
 
 
 def silhouette_area(T, axes):
     """삼각형을 축 평면에 투영해 합친 넓이 (m2). RES_M 칸으로 그린다."""
+    from PIL import ImageDraw
     P = T[:, :, list(axes)]
     lo = P.reshape(-1, 2).min(axis=0)
     hi = P.reshape(-1, 2).max(axis=0)
@@ -719,7 +767,7 @@ def silhouette_area(T, axes):
 
 def silhouette_check(near_path, far_path):
     """앞·옆·위 실루엣 넓이의 가장 큰 상대 차이를 돌려준다."""
-    Tn, Tf = car_tris(near_path), car_tris(far_path)
+    Tn, Tf = scene_tris(near_path), scene_tris(far_path)
     worst = 0.0
     parts = []
     for name, axes in VIEW_AXES.items():
@@ -729,13 +777,19 @@ def silhouette_check(near_path, far_path):
     return parts, worst
 
 
+def attribute_counts(path):
+    """GLB의 모든 프리미티브가 가진 정점 속성 개수 (중복 제거). 하나여야 정상이다."""
+    gl = Glb(path).gltf
+    return sorted({len(p["attributes"]) for m in gl["meshes"] for p in m["primitives"]})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src-dir", default=os.path.join(HERE, "..", "..", "assets", "npc"))
     ap.add_argument("--out-dir", default=os.path.join(HERE, "..", "..", "assets", "npc"))
     ap.add_argument("--shell-dir", required=True, help="<차종>/<차종>_shell.npz가 있는 폴더 (build_car.py --work-dir의 상위)")
     ap.add_argument("--kinds", default=",".join(CAR_KINDS))
-    ap.add_argument("--tris", type=int, default=FAR_TRIS)
+    ap.add_argument("--shell-faces", type=int, default=SHELL_FACES)
     ap.add_argument("--review-dir", default=None, help="검사 렌더 시트를 쓸 폴더 (선택)")
     args = ap.parse_args()
     failed = []
@@ -750,27 +804,21 @@ def main():
             failed.append(kind)
             continue
         dst = os.path.join(args.out_dir, f"car_{kind}_far.glb")
-        ok = False
-        for budget in sorted({args.tris, FAR_TRIS_MAX}):
-            try:
-                n = build(src, shell, dst, budget)
-            except ValueError as e:
-                print(f"{kind}: 예산 {budget}으로 실패 ({e})")
-                continue
-            rows, ok_render = render_check(src, dst, args.review_dir, kind)
-            parts, worst_sil = silhouette_check(src, dst)
-            print(f"car_{kind}_far.glb 예산 {budget} 면 {n} 바이트 {os.path.getsize(dst)}")
-            print("  실루엣 근거리/원거리 " + " ".join(parts) + f" 최대 차이 {worst_sil * 100:.1f}%")
-            for row in rows:
-                print(f"  뷰 {row['view']}: 구멍 근거리 {row['hole_near']:.3f} 원거리 {row['hole_far']:.3f} m2, "
-                      f"유리 근거리 {row['glass_near']:.3f} 원거리 {row['glass_far']:.3f} m2 ({row['glass_ratio'] * 100:.0f}%)")
-            if ok_render and worst_sil <= SIL_TOL:
-                ok = True
-                break
-        if not ok:
+        total, body_faces, jpeg_bytes = build(src, shell, dst, args.shell_faces)
+        rows, ok_render = render_check(src, dst, args.review_dir, kind)
+        parts, worst_sil = silhouette_check(src, dst)
+        attrs = attribute_counts(dst)
+        ok_attr = len(attrs) == 1
+        print(f"car_{kind}_far.glb 면 전체 {total} (차체 {body_faces}) 텍스처 {jpeg_bytes} 바이트 GLB {os.path.getsize(dst)} 바이트")
+        print("  실루엣 근거리/원거리 " + " ".join(parts) + f" 최대 차이 {worst_sil * 100:.1f}%")
+        print(f"  정점 속성 개수 {attrs} {'정상' if ok_attr else '실패: 프리미티브마다 속성 수가 다르다'}")
+        for row in rows:
+            print(f"  뷰 {row['view']}: 구멍 근거리 {row['hole_near']:.3f} 원거리 {row['hole_far']:.3f} m2, "
+                  f"밝기 차 {row['diff']:.3f}")
+        if not (ok_render and worst_sil <= SIL_TOL and ok_attr):
             failed.append(kind)
     if failed:
-        print(f"검사에 실패하거나 만들지 못한 차종: {', '.join(failed)}")
+        print(f"검사에 실패한 차종: {', '.join(failed)}")
         sys.exit(1)
 
 
