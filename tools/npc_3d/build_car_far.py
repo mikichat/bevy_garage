@@ -1,11 +1,11 @@
-# 가까운 차 GLB에서 멀리서 쓰는 가벼운 차 모델(_far)을 만든다 (삼각형 900 이하, 재질 3개 이하)
+# 가까운 차 GLB에서 멀리서 쓰는 가벼운 차 모델(_far)을 만든다 (삼각형 900 이하, 재질 4개 이하)
 """차 원거리 모델 생성.
 
 예: python tools/npc_3d/build_car_far.py --src-dir assets/npc --out-dir assets/npc
 
 입력: car_<차종>.glb (가까운 모델). 노드 구조·메시 이름·치수·텍스처는 그대로 두고 삼각형만 줄인다.
-재질 매핑: car_paint -> car_paint, car_light_rear -> car_light_rear, 그 밖의 모든 재질(wheel, car_trim, car_glass,
-car_light_front, car_signal_*)은 car_trim으로 합친다. 방향지시등은 원거리 모델에서 따로 깜빡이지 않는다.
+재질 매핑: car_paint -> car_paint, car_light_rear -> car_light_rear, car_glass -> car_glass (색 계수를 어둡게 둔다),
+그 밖의 모든 재질(wheel, car_trim, car_light_front, car_signal_*)은 car_trim으로 합친다. 방향지시등은 원거리 모델에서 따로 깜빡이지 않는다.
 가까운 모델이 바뀌면 이 스크립트를 다시 실행하면 된다.
 """
 import argparse
@@ -26,8 +26,11 @@ FAR_TRIS = 900
 MIN_PRIM_TRIS = 24
 
 
+GLASS_FACTOR = [0.12, 0.14, 0.16, 1.0]   # 원거리 유리는 도색보다 어둡게 (텍스처 없이 색 계수만)
+
+
 def target_material(name):
-    if name in ("car_paint", "car_light_rear"):
+    if name in ("car_paint", "car_light_rear", "car_glass"):
         return name
     return "car_trim"
 
@@ -50,7 +53,20 @@ def simplify_prim(pos, nrm, uv, faces, target):
     return vs, nrm_s, uv[near], fs
 
 
-def build(src_path, out_path, total_tris):
+def build(src_path, out_path, budget):
+    """원거리 모델을 쓴다. 면 수가 budget을 넘으면 목표를 넘친 만큼 줄여 다시 만든다 (최소 면 MIN_PRIM_TRIS 때문에 목표와 결과가 다르다)."""
+    target = budget
+    for _ in range(10):
+        n = _build_once(src_path, out_path, target, budget)
+        if n <= budget:
+            return n
+        # 넘친 수의 1.4배만큼 목표를 줄인다 (큰 프리미티브가 목표의 약 75%를 차지해 줄어드는 양이 그만큼 작다)
+        target -= int((n - budget) * 1.4) + 1
+    raise SystemExit(f"{os.path.basename(src_path)}: {budget} 면 안에 맞추지 못했다")
+
+
+def _build_once(src_path, out_path, total_tris, budget):
+    """목표 total_tris로 한 번 만든다. 결과 면 수가 budget을 넘으면 파일을 쓰지 않고 그 면 수를 돌려준다."""
     g = Glb(src_path)
     gl = g.gltf
     tri_counts = [sum(prim_tris(g, p) for p in m["primitives"]) for m in gl["meshes"]]
@@ -87,7 +103,7 @@ def build(src_path, out_path, total_tris):
         # 도색과 트림 색은 car_lights.rs가 재질 색으로 칠한다.
         pbr = dict(sm.get("pbrMetallicRoughness", {}))
         pbr.pop("baseColorTexture", None)
-        pbr["baseColorFactor"] = [1.0, 1.0, 1.0, 1.0]
+        pbr["baseColorFactor"] = GLASS_FACTOR if tname == "car_glass" else [1.0, 1.0, 1.0, 1.0]
         mat = {"name": tname, "pbrMetallicRoughness": pbr}
         new_mat_index[tname] = out.add_material(mat)
         mat_map[si] = new_mat_index[tname]
@@ -109,9 +125,8 @@ def build(src_path, out_path, total_tris):
             prims.append((vs, ns, uvs, fs, mat_map[mat_src]))
         new_meshes.append(prims)
     total_out = sum(len(f) for prims in new_meshes for (_, _, _, f, _) in prims)
-    if total_out > total_tris:
-        # 면 수를 맞추지 못했으면 가장 큰 프리미티브부터 줄여 다시 맞춘다
-        raise SystemExit(f"{os.path.basename(src_path)}: {total_out} tris > {total_tris}")
+    if total_out > budget:
+        return total_out
 
     for mi, m in enumerate(gl["meshes"]):
         out_prims = []
