@@ -4,6 +4,7 @@ mod parked;
 mod remote;
 mod remote_anim;
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_garage_car::{spawn_car, Car, CarRes, CarWheels, Player};
 use bevy_garage_net::{
@@ -11,12 +12,16 @@ use bevy_garage_net::{
     PROTOCOL_ID, RELIABLE, TICK_HZ, UNRELIABLE,
 };
 use bevy_garage_world::{
-    FootCharacter, NpcAuthority, RoadGraph, SignalClockOffset, VehicleColor, VehicleKind,
-    VehicleModels, LANE_LENGTH,
+    FootCharacter, HijackRequest, NpcAuthority, RoadGraph, SignalClockOffset, VehicleColor,
+    VehicleKind, VehicleModels, LANE_LENGTH,
 };
 use bevy_rapier3d::prelude::Velocity;
 use renet::RenetClient;
-use renet_netcode::{generate_random_bytes, ClientAuthentication, NetcodeClientTransport};
+use renet_netcode::{
+    generate_random_bytes, ClientAuthentication, NetcodeClientTransport, NetcodeError,
+    NetcodeTransportError,
+};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,49 +36,58 @@ const SPAWN_SLOT_SPACING: f32 = 7.0;
 const CLOCK_JITTER_SECS: f64 = 0.05;
 const STATE_SEND_INTERVAL: f32 = 1.0 / TICK_HZ as f32;
 
-/// Connects to `server` at startup. Without this plugin the game is single player.
+/// Joins `connect` at startup when set. Without this plugin, or with
+/// `connect: None`, the game starts in single player and connects or leaves later
+/// through `NetCommand`.
 pub struct NetClientPlugin {
-    pub server: SocketAddr,
-    pub name: String,
+    pub connect: Option<(SocketAddr, String)>,
 }
 
 impl Plugin for NetClientPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(NetConfig {
-            server: self.server,
-            name: self.name.clone(),
-        })
-        .init_resource::<NetSession>()
-        .init_resource::<NetInbox>()
-        .init_resource::<ClockSync>()
-        .init_resource::<RemotePlayers>()
-        .init_resource::<SignalClockOffset>()
-        .init_resource::<NpcAuthority>()
-        .init_resource::<npcs::ServerNpcs>()
-        .init_resource::<npcs::NpcPuppetSpawner>()
-        .init_resource::<parked::ParkedCars>()
-        .add_systems(Startup, net_start_system)
-        .add_systems(
-            Update,
-            (
-                npcs::hijack_npc_system,
-                parked::reset_parked_system,
-                net_transport_system,
-                parked::parked_message_system,
-                net_message_system,
-                parked::spawn_remote_parked_system,
-                parked::sync_local_parked_system,
-                net_send_state_system,
-                interpolate_remote_players_system,
-                remote_anim::link_remote_glb_wheels_system,
-                remote_anim::animate_remote_cars_system,
-                remote_anim::animate_remote_feet_system,
-                npcs::interpolate_server_npcs_system,
-                npcs::expire_server_npcs_system,
+        app.insert_resource(NetConfig::default())
+            .init_resource::<NetStatus>()
+            .init_resource::<NetSession>()
+            .init_resource::<NetInbox>()
+            .init_resource::<ClockSync>()
+            .init_resource::<RemotePlayers>()
+            .init_resource::<SignalClockOffset>()
+            .init_resource::<NpcAuthority>()
+            .init_resource::<npcs::ServerNpcs>()
+            .init_resource::<npcs::NpcPuppetSpawner>()
+            .init_resource::<parked::ParkedCars>()
+            .add_message::<NetCommand>()
+            .add_message::<HijackRequest>()
+            .add_systems(
+                Update,
+                (
+                    net_command_system,
+                    npcs::hijack_npc_system,
+                    net_transport_system,
+                    parked::reset_parked_system,
+                    parked::parked_message_system,
+                    net_message_system,
+                    parked::spawn_remote_parked_system,
+                    parked::sync_local_parked_system,
+                    net_send_state_system,
+                    interpolate_remote_players_system,
+                    remote_anim::link_remote_glb_wheels_system,
+                    remote_anim::animate_remote_cars_system,
+                    remote_anim::animate_remote_feet_system,
+                    npcs::interpolate_server_npcs_system,
+                    npcs::expire_server_npcs_system,
+                )
+                    .chain(),
             )
-                .chain(),
-        )
-        .add_systems(Last, net_shutdown_system);
+            .add_systems(Last, net_shutdown_system);
+        if let Some((server, name)) = self.connect.clone() {
+            app.add_systems(Startup, move |mut commands: MessageWriter<NetCommand>| {
+                commands.write(NetCommand::Connect {
+                    server,
+                    name: name.clone(),
+                });
+            });
+        }
     }
 }
 
@@ -104,6 +118,15 @@ struct NetConfig {
     name: String,
 }
 
+impl Default for NetConfig {
+    fn default() -> Self {
+        Self {
+            server: SocketAddr::from(([127, 0, 0, 1], 0)),
+            name: "Player".to_string(),
+        }
+    }
+}
+
 /// The renet client and its netcode UDP transport, inserted only for a live connection.
 #[derive(Resource)]
 pub(crate) struct NetConnection {
@@ -117,7 +140,8 @@ impl NetConnection {
             SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
-        let socket = UdpSocket::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
+        let socket =
+            UdpSocket::bind(bind).map_err(|e| format!("bind {bind} failed: {:?}", e.kind()))?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -133,7 +157,7 @@ impl NetConnection {
             protocol_id: PROTOCOL_ID,
         };
         let transport = NetcodeClientTransport::new(now, authentication, socket)
-            .map_err(|e| format!("netcode transport: {e}"))?;
+            .map_err(|e| format!("netcode transport failed: {e}"))?;
         Ok(Self { client, transport })
     }
 }
@@ -143,6 +167,8 @@ pub(crate) struct NetSession {
     connected: bool,
     hello_sent: bool,
     my_id: Option<PlayerId>,
+    welcomed: bool,
+    known_players: HashSet<PlayerId>,
     slot_applied: bool,
     pending_slot: Option<u8>,
     last_tick: Option<u32>,
@@ -179,13 +205,121 @@ impl ClockSync {
     }
 }
 
-fn net_start_system(mut commands: Commands, config: Res<NetConfig>) {
-    match NetConnection::connect(config.server) {
-        Ok(connection) => commands.insert_resource(connection),
-        Err(error) => eprintln!(
-            "net_client: cannot connect to {}: {error}; continuing single player",
-            config.server
-        ),
+/// Connection resources bundled for `net_message_system` to stay within Bevy's
+/// system parameter limit.
+#[derive(SystemParam)]
+struct NetMessageState<'w> {
+    inbox: ResMut<'w, NetInbox>,
+    session: ResMut<'w, NetSession>,
+    clock_sync: ResMut<'w, ClockSync>,
+    clock: ResMut<'w, SignalClockOffset>,
+    status: ResMut<'w, NetStatus>,
+    remotes: ResMut<'w, RemotePlayers>,
+}
+
+/// Applies runtime `Connect` and `Disconnect` commands. `Connect` first leaves any
+/// live attempt or connection, then starts a new one.
+#[allow(clippy::too_many_arguments)]
+fn net_command_system(
+    mut commands: Commands,
+    mut net_commands: MessageReader<NetCommand>,
+    mut config: ResMut<NetConfig>,
+    mut status: ResMut<NetStatus>,
+    mut connection_res: Option<ResMut<NetConnection>>,
+    mut session: ResMut<NetSession>,
+    mut clock_sync: ResMut<ClockSync>,
+    mut clock: ResMut<SignalClockOffset>,
+    mut remotes: ResMut<RemotePlayers>,
+    mut authority: ResMut<NpcAuthority>,
+    mut server_npcs: ResMut<npcs::ServerNpcs>,
+    mut inbox: ResMut<NetInbox>,
+) {
+    for command in net_commands.read() {
+        match command {
+            NetCommand::Connect { server, name } => {
+                disconnect_connection(
+                    &mut commands,
+                    connection_res.as_deref_mut(),
+                    &mut session,
+                    &mut clock_sync,
+                    &mut clock,
+                    &mut remotes,
+                    &mut authority,
+                    &mut server_npcs,
+                );
+                inbox.0.clear();
+                config.server = *server;
+                config.name = name.clone();
+                match NetConnection::connect(*server) {
+                    Ok(connection) => {
+                        commands.insert_resource(connection);
+                        status.set_if_neq(NetStatus::Connecting);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "net_client: cannot connect to {server}: {error}; continuing single player"
+                        );
+                        status.set_if_neq(NetStatus::Lost(error));
+                    }
+                }
+            }
+            NetCommand::Disconnect => {
+                disconnect_connection(
+                    &mut commands,
+                    connection_res.as_deref_mut(),
+                    &mut session,
+                    &mut clock_sync,
+                    &mut clock,
+                    &mut remotes,
+                    &mut authority,
+                    &mut server_npcs,
+                );
+                inbox.0.clear();
+                status.set_if_neq(NetStatus::Offline);
+            }
+        }
+    }
+}
+
+/// Tells the server this client is leaving, then clears every trace of the
+/// connection so a later connect starts from the single-player state.
+#[allow(clippy::too_many_arguments)]
+fn disconnect_connection(
+    commands: &mut Commands,
+    connection: Option<&mut NetConnection>,
+    session: &mut NetSession,
+    clock_sync: &mut ClockSync,
+    clock: &mut SignalClockOffset,
+    remotes: &mut RemotePlayers,
+    authority: &mut NpcAuthority,
+    server_npcs: &mut npcs::ServerNpcs,
+) {
+    if let Some(connection) = connection {
+        // Netcode sends the disconnect packet at once so the server frees our slot.
+        connection.transport.disconnect();
+        connection.client.disconnect();
+    }
+    cleanup_disconnected(
+        commands,
+        session,
+        clock_sync,
+        clock,
+        remotes,
+        authority,
+        server_npcs,
+    );
+}
+
+/// Turns a transport failure into a short English explanation for `NetStatus::Lost`.
+fn describe_transport_error(error: &NetcodeTransportError) -> String {
+    match error {
+        NetcodeTransportError::Netcode(NetcodeError::Disconnected(reason)) => reason.to_string(),
+        NetcodeTransportError::Netcode(NetcodeError::IoError(error)) => {
+            format!("network error ({:?})", error.kind())
+        }
+        NetcodeTransportError::Netcode(other) => other.to_string(),
+        NetcodeTransportError::Renet(reason) => reason.to_string(),
+        NetcodeTransportError::IO(error) => format!("network error ({:?})", error.kind()),
     }
 }
 
@@ -202,6 +336,7 @@ fn net_transport_system(
     mut remotes: ResMut<RemotePlayers>,
     mut authority: ResMut<NpcAuthority>,
     mut server_npcs: ResMut<npcs::ServerNpcs>,
+    mut status: ResMut<NetStatus>,
 ) {
     let Some(connection) = connection_res.as_deref_mut() else {
         return;
@@ -212,14 +347,15 @@ fn net_transport_system(
         Ok(()) => connection
             .client
             .disconnect_reason()
-            .map(|reason| format!("{reason:?}")),
-        Err(error) => Some(error.to_string()),
+            .map(|reason| reason.to_string()),
+        Err(error) => Some(describe_transport_error(&error)),
     };
     if let Some(reason) = failure {
         eprintln!(
             "net_client: disconnected from {}: {reason}; continuing single player",
             config.server
         );
+        inbox.0.clear();
         cleanup_disconnected(
             &mut commands,
             &mut session,
@@ -229,6 +365,7 @@ fn net_transport_system(
             &mut authority,
             &mut server_npcs,
         );
+        status.set_if_neq(NetStatus::Lost(reason));
         return;
     }
     if connection.client.is_connected() {
@@ -248,10 +385,12 @@ fn net_transport_system(
         receive_server_message(&bytes, &mut inbox);
     }
     if let Err(error) = connection.transport.send_packets(&mut connection.client) {
+        let reason = describe_transport_error(&error);
         eprintln!(
-            "net_client: connection to {} failed: {error}; continuing single player",
+            "net_client: connection to {} failed: {reason}; continuing single player",
             config.server
         );
+        inbox.0.clear();
         cleanup_disconnected(
             &mut commands,
             &mut session,
@@ -261,6 +400,7 @@ fn net_transport_system(
             &mut authority,
             &mut server_npcs,
         );
+        status.set_if_neq(NetStatus::Lost(reason));
     }
 }
 
@@ -283,6 +423,8 @@ fn cleanup_disconnected(
     session.connected = false;
     session.hello_sent = false;
     session.my_id = None;
+    session.welcomed = false;
+    session.known_players.clear();
     session.slot_applied = false;
     session.pending_slot = None;
     session.last_tick = None;
@@ -302,11 +444,7 @@ fn net_message_system(
     mut commands: Commands,
     time: Res<Time>,
     config: Res<NetConfig>,
-    mut inbox: ResMut<NetInbox>,
-    mut session: ResMut<NetSession>,
-    mut clock_sync: ResMut<ClockSync>,
-    mut clock: ResMut<SignalClockOffset>,
-    mut remotes: ResMut<RemotePlayers>,
+    mut state: NetMessageState,
     car_res: Option<Res<CarRes>>,
     road_graph: Option<Res<RoadGraph>>,
     models: Option<Res<VehicleModels>>,
@@ -316,11 +454,11 @@ fn net_message_system(
     feet: Query<(), (With<FootCharacter>, With<Player>)>,
     mut npc_state: npcs::NpcWelcomeContext,
 ) {
-    if !session.connected {
-        inbox.0.clear();
+    if !state.session.connected {
+        state.inbox.0.clear();
         return;
     }
-    let messages = std::mem::take(&mut inbox.0);
+    let messages = std::mem::take(&mut state.inbox.0);
     for message in messages {
         match message {
             ServerMessage::Welcome {
@@ -329,27 +467,28 @@ fn net_message_system(
                 world_time,
             } => {
                 println!("{}", welcome_line(config.server, slot));
-                session.my_id = Some(id);
-                if let Some(entry) = remotes.map.remove(&id) {
+                state.session.my_id = Some(id);
+                state.session.welcomed = true;
+                state.session.known_players.clear();
+                state.session.known_players.insert(id);
+                if let Some(entry) = state.remotes.map.remove(&id) {
                     despawn_remote(&mut commands, entry.entity);
                 }
-                let offset = clock_sync.observe(world_time, time.elapsed_secs_f64());
-                clock.0 = offset;
+                let offset = state.clock_sync.observe(world_time, time.elapsed_secs_f64());
+                state.clock.0 = offset;
                 npcs::on_welcome(
                     &mut commands,
                     &mut npc_state.authority,
                     &mut npc_state.server_npcs,
                     npc_state.local_npcs.iter(),
                 );
-                if !session.slot_applied && session.pending_slot.is_none() {
-                    if slot == 0 {
-                        session.slot_applied = true;
-                    } else {
-                        session.pending_slot = Some(slot);
-                    }
+                if !state.session.slot_applied && state.session.pending_slot.is_none() {
+                    state.session.pending_slot = Some(slot);
                 }
             }
-            ServerMessage::Joined { .. } => {}
+            ServerMessage::Joined { id, .. } => {
+                state.session.known_players.insert(id);
+            }
             ServerMessage::Npcs {
                 world_time,
                 cars,
@@ -377,7 +516,8 @@ fn net_message_system(
             | ServerMessage::ParkedCarRemoved { .. }
             | ServerMessage::ParkedCarEnterResult { .. } => {}
             ServerMessage::Left { id } => {
-                if let Some(entry) = remotes.map.remove(&id) {
+                state.session.known_players.remove(&id);
+                if let Some(entry) = state.remotes.map.remove(&id) {
                     despawn_remote(&mut commands, entry.entity);
                 }
             }
@@ -386,18 +526,18 @@ fn net_message_system(
                 world_time,
                 players,
             } => {
-                if !accept_tick(&mut session.last_tick, tick) {
+                if !accept_tick(&mut state.session.last_tick, tick) {
                     continue;
                 }
-                let offset = clock_sync.observe(world_time, time.elapsed_secs_f64());
-                clock.0 = offset;
-                let my_id = session.my_id;
+                let offset = state.clock_sync.observe(world_time, time.elapsed_secs_f64());
+                state.clock.0 = offset;
+                let my_id = state.session.my_id;
                 apply_snapshot(
                     &mut commands,
                     my_id,
                     world_time,
                     &players,
-                    &mut remotes,
+                    &mut state.remotes,
                     car_res.as_deref(),
                     models.as_deref(),
                     &mut meshes,
@@ -406,7 +546,12 @@ fn net_message_system(
             }
         }
     }
-    if let Some(slot) = session.pending_slot {
+    if state.session.welcomed {
+        state.status.set_if_neq(NetStatus::Connected {
+            players: state.session.known_players.len().max(1),
+        });
+    }
+    if let Some(slot) = state.session.pending_slot {
         let outcome = apply_spawn_slot(
             &mut commands,
             road_graph.as_deref(),
@@ -416,8 +561,8 @@ fn net_message_system(
             slot,
         );
         if matches!(outcome, SlotOutcome::Applied | SlotOutcome::Abandoned) {
-            session.pending_slot = None;
-            session.slot_applied = true;
+            state.session.pending_slot = None;
+            state.session.slot_applied = true;
         }
     }
 }
@@ -451,7 +596,8 @@ enum SlotOutcome {
 }
 
 /// Moves the local race car onto its spawn slot by respawning it at a clean
-/// pose derived from the road graph, not from its current Transform.
+/// pose derived from the road graph, not from its current Transform. Slot 0 is
+/// the base spawn, so a car left elsewhere by single play is still moved back.
 ///
 /// At 144 fps the car is still settling or tilted when Welcome arrives; cloning
 /// that pose can spawn wheels intersecting the ground and launch the car at
@@ -473,10 +619,6 @@ fn apply_spawn_slot(
     feet: &Query<(), (With<FootCharacter>, With<Player>)>,
     slot: u8,
 ) -> SlotOutcome {
-    let offset = slot_offset(slot);
-    if offset == 0.0 {
-        return SlotOutcome::Applied;
-    }
     if !feet.is_empty() {
         return SlotOutcome::Abandoned;
     }
@@ -497,6 +639,7 @@ fn apply_spawn_slot(
     else {
         return SlotOutcome::Waiting;
     };
+    let offset = slot_offset(slot);
     let base = road_graph.player_spawn_transform();
     let moved = Transform {
         translation: base.translation + base.rotation * Vec3::Z * offset,
@@ -851,6 +994,7 @@ mod tests {
                 my_id: Some(1),
                 ..default()
             })
+            .init_resource::<NetStatus>()
             .init_resource::<NetInbox>()
             .init_resource::<ClockSync>()
             .init_resource::<SignalClockOffset>()
@@ -1140,6 +1284,7 @@ mod tests {
                 connected: true,
                 ..default()
             })
+            .init_resource::<NetStatus>()
             .insert_resource(NetInbox::default())
             .insert_resource(ClockSync::default())
             .insert_resource(SignalClockOffset::default())
@@ -1251,6 +1396,108 @@ mod tests {
             failures.is_empty(),
             "slot offset lost at 144 fps:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn welcome_slot_zero_moves_car_from_single_play_to_base_spawn() {
+        let mut app = remote_test_app();
+        spawn_test_car(&mut app, Vec3::new(42.0, 0.41, -17.0));
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::Welcome {
+                id: 1,
+                slot: 0,
+                world_time: 5.0,
+            });
+        app.update();
+
+        let shifted = current_car_pose(&mut app);
+        let expected = expected_slot_position(0);
+        assert!(approx_vec(shifted.body, expected));
+        let spec = bevy_garage_car::CarSpec::default();
+        let base = graph_base_transform();
+        for (index, wheel) in shifted.wheels.iter().enumerate() {
+            let expected_wheel = expected + base.rotation * spec.wheel_mount[index].anchor;
+            assert!(approx_vec(*wheel, expected_wheel));
+        }
+        let session = app.world().resource::<NetSession>();
+        assert!(session.slot_applied);
+        assert_eq!(session.pending_slot, None);
+        assert_eq!(
+            app.world().resource::<NetStatus>(),
+            &NetStatus::Connected { players: 1 }
+        );
+    }
+
+    #[test]
+    fn welcome_slot_zero_is_abandoned_when_player_is_on_foot() {
+        let mut app = remote_test_app();
+        let foot = app
+            .world_mut()
+            .spawn((
+                Player,
+                FootCharacter,
+                Transform::from_xyz(2.0, 0.9, 3.0),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::Welcome {
+                id: 1,
+                slot: 0,
+                world_time: 5.0,
+            });
+        app.update();
+
+        assert!(app.world().get_entity(foot).is_ok());
+        let mut car_query = app
+            .world_mut()
+            .query_filtered::<Entity, (With<Car>, With<Player>)>();
+        assert_eq!(car_query.iter(app.world()).count(), 0);
+        let session = app.world().resource::<NetSession>();
+        assert!(session.slot_applied);
+        assert_eq!(session.pending_slot, None);
+    }
+
+    #[test]
+    fn joined_and_left_messages_update_connected_player_count() {
+        let mut app = remote_test_app();
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::Welcome {
+                id: 1,
+                slot: 0,
+                world_time: 5.0,
+            });
+        app.update();
+        assert_eq!(
+            app.world().resource::<NetStatus>(),
+            &NetStatus::Connected { players: 1 }
+        );
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::Joined {
+                id: 2,
+                name: "Bob".to_string(),
+            });
+        app.update();
+        assert_eq!(
+            app.world().resource::<NetStatus>(),
+            &NetStatus::Connected { players: 2 }
+        );
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::Left { id: 2 });
+        app.update();
+        assert_eq!(
+            app.world().resource::<NetStatus>(),
+            &NetStatus::Connected { players: 1 }
         );
     }
 
@@ -1490,6 +1737,7 @@ mod tests {
                 connected: true,
                 ..default()
             })
+            .init_resource::<NetStatus>()
             .insert_resource(NetInbox::default())
             .insert_resource(ClockSync::default())
             .insert_resource(SignalClockOffset::default())

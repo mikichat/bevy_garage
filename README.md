@@ -63,6 +63,16 @@ cargo run -p bevy_garage_server -- --bind 0.0.0.0:5000 --max-players 16
 cargo run --example open_world -- --connect <ip:port> --name <name>
 ```
 
+The client can also start without `--connect` and join or leave while the game
+runs. `NetCommand::Connect { server, name }` starts a connection (replacing any
+live one first), `NetCommand::Disconnect` tells the server and returns to single
+player, and `NetStatus` reports `Offline`, `Connecting`,
+`Connected { players }` or `Lost(reason)`. `NetClientPlugin { connect: None }`
+starts offline. Parked cars belong to the server: leaving removes the local
+copies, and the next join brings the server's cars back. `LocalServer` runs the
+same fixed-tick loop as `bevy_garage_server` on a background thread bound only
+to a free port on `127.0.0.1`; dropping it stops the server within a second.
+
 To test a server without a GUI, run bot clients that join, drive back and forth
 on the road near the origin and print snapshot statistics on exit (defaults:
 `--connect 127.0.0.1:5000`, `--count 1`, `--seconds 0` runs until stopped):

@@ -15,3 +15,5 @@ renet_netcode = { workspace = true }
 [dev-dependencies]
 # Tests mirror the game build, which enables Bevy's parallel transform propagation.
 bevy = { workspace = true, default-features = false, features = ["multi_threaded"] }
+# The end-to-end test runs game clients against the in-game LocalServer.
+bevy_garage_server = { path = "../server" }
