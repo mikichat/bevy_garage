@@ -203,6 +203,8 @@
 - [x] 실행 중 접속·끊기, 게임 안 내장 서버 (7d65a8c 병합)
 - [ ] 시작 메뉴, 방 화면, 한글 입력 (race-car, Haiku가 이어받음)
 - [ ] Inno Setup 설치 파일, 아이콘, 배포 빌드 스크립트
+- [ ] 방 보안과 오류 상황 검증 (remote-anim, Codex)
+- [ ] 설치 검증 스크립트, 공개 글, 라이선스 점검 (mp-clock, Codex)
 - [ ] 병합, 보안 검토, 한 PC에서 두 게임을 공개 중계로 잇는 시험
 - [ ] 설치·실행·제거 시험 (60fps, deskcrew)
 - [ ] GitHub Releases(mikichat/bevy_garage)에 공개
