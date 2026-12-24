@@ -220,6 +220,6 @@
 - [x] 공통 모양 (`app/src/update.rs`의 `UpdateStatus`, `InstallUpdate`)
 - [ ] 확인·내려받기·해시 검사·설치 실행 (`app/src/update.rs`)
 - [ ] 시작 메뉴 표시와 단추 (`app/src/menu/`)
-- [ ] 설치 파일의 `/RELAUNCH=1` 처리와 검증 (`installer/`)
+- [x] 설치 파일의 `/RELAUNCH=1` 처리와 검증 단계 (67909b1 병합). 실제 설치 파일로는 병합 뒤 확인
 - [ ] 병합, 보안 검토, 옛 판에서 새 판으로 실제 업데이트 시험
 - [ ] 0.1.1 공개
