@@ -743,6 +743,28 @@ def drop_inverted_face_tris(v, f, nrm, neck_y, thr_deg=90.0):
     return f[~bad], int(bad.sum()), ~bad
 
 
+def smooth_zone_normals(v, f, nrm, zone, iters=12, alpha=0.5):
+    """뺨·턱 구간의 정점 법선을 이웃 평균 쪽으로 부드럽게 한다 (위치·실루엣·가중치는 그대로).
+
+    zone = (y0, y1, xmax, zmin): y0~y1 높이, |x|<xmax, z>zmin 안에서 가중치 1, 바깥 가장자리 0.03 m에 걸쳐 0으로 줄어든다.
+    큰 삼각형의 정점 법선이 옆을 향하고 이웃은 앞을 향하면 그 삼각형이 검은 띠로 보이므로, 이웃과 이어지게 법선만 고른다.
+    """
+    y0, y1, xmax, zmin = zone
+    ramp = 0.03
+    w = (smoothstep(y0 - ramp, y0, v[:, 1]) * (1.0 - smoothstep(y1, y1 + ramp, v[:, 1]))
+         * (1.0 - smoothstep(xmax, xmax + ramp, np.abs(v[:, 0]))) * smoothstep(zmin - ramp, zmin, v[:, 2]))
+    n = nrm / (np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-9)
+    E = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    deg = np.maximum(np.bincount(E.ravel(), minlength=len(v)).astype(np.float64), 1.0)
+    for _ in range(iters):
+        acc = np.zeros_like(n)
+        np.add.at(acc, E[:, 0], n[E[:, 1]])
+        np.add.at(acc, E[:, 1], n[E[:, 0]])
+        nn = n + alpha * w[:, None] * (acc / deg[:, None] - n)
+        n = nn / (np.linalg.norm(nn, axis=1, keepdims=True) + 1e-9)
+    return n, int((w > 1e-3).sum())
+
+
 def build_person_glb(v_bind, nrm_bind, uv, jidx, jw, faces, J, tex_jpeg, name):
     glb = GlbBuilder()
     img_i = glb.add_image(tex_jpeg, "image/jpeg", name=name + "_albedo")
@@ -824,6 +846,7 @@ def main():
     ap.add_argument("--min-edge", type=float, default=0.003, help="이보다 짧은 변을 가진 조각 삼각형 제거 (m)")
     ap.add_argument("--renorm-folded", action="store_true", help="뒤집힌 면을 뺀 뒤 남은 면으로 정점 법선을 다시 굽는다 (사람 4 이마 줄용, 기본 꺼짐)")
     ap.add_argument("--web-top-y", type=float, default=0.0, help="이 높이(m) 아래에서 다리 사이를 가로지르는 웹 면을 버린다. 0이면 버리지 않음 (사람 0은 0.6)")
+    ap.add_argument("--jaw-smooth", default="", help="뺨·턱 법선을 부드럽게 할 구간 y0,y1,xmax,zmin (m). 비우면 끔 (사람 4·5·6만 켬)")
     ap.add_argument("--leg-gap", type=float, default=0.007, help="다리 분리에서 잘라낼 안쪽 막의 반폭 (m)")
     ap.add_argument("--crotch-max-loop", type=int, default=40, help="사타구니·골반 높이에서 메울 열린 경계 루프의 최대 정점 수")
     ap.add_argument("--sh-blend-lo", type=float, default=-0.04)
@@ -951,6 +974,7 @@ def main():
         jidx2 = jidx[orig]; jw2 = jw[orig]
         f_split, n_inv, keep = drop_inverted_face_tris(v_bind2, f_split, nrm_bind2, meta["neck_y"])
         lower_info["inverted_face_tris"] = n_inv
+        nrm_orig = nrm_bind
         if n_inv and args.renorm_folded:
             # 뺀 면의 법선 기여를 없애려고 남은 면으로 정점 법선을 다시 굽고 턱 밑 보정을 다시 건다 (사람 4만 켬).
             fc = faces[keep].copy()
@@ -959,7 +983,13 @@ def main():
             nrm_c = np.asarray(trimesh.Trimesh(vertices=v_bind, faces=fc, process=False).vertex_normals)
             nrm_c, _ = soften_under_chin_normals(
                 v_bind, nrm_c, meta["neck_y"], args.height, float(v_bind[:, 1].max()))
-            nrm_bind2 = nrm_c[orig]
+            nrm_orig = nrm_c
+        if args.jaw_smooth:
+            # 뺨·턱 법선만 이웃과 이어지게 고른다 (사람 4·5·6만 켬, 기본은 건너뜀).
+            zone = tuple(float(t) for t in args.jaw_smooth.split(","))
+            nrm_orig, n_zone = smooth_zone_normals(v_bind, faces, nrm_orig, zone)
+            lower_info["jaw_normals_smoothed"] = n_zone
+        nrm_bind2 = nrm_orig[orig]
         glb_bytes = build_person_glb(v_bind2, nrm_bind2, uv, jidx2, jw2, f_split, J_bind, jpeg, suffix)
         with open(glb_path, "wb") as fh:
             fh.write(glb_bytes)

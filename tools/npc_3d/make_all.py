@@ -40,9 +40,9 @@ PERSON_BUILD = {                                 # 사람별 키 (m)와 build_pe
     1: {"height": 1.80, "extra": []},
     2: {"height": 1.74, "extra": ["--head-blend", "base"]},
     3: {"height": 1.64, "extra": ["--head-blend", "base"]},
-    4: {"height": 1.78, "extra": ["--renorm-folded"]},      # 이마 줄 수정 (뒤 법선 재굽기)
-    5: {"height": 1.58, "extra": []},
-    6: {"height": 1.76, "extra": []},
+    4: {"height": 1.78, "extra": ["--renorm-folded", "--jaw-smooth", "1.24,1.70,0.14,-0.10"]},      # 이마 줄 수정 (뒤 법선 재굽기), 뺨 검은 삼각형 (뺨·턱 법선 부드럽게)
+    5: {"height": 1.58, "extra": ["--jaw-smooth", "1.28,1.50,0.14,-0.10"]},                         # 턱 밑·오른뺨 짧은 줄 (턱·뺨 법선 부드럽게)
+    6: {"height": 1.76, "extra": ["--jaw-smooth", "1.30,1.60,0.14,-0.10"]},                         # 오른뺨 삼각형 (뺨 법선 부드럽게)
     7: {"height": 1.66, "extra": []},
 }
 
