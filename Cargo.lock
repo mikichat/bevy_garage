@@ -914,6 +914,7 @@ dependencies = [
  "bevy",
  "bevy_garage_car",
  "bevy_garage_net",
+ "bevy_garage_server",
  "bevy_garage_world",
  "bevy_rapier3d",
  "renet",
