@@ -202,6 +202,21 @@ mod tests {
     }
 
     #[test]
+    fn tool_written_nickname_reaches_the_field() {
+        let mut app = menu_app(Screen::Start, Role::Solo);
+        app.update();
+        app.world_mut()
+            .resource_mut::<Drafts>()
+            .write_from_tool("차고지기", "");
+        app.update();
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&bevy::text::EditableText, With<ui::NicknameField>>();
+        let field = query.single(app.world()).expect("one nickname field");
+        assert_eq!(field.value().to_string(), "차고지기");
+    }
+
+    #[test]
     fn press_then_click_and_release_in_later_frames_still_activates() {
         let mut app = menu_app(Screen::Room, Role::Host);
         app.add_plugins(bevy::ui_widgets::ButtonPlugin)

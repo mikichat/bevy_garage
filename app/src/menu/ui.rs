@@ -43,6 +43,19 @@ pub struct UiRequest(pub Event);
 pub struct Drafts {
     pub nickname: String,
     pub code: String,
+    /// Bumped when a test tool writes the drafts, so the overlay is rebuilt with the new text.
+    /// Typing does not bump it: the fields already show what was typed.
+    pub revision: u32,
+}
+
+impl Drafts {
+    /// Replaces the texts from a test tool. Only the screenshot and autoplay tools call this.
+    #[cfg(debug_assertions)]
+    pub fn write_from_tool(&mut self, nickname: &str, code: &str) {
+        self.nickname = nickname.to_string();
+        self.code = code.to_string();
+        self.revision += 1;
+    }
 }
 
 /// Where `nickname.txt` lives, or `None` when `%LOCALAPPDATA%` is missing.
@@ -165,15 +178,17 @@ pub struct OverlayView {
     role: Role,
     notice: Option<String>,
     room_code: Option<String>,
+    drafts_revision: u32,
 }
 
 impl OverlayView {
-    fn of(flow: &Flow) -> Self {
+    fn of(flow: &Flow, drafts_revision: u32) -> Self {
         Self {
             screen: flow.screen,
             role: flow.role,
             notice: flow.notice.clone(),
             room_code: flow.room_code.as_ref().map(|code| code.to_string()),
+            drafts_revision,
         }
     }
 }
@@ -187,7 +202,7 @@ pub fn rebuild_menu(
     roots: Query<Entity, With<MenuRoot>>,
     mut shown: Local<Option<OverlayView>>,
 ) {
-    let view = OverlayView::of(&menu.0);
+    let view = OverlayView::of(&menu.0, drafts.revision);
     if shown.as_ref() == Some(&view) {
         return;
     }

@@ -132,7 +132,7 @@ impl Plugin for AutoplayPlugin {
 fn drive(
     mut commands: Commands,
     mut autoplay: ResMut<Autoplay>,
-    mut menu: ResMut<Menu>,
+    menu: Res<Menu>,
     mut drafts: ResMut<Drafts>,
     mut requests: MessageWriter<UiRequest>,
     mut exit: MessageWriter<AppExit>,
@@ -173,8 +173,8 @@ fn drive(
     match command {
         Command::Log(text) => info!("autoplay: {text}"),
         Command::Nick(name) => {
-            drafts.nickname = name;
-            menu.set_changed();
+            let code = drafts.code.clone();
+            drafts.write_from_tool(&name, &code);
         }
         Command::Host => {
             requests.write(UiRequest(Event::PickHost {

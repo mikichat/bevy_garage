@@ -161,9 +161,7 @@ fn drive(
     state.wait = WAIT_FRAMES;
     match step {
         Shot::Draft { nickname, code } => {
-            drafts.nickname = nickname.to_string();
-            drafts.code = code.to_string();
-            menu.set_changed();
+            drafts.write_from_tool(nickname, code);
         }
         Shot::Request(event) => {
             requests.write(UiRequest(event));
