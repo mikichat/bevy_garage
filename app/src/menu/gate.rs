@@ -73,16 +73,24 @@ mod tests {
 
     fn pressed_drive_keys(app: &mut App) {
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-        for key in [KeyCode::KeyW, KeyCode::KeyA, KeyCode::KeyS, KeyCode::KeyD, KeyCode::KeyF, KeyCode::KeyR] {
+        for key in [
+            KeyCode::KeyW,
+            KeyCode::KeyA,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::KeyF,
+            KeyCode::KeyR,
+        ] {
             keys.press(key);
         }
-        drop(keys);
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .press(MouseButton::Left);
         app.world_mut()
             .resource_mut::<Messages<MouseMotion>>()
-            .write(MouseMotion { delta: Vec2::new(5.0, 0.0) });
+            .write(MouseMotion {
+                delta: Vec2::new(5.0, 0.0),
+            });
     }
 
     #[test]

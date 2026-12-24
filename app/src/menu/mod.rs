@@ -70,4 +70,3 @@ impl Plugin for MenuPlugin {
             );
     }
 }
-

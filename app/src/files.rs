@@ -22,7 +22,9 @@ pub fn asset_dir() -> PathBuf {
         .and_then(|exe| exe.parent().map(|dir| dir.join("assets")));
     match beside_exe {
         Some(dir) if dir.is_dir() => dir,
-        _ => Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("assets"),
+        _ => Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("assets"),
     }
 }
 

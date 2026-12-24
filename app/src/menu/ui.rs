@@ -15,7 +15,10 @@ use bevy::{
     ui::InteractionDisabled,
     ui_widgets::{Activate, Button, TextInput},
 };
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const TEXT: Color = Color::srgb(0.95, 0.96, 0.98);
 const MUTED: Color = Color::srgb(0.68, 0.72, 0.78);
@@ -172,7 +175,11 @@ pub fn rebuild_menu(
     if flow.screen == Screen::Playing {
         return;
     }
-    let dim = if flow.screen == Screen::Paused { DIM_PAUSED } else { DIM };
+    let dim = if flow.screen == Screen::Paused {
+        DIM_PAUSED
+    } else {
+        DIM
+    };
     commands
         .spawn((
             MenuRoot,
@@ -204,7 +211,12 @@ pub fn rebuild_menu(
         });
 }
 
-fn build_panel(panel: &mut ChildSpawnerCommands, flow: &Flow, drafts: &Drafts, korean: &KoreanFont) {
+fn build_panel(
+    panel: &mut ChildSpawnerCommands,
+    flow: &Flow,
+    drafts: &Drafts,
+    korean: &KoreanFont,
+) {
     match flow.screen {
         Screen::Start => start_panel(panel, flow, drafts, korean),
         Screen::Join => join_panel(panel, flow, drafts, korean),
@@ -215,10 +227,19 @@ fn build_panel(panel: &mut ChildSpawnerCommands, flow: &Flow, drafts: &Drafts, k
     }
 }
 
-fn start_panel(panel: &mut ChildSpawnerCommands, flow: &Flow, drafts: &Drafts, korean: &KoreanFont) {
+fn start_panel(
+    panel: &mut ChildSpawnerCommands,
+    flow: &Flow,
+    drafts: &Drafts,
+    korean: &KoreanFont,
+) {
     title(panel, korean, "Bevy Garage");
     caption(panel, korean, "닉네임을 정하고 시작하세요.");
-    caption(panel, korean, &format!("닉네임 (1~{NICKNAME_MAX_CHARS}글자)"));
+    caption(
+        panel,
+        korean,
+        &format!("닉네임 (1~{NICKNAME_MAX_CHARS}글자)"),
+    );
     field(panel, korean, &drafts.nickname, NicknameField, None, true);
     let reason = clean_nickname(&drafts.nickname)
         .err()
@@ -401,7 +422,10 @@ pub fn on_menu_button(
             return;
         }
     };
-    if matches!(button, MenuButton::Solo | MenuButton::Host | MenuButton::Join) {
+    if matches!(
+        button,
+        MenuButton::Solo | MenuButton::Host | MenuButton::Join
+    ) {
         if let (Some(dir), Ok(clean)) = (&data_dir.0, clean_nickname(&name)) {
             if let Err(error) = files::save_nickname(dir, &clean) {
                 warn!("nickname was not saved: {error}");
@@ -427,7 +451,12 @@ pub fn update_start_controls(
     mut commands: Commands,
     menu: Res<Menu>,
     drafts: Res<Drafts>,
-    mut buttons: Query<(Entity, &MenuButton, Has<InteractionDisabled>, &mut BackgroundColor)>,
+    mut buttons: Query<(
+        Entity,
+        &MenuButton,
+        Has<InteractionDisabled>,
+        &mut BackgroundColor,
+    )>,
     mut reasons: Query<&mut Text, With<ReasonLabel>>,
 ) {
     let problem = clean_nickname(&drafts.nickname).err();
@@ -446,7 +475,10 @@ pub fn update_start_controls(
             color.0 = wanted;
         }
     }
-    let reason = problem.map(str::to_string).or_else(|| menu.0.notice.clone()).unwrap_or_default();
+    let reason = problem
+        .map(str::to_string)
+        .or_else(|| menu.0.notice.clone())
+        .unwrap_or_default();
     for mut text in &mut reasons {
         if text.0 != reason {
             text.0 = reason.clone();

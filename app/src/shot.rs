@@ -19,34 +19,83 @@ const WAIT_FRAMES: u32 = 40;
 /// without the network; `Show` puts the flow on a screen directly where it cannot.
 #[derive(Clone)]
 enum Shot {
-    Draft { nickname: &'static str, code: &'static str },
+    Draft {
+        nickname: &'static str,
+        code: &'static str,
+    },
     Request(Event),
-    Show { screen: Screen, role: Role, players: usize, room: bool },
+    Show {
+        screen: Screen,
+        role: Role,
+        players: usize,
+        room: bool,
+    },
     Capture(&'static str),
 }
 
 fn script() -> Vec<Shot> {
     vec![
-        Shot::Draft { nickname: "", code: "" },
+        Shot::Draft {
+            nickname: "",
+            code: "",
+        },
         Shot::Capture("start-empty"),
-        Shot::Draft { nickname: "차고지기", code: "" },
+        Shot::Draft {
+            nickname: "차고지기",
+            code: "",
+        },
         Shot::Capture("start"),
-        Shot::Request(Event::PickJoin { name: "차고지기".to_string() }),
-        Shot::Draft { nickname: "차고지기", code: "abcdefghijkl" },
+        Shot::Request(Event::PickJoin {
+            name: "차고지기".to_string(),
+        }),
+        Shot::Draft {
+            nickname: "차고지기",
+            code: "abcdefghijkl",
+        },
         Shot::Capture("join"),
-        Shot::Show { screen: Screen::Connecting(Step::Finding), role: Role::Guest, players: 0, room: false },
+        Shot::Show {
+            screen: Screen::Connecting(Step::Finding),
+            role: Role::Guest,
+            players: 0,
+            room: false,
+        },
         Shot::Capture("connecting"),
         Shot::Request(Event::Join(JoinStatus::Failed(P2pError::VersionMismatch))),
         Shot::Capture("failure"),
-        Shot::Show { screen: Screen::Room, role: Role::Host, players: 1, room: true },
+        Shot::Show {
+            screen: Screen::Room,
+            role: Role::Host,
+            players: 1,
+            room: true,
+        },
         Shot::Capture("room"),
-        Shot::Show { screen: Screen::Playing, role: Role::Host, players: 3, room: true },
+        Shot::Show {
+            screen: Screen::Playing,
+            role: Role::Host,
+            players: 3,
+            room: true,
+        },
         Shot::Capture("hud-host"),
-        Shot::Show { screen: Screen::Paused, role: Role::Host, players: 3, room: true },
+        Shot::Show {
+            screen: Screen::Paused,
+            role: Role::Host,
+            players: 3,
+            room: true,
+        },
         Shot::Capture("pause-host"),
-        Shot::Show { screen: Screen::Paused, role: Role::Solo, players: 0, room: false },
+        Shot::Show {
+            screen: Screen::Paused,
+            role: Role::Solo,
+            players: 0,
+            room: false,
+        },
         Shot::Capture("pause-solo"),
-        Shot::Show { screen: Screen::Playing, role: Role::Guest, players: 2, room: false },
+        Shot::Show {
+            screen: Screen::Playing,
+            role: Role::Guest,
+            players: 2,
+            room: false,
+        },
         Shot::Capture("hud-guest"),
     ]
 }
@@ -78,10 +127,7 @@ impl Plugin for ShotPlugin {
             next: 0,
             wait: 0,
         })
-        .add_systems(
-            Update,
-            drive.after(MenuSet::Drafts).before(MenuSet::Flow),
-        );
+        .add_systems(Update, drive.after(MenuSet::Drafts).before(MenuSet::Flow));
     }
 }
 
@@ -89,7 +135,10 @@ impl Plugin for ShotPlugin {
 pub fn window_resolution() -> Option<WindowResolution> {
     let value = std::env::var("BEVY_GARAGE_SHOT_SIZE").ok()?;
     let (width, height) = value.split_once('x')?;
-    Some(WindowResolution::new(width.parse().ok()?, height.parse().ok()?))
+    Some(WindowResolution::new(
+        width.parse().ok()?,
+        height.parse().ok()?,
+    ))
 }
 
 fn drive(
@@ -119,7 +168,12 @@ fn drive(
         Shot::Request(event) => {
             requests.write(UiRequest(event));
         }
-        Shot::Show { screen, role, players, room } => {
+        Shot::Show {
+            screen,
+            role,
+            players,
+            room,
+        } => {
             let code = room.then(RoomCode::generate);
             menu.0.show(screen, role, players, code);
         }

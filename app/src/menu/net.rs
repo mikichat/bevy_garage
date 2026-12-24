@@ -12,6 +12,9 @@ use std::{collections::VecDeque, str::FromStr};
 
 /// Players allowed in one room, the host included.
 const MAX_PLAYERS: usize = 16;
+/// Frames the tunnels and the server stay open after `NetCommand::Disconnect`, so the
+/// disconnect packet can reach the other PC before the sockets close.
+const LEAVE_GRACE_FRAMES: u32 = 30;
 
 /// Network objects the menu owns. A non-send resource, so tunnel types need not be `Sync`.
 #[derive(Default)]
@@ -21,7 +24,10 @@ pub struct Network {
     join: Option<JoinTunnel>,
     host_seen: Option<HostStatus>,
     join_seen: Option<JoinStatus>,
+    players_seen: Option<usize>,
     server_stop_reported: bool,
+    /// Frames left before a left room is torn down.
+    leaving: Option<u32>,
 }
 
 impl Network {
@@ -32,7 +38,9 @@ impl Network {
         self.server = None;
         self.host_seen = None;
         self.join_seen = None;
+        self.players_seen = None;
         self.server_stop_reported = false;
+        self.leaving = None;
     }
 }
 
@@ -49,13 +57,29 @@ pub fn menu_flow_system(
 ) {
     let mut queue: VecDeque<Event> = requests.read().map(|request| request.0.clone()).collect();
     queue.extend(poll(&mut network, net_status.as_ref()));
-    // Closing the window runs the same cleanup as leaving the room.
+    if let Some(frames) = network.leaving {
+        if frames == 0 {
+            network.teardown();
+        } else {
+            network.leaving = Some(frames - 1);
+        }
+    }
+    // Closing the window sends the same disconnect, but the app exits before a grace period.
     if closing.read().next().is_some() {
-        run(Effect::Leave, &mut network, &mut queue, &mut net_commands, &mut exit);
+        if let Some(writer) = net_commands.as_mut() {
+            writer.write(NetCommand::Disconnect);
+        }
+        network.teardown();
     }
     while let Some(event) = queue.pop_front() {
         for effect in menu.0.step(event) {
-            run(effect, &mut network, &mut queue, &mut net_commands, &mut exit);
+            run(
+                effect,
+                &mut network,
+                &mut queue,
+                &mut net_commands,
+                &mut exit,
+            );
         }
     }
 }
@@ -67,6 +91,11 @@ fn poll(network: &mut Network, net_status: Option<&Res<NetStatus>>) -> Vec<Event
         if !server.is_running() && !network.server_stop_reported {
             network.server_stop_reported = true;
             events.push(Event::ServerStopped);
+        }
+        let count = server.player_count();
+        if network.players_seen != Some(count) {
+            network.players_seen = Some(count);
+            events.push(Event::Players(count));
         }
     }
     if let Some(host) = &network.host {
@@ -98,6 +127,10 @@ fn run(
     net_commands: &mut Option<MessageWriter<NetCommand>>,
     exit: &mut MessageWriter<AppExit>,
 ) {
+    // A new room or join cannot wait for the grace period of the room that was left.
+    if matches!(effect, Effect::StartServer | Effect::JoinRoom(_)) && network.leaving.is_some() {
+        network.teardown();
+    }
     match effect {
         Effect::StartServer => match LocalServer::start(MAX_PLAYERS) {
             Ok(server) => {
@@ -133,7 +166,7 @@ fn run(
             if let Some(writer) = net_commands {
                 writer.write(NetCommand::Disconnect);
             }
-            network.teardown();
+            network.leaving = Some(LEAVE_GRACE_FRAMES);
         }
         Effect::Log(detail) => warn!("{detail}"),
         Effect::Quit => {

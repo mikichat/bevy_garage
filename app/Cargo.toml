@@ -10,7 +10,7 @@ name = "BevyGarage"
 path = "src/main.rs"
 
 [dependencies]
-bevy = { workspace = true, features = ["bevy_log", "bevy_ui_widgets", "system_clipboard"] }
+bevy = { workspace = true, features = ["bevy_log", "bevy_picking", "bevy_ui_widgets", "system_clipboard"] }
 bevy_garage = { path = ".." }
 bevy_garage_camera = { workspace = true }
 bevy_garage_net_client = { workspace = true }

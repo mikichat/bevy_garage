@@ -37,18 +37,29 @@ pub enum Screen {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     PickSolo,
-    PickHost { name: String },
-    PickJoin { name: String },
-    SubmitJoin { code: String },
+    PickHost {
+        name: String,
+    },
+    PickJoin {
+        name: String,
+    },
+    SubmitJoin {
+        code: String,
+    },
     Cancel,
     StartGame,
     Pause,
     Resume,
     LeaveGame,
     Quit,
-    ServerStarted { addr: SocketAddr, code: RoomCode },
+    ServerStarted {
+        addr: SocketAddr,
+        code: RoomCode,
+    },
     ServerFailed(String),
     ServerStopped,
+    /// Players in the host's room now, the host included.
+    Players(usize),
     Room(HostStatus),
     Join(JoinStatus),
     Net(NetStatus),
@@ -60,7 +71,10 @@ pub enum Effect {
     StartServer,
     OpenRoom(RoomCode),
     JoinRoom(String),
-    Connect { server: SocketAddr, name: String },
+    Connect {
+        server: SocketAddr,
+        name: String,
+    },
     /// Send `NetCommand::Disconnect`, then drop the tunnel and the server.
     Leave,
     /// English detail for the log only.
@@ -102,7 +116,13 @@ impl Flow {
     }
 
     /// Puts the flow on a screen without any network work. Only the screenshot tool uses it.
-    pub fn show(&mut self, screen: Screen, role: Role, players: usize, room_code: Option<RoomCode>) {
+    pub fn show(
+        &mut self,
+        screen: Screen,
+        role: Role,
+        players: usize,
+        room_code: Option<RoomCode>,
+    ) {
         self.screen = screen;
         self.role = role;
         self.players = players;
@@ -117,7 +137,8 @@ impl Flow {
                 self.enter(Screen::Playing, Role::Solo);
                 Vec::new()
             }
-            Event::PickHost { name } if self.screen == Screen::Start => match clean_nickname(&name) {
+            Event::PickHost { name } if self.screen == Screen::Start => match clean_nickname(&name)
+            {
                 Ok(name) => {
                     self.name = name;
                     self.enter(Screen::Connecting(Step::Hosting), Role::Host);
@@ -128,7 +149,8 @@ impl Flow {
                     Vec::new()
                 }
             },
-            Event::PickJoin { name } if self.screen == Screen::Start => match clean_nickname(&name) {
+            Event::PickJoin { name } if self.screen == Screen::Start => match clean_nickname(&name)
+            {
                 Ok(name) => {
                     self.name = name;
                     self.enter(Screen::Join, Role::Solo);
@@ -156,7 +178,9 @@ impl Flow {
                 Screen::Connecting(_) => self.go_start(None),
                 _ => Vec::new(),
             },
-            Event::ServerStarted { addr, code } if self.screen == Screen::Connecting(Step::Hosting) => {
+            Event::ServerStarted { addr, code }
+                if self.screen == Screen::Connecting(Step::Hosting) =>
+            {
                 self.server = Some(addr);
                 self.room_code = Some(code.clone());
                 vec![Effect::OpenRoom(code)]
@@ -167,7 +191,13 @@ impl Flow {
             Event::ServerStopped if self.role == Role::Host && self.screen != Screen::Start => {
                 self.fail(notice::ROOM_CLOSED, "local server stopped".to_string())
             }
-            Event::Room(HostStatus::Open { .. }) if self.screen == Screen::Connecting(Step::Hosting) => {
+            Event::Players(count) if self.role == Role::Host && self.screen != Screen::Start => {
+                self.players = count;
+                Vec::new()
+            }
+            Event::Room(HostStatus::Open { .. })
+                if self.screen == Screen::Connecting(Step::Hosting) =>
+            {
                 match self.server {
                     Some(server) => {
                         self.screen = Screen::Room;
@@ -179,17 +209,23 @@ impl Flow {
                     None => Vec::new(),
                 }
             }
-            Event::Room(HostStatus::Failed(error)) if self.role == Role::Host && self.screen != Screen::Start => {
+            Event::Room(HostStatus::Failed(error))
+                if self.role == Role::Host && self.screen != Screen::Start =>
+            {
                 self.fail_p2p(error)
             }
-            Event::Join(JoinStatus::Ready { local, .. }) if self.screen == Screen::Connecting(Step::Finding) => {
+            Event::Join(JoinStatus::Ready { local, .. })
+                if self.screen == Screen::Connecting(Step::Finding) =>
+            {
                 self.screen = Screen::Connecting(Step::Joining);
                 vec![Effect::Connect {
                     server: local,
                     name: self.name.clone(),
                 }]
             }
-            Event::Join(JoinStatus::Failed(error)) if self.role == Role::Guest && self.screen != Screen::Start => {
+            Event::Join(JoinStatus::Failed(error))
+                if self.role == Role::Guest && self.screen != Screen::Start =>
+            {
                 self.fail_p2p(error)
             }
             Event::StartGame if self.screen == Screen::Room => {
@@ -292,7 +328,10 @@ mod tests {
     fn hosting_room() -> Flow {
         let mut flow = Flow::new();
         flow.step(Event::PickHost { name: name() });
-        flow.step(Event::ServerStarted { addr: addr(), code: code() });
+        flow.step(Event::ServerStarted {
+            addr: addr(),
+            code: code(),
+        });
         flow.step(Event::Room(HostStatus::Open { peers: 0 }));
         flow
     }
@@ -301,8 +340,13 @@ mod tests {
     fn guest_playing() -> Flow {
         let mut flow = Flow::new();
         flow.step(Event::PickJoin { name: name() });
-        flow.step(Event::SubmitJoin { code: "abcdefghijkl".to_string() });
-        flow.step(Event::Join(JoinStatus::Ready { local: addr(), path: Path::Direct }));
+        flow.step(Event::SubmitJoin {
+            code: "abcdefghijkl".to_string(),
+        });
+        flow.step(Event::Join(JoinStatus::Ready {
+            local: addr(),
+            path: Path::Direct,
+        }));
         flow.step(Event::Net(NetStatus::Connected { players: 2 }));
         flow
     }
@@ -318,26 +362,43 @@ mod tests {
     #[test]
     fn empty_nickname_blocks_host_and_join() {
         let mut flow = Flow::new();
-        assert!(flow.step(Event::PickHost { name: "  ".to_string() }).is_empty());
+        assert!(flow
+            .step(Event::PickHost {
+                name: "  ".to_string()
+            })
+            .is_empty());
         assert_eq!(flow.screen, Screen::Start);
         assert!(flow.notice.is_some());
-        assert!(flow.step(Event::PickJoin { name: String::new() }).is_empty());
+        assert!(flow
+            .step(Event::PickJoin {
+                name: String::new()
+            })
+            .is_empty());
         assert_eq!(flow.screen, Screen::Start);
     }
 
     #[test]
     fn host_path_opens_room_then_connects() {
         let mut flow = Flow::new();
-        assert_eq!(flow.step(Event::PickHost { name: name() }), vec![Effect::StartServer]);
+        assert_eq!(
+            flow.step(Event::PickHost { name: name() }),
+            vec![Effect::StartServer]
+        );
         assert_eq!(flow.screen, Screen::Connecting(Step::Hosting));
         let room = code();
         assert_eq!(
-            flow.step(Event::ServerStarted { addr: addr(), code: room.clone() }),
+            flow.step(Event::ServerStarted {
+                addr: addr(),
+                code: room.clone()
+            }),
             vec![Effect::OpenRoom(room)]
         );
         assert_eq!(
             flow.step(Event::Room(HostStatus::Open { peers: 0 })),
-            vec![Effect::Connect { server: addr(), name: name() }]
+            vec![Effect::Connect {
+                server: addr(),
+                name: name()
+            }]
         );
         assert_eq!(flow.screen, Screen::Room);
         flow.step(Event::StartGame);
@@ -351,16 +412,26 @@ mod tests {
         flow.step(Event::PickJoin { name: name() });
         assert_eq!(flow.screen, Screen::Join);
         assert_eq!(
-            flow.step(Event::SubmitJoin { code: "abcdefghijkl".to_string() }),
+            flow.step(Event::SubmitJoin {
+                code: "abcdefghijkl".to_string()
+            }),
             vec![Effect::JoinRoom("ABCD-EFGH-IJKL".to_string())]
         );
         assert_eq!(flow.screen, Screen::Connecting(Step::Finding));
         assert_eq!(
-            flow.step(Event::Join(JoinStatus::Ready { local: addr(), path: Path::Relay })),
-            vec![Effect::Connect { server: addr(), name: name() }]
+            flow.step(Event::Join(JoinStatus::Ready {
+                local: addr(),
+                path: Path::Relay
+            })),
+            vec![Effect::Connect {
+                server: addr(),
+                name: name()
+            }]
         );
         assert_eq!(flow.screen, Screen::Connecting(Step::Joining));
-        assert!(flow.step(Event::Net(NetStatus::Connected { players: 3 })).is_empty());
+        assert!(flow
+            .step(Event::Net(NetStatus::Connected { players: 3 }))
+            .is_empty());
         assert_eq!(flow.screen, Screen::Playing);
         assert_eq!(flow.players, 3);
     }
@@ -369,7 +440,11 @@ mod tests {
     fn incomplete_code_stays_on_join_screen() {
         let mut flow = Flow::new();
         flow.step(Event::PickJoin { name: name() });
-        assert!(flow.step(Event::SubmitJoin { code: "ABC".to_string() }).is_empty());
+        assert!(flow
+            .step(Event::SubmitJoin {
+                code: "ABC".to_string()
+            })
+            .is_empty());
         assert_eq!(flow.screen, Screen::Join);
         assert!(flow.notice.is_some());
     }
@@ -377,7 +452,10 @@ mod tests {
     #[test]
     fn second_press_while_connecting_is_ignored() {
         let mut flow = Flow::new();
-        assert_eq!(flow.step(Event::PickHost { name: name() }), vec![Effect::StartServer]);
+        assert_eq!(
+            flow.step(Event::PickHost { name: name() }),
+            vec![Effect::StartServer]
+        );
         assert!(flow.step(Event::PickHost { name: name() }).is_empty());
         assert!(flow.step(Event::PickSolo).is_empty());
         assert_eq!(flow.screen, Screen::Connecting(Step::Hosting));
@@ -399,7 +477,9 @@ mod tests {
     fn cancel_while_connecting_returns_to_start_and_leaves() {
         let mut flow = Flow::new();
         flow.step(Event::PickJoin { name: name() });
-        flow.step(Event::SubmitJoin { code: "abcdefghijkl".to_string() });
+        flow.step(Event::SubmitJoin {
+            code: "abcdefghijkl".to_string(),
+        });
         assert_eq!(flow.step(Event::Cancel), vec![Effect::Leave]);
         assert_eq!(flow.screen, Screen::Start);
         assert_eq!(flow.role, Role::Solo);
@@ -460,13 +540,31 @@ mod tests {
     #[test]
     fn late_results_on_start_screen_change_nothing() {
         let mut flow = Flow::new();
-        assert!(flow.step(Event::Room(HostStatus::Open { peers: 1 })).is_empty());
+        assert!(flow
+            .step(Event::Room(HostStatus::Open { peers: 1 }))
+            .is_empty());
         assert!(flow.step(Event::ServerStopped).is_empty());
-        assert!(flow.step(Event::Net(NetStatus::Connected { players: 5 })).is_empty());
-        assert!(flow.step(Event::Join(JoinStatus::Failed(P2pError::Lost))).is_empty());
+        assert!(flow
+            .step(Event::Net(NetStatus::Connected { players: 5 }))
+            .is_empty());
+        assert!(flow
+            .step(Event::Join(JoinStatus::Failed(P2pError::Lost)))
+            .is_empty());
         assert_eq!(flow.screen, Screen::Start);
         assert!(flow.notice.is_none());
         assert_eq!(flow.players, 0);
+    }
+
+    #[test]
+    fn host_count_follows_the_server() {
+        let mut flow = hosting_room();
+        assert!(flow.step(Event::Players(2)).is_empty());
+        assert_eq!(flow.players, 2);
+        flow.step(Event::Players(1));
+        assert_eq!(flow.players, 1);
+        let mut guest = guest_playing();
+        guest.step(Event::Players(5));
+        assert_eq!(guest.players, 2);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 // 설치형 게임 실행 파일: 시작 메뉴에서 닉네임을 정하고 혼자 하거나 방에 들어가 오픈월드를 플레이한다
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(debug_assertions)]
+mod autoplay;
 mod files;
 mod game_log;
 mod menu;
@@ -8,6 +10,7 @@ mod shot;
 use bevy::{log::LogPlugin, prelude::*};
 use bevy_garage::{fps_limit::FpsLimitPlugin, open_world_app};
 use bevy_garage_camera::CarCameraPlugin;
+use bevy_garage_net_client::NetClientPlugin;
 
 fn main() -> AppExit {
     game_log::install_panic_hook();
@@ -31,9 +34,12 @@ fn main() -> AppExit {
                 ..default()
             }),
         CarCameraPlugin,
+        NetClientPlugin { connect: None },
         menu::MenuPlugin,
         shot::ShotPlugin,
     ));
+    #[cfg(debug_assertions)]
+    app.add_plugins(autoplay::AutoplayPlugin);
     // Tests set this to cap the frame rate; normal play follows vsync.
     if let Some(fps) = std::env::var("BEVY_GARAGE_FPS")
         .ok()
