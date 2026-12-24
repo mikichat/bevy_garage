@@ -16,6 +16,11 @@ bevy_garage_camera = { workspace = true }
 bevy_garage_net_client = { workspace = true }
 bevy_garage_p2p = { path = "../p2p" }
 bevy_garage_server = { path = "../server" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+tokio = { version = "1", features = ["rt", "time"] }
 
 # Embeds the icon and version info into BevyGarage.exe (Windows builds only).
 [target.'cfg(windows)'.build-dependencies]

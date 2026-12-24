@@ -985,6 +985,11 @@ dependencies = [
  "bevy_garage_net_client",
  "bevy_garage_p2p",
  "bevy_garage_server",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "tokio",
  "winresource",
 ]
 
