@@ -328,7 +328,7 @@ impl UpdateCopy {
         match status {
             UpdateStatus::None => Self::default(),
             UpdateStatus::Downloading { version, percent } => Self {
-                progress: Some(format!("새 버전 {version}를 받는 중입니다. {percent}%")),
+                progress: Some(format!("새 버전({version})을 받는 중입니다. {percent}%")),
                 ..default()
             },
             UpdateStatus::Ready { version } => Self {
@@ -336,7 +336,7 @@ impl UpdateCopy {
                 ..default()
             },
             UpdateStatus::InstallFailed { .. } => Self {
-                failure: Some("업데이트를 시작하지 못했습니다. 게임을 다시 켜 주세요.".to_string()),
+                failure: Some("업데이트하지 못했습니다. 게임을 다시 켜 주세요.".to_string()),
                 ..default()
             },
         }

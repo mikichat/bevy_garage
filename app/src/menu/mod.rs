@@ -374,7 +374,7 @@ mod tests {
                     version: "0.1.2".to_string(),
                     percent: 37,
                 },
-                vec!["새 버전 0.1.2를 받는 중입니다. 37%"],
+                vec!["새 버전(0.1.2)을 받는 중입니다. 37%"],
                 false,
             ),
             (
@@ -391,7 +391,7 @@ mod tests {
                 UpdateStatus::InstallFailed {
                     version: "0.1.2".to_string(),
                 },
-                vec!["업데이트를 시작하지 못했습니다. 게임을 다시 켜 주세요."],
+                vec!["업데이트하지 못했습니다. 게임을 다시 켜 주세요."],
                 false,
             ),
             (UpdateStatus::None, vec![], false),
@@ -538,7 +538,7 @@ mod tests {
         app.update();
         assert_eq!(
             visible_update_texts(&mut app),
-            vec!["새 버전 0.1.2를 받는 중입니다. 37%"]
+            vec!["새 버전(0.1.2)을 받는 중입니다. 37%"]
         );
     }
 
