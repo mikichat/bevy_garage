@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 윈도우 설치 파일을 만드는 스크립트: release 빌드, 필요한 파일 모으기, ISCC 실행, SHA-256 출력
+# 윈도우 설치 파일을 만드는 스크립트: release 빌드, 필요한 파일 모으기, 경로 검사, ISCC 실행, SHA-256 출력
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,9 +25,32 @@ ASSETS=(
   fonts/FiraSans-Bold.ttf
 )
 
+# Release flags: static CRT, PDB path replaced by a literal, and developer paths remapped.
+# They go in as a TOML array through --config, so a home folder with spaces stays one argument.
+add_remap() { # $1 = directory, $2 = name that replaces it in the binary
+  local form
+  while IFS= read -r form; do
+    REMAP+=("--remap-path-prefix=$form=$2")
+  done < <(cygpath -w "$1"; cygpath -m "$1")
+}
+toml_string() {
+  local s="${1//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
+REMAP=()
+add_remap "${CARGO_HOME:-$USERPROFILE/.cargo}" cargo
+add_remap "${RUSTUP_HOME:-$USERPROFILE/.rustup}" rust
+add_remap "$REPO" src
+FLAGS=(-C target-feature=+crt-static -C "link-arg=/PDBALTPATH:%_PDB%" "${REMAP[@]}")
+RUSTFLAGS_TOML=""
+for flag in "${FLAGS[@]}"; do
+  RUSTFLAGS_TOML+="${RUSTFLAGS_TOML:+, }$(toml_string "$flag")"
+done
+
 echo "== 1/5 release 빌드 (정적 CRT, 버전 $VERSION)"
-CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo build --release -p bevy_garage_app
+MSYS_NO_PATHCONV=1 cargo build --release -p bevy_garage_app \
+  --config "target.x86_64-pc-windows-msvc.rustflags=[$RUSTFLAGS_TOML]"
 
 echo "== 2/5 파일 모으기: $STAGE"
 rm -rf "$STAGE"
@@ -41,7 +64,7 @@ cp LICENSE-MIT LICENSE-APACHE CREDITS.md "$STAGE/"
 cp installer/licenses/FONTS-LICENSE.txt "$STAGE/"
 python -X utf8 installer/gen_third_party.py "$STAGE/THIRD_PARTY.txt"
 
-echo "== 3/5 의존성 확인 (VCRUNTIME140.dll, MSVCP140.dll에 기대지 않아야 함)"
+echo "== 3/5 의존성 확인 (VCRUNTIME140.dll, MSVCP140.dll에 기대지 않아야 함)과 경로 확인"
 DUMPBIN=""
 for candidate in "/c/Program Files (x86)/Microsoft Visual Studio"/*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe; do
   [ -f "$candidate" ] && DUMPBIN="$candidate" # the last match is the newest MSVC version
@@ -54,6 +77,46 @@ if grep -i "VCRUNTIME140\|MSVCP140" <<< "$DEPS"; then
   exit 1
 fi
 echo "의존성 OK"
+
+# Fails when the user's home folder survives in the exe (either slash form, any letter case).
+# The PDB path is covered too, because the linker writes it into the exe.
+python -X utf8 - "$(cygpath -w "$STAGE/BevyGarage.exe")" <<'PY' || { echo "실행 파일에 사용자 홈 경로가 남았다. 위 문자열을 확인하라." >&2; exit 1; }
+import os, sys
+
+raw = open(sys.argv[1], "rb").read()
+low = raw.lower()
+home = os.environ["USERPROFILE"].lower()
+printable_ascii = lambda b: 0x20 <= b <= 0x7E
+
+def run_around(at, n, width):
+    # Widen the hit to the printable text it sits in, reading one character at a time.
+    def ok(pos):
+        if width == 1:
+            return printable_ascii(raw[pos])
+        return printable_ascii(raw[pos]) and raw[pos + 1] == 0
+    lo = at
+    while lo - width >= 0 and ok(lo - width):
+        lo -= width
+    hi = at + n
+    while hi + width <= len(raw) and ok(hi):
+        hi += width
+    return raw[lo:hi].decode("utf-8" if width == 1 else "utf-16-le", "replace")
+
+leaks = set()
+for form in {home, home.replace("\\", "/")}:
+    for width, enc in ((1, "utf-8"), (2, "utf-16-le")):
+        needle = form.encode(enc)
+        at = low.find(needle)
+        while at != -1:
+            leaks.add(run_around(at, len(needle), width))
+            at = low.find(needle, at + 1)
+if leaks:
+    print(f"남은 문자열 {len(leaks)}개 (앞 40개):", file=sys.stderr)
+    for text in sorted(leaks)[:40]:
+        print("  " + text[:200], file=sys.stderr)
+    sys.exit(1)
+print("경로 OK (사용자 홈 경로 없음)")
+PY
 
 echo "== 4/5 ISCC로 설치 파일 만들기"
 [ -f "$ISCC" ] || { echo "ISCC.exe를 찾지 못했다: $ISCC" >&2; exit 1; }
