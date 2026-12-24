@@ -253,13 +253,13 @@ fn net_command_system(
                 match NetConnection::connect(*server) {
                     Ok(connection) => {
                         commands.insert_resource(connection);
-                        *status = NetStatus::Connecting;
+                        status.set_if_neq(NetStatus::Connecting);
                     }
                     Err(error) => {
                         eprintln!(
                             "net_client: cannot connect to {server}: {error}; continuing single player"
                         );
-                        *status = NetStatus::Lost(error);
+                        status.set_if_neq(NetStatus::Lost(error));
                     }
                 }
             }
@@ -275,7 +275,7 @@ fn net_command_system(
                     &mut server_npcs,
                 );
                 inbox.0.clear();
-                *status = NetStatus::Offline;
+                status.set_if_neq(NetStatus::Offline);
             }
         }
     }
@@ -365,7 +365,7 @@ fn net_transport_system(
             &mut authority,
             &mut server_npcs,
         );
-        *status = NetStatus::Lost(reason);
+        status.set_if_neq(NetStatus::Lost(reason));
         return;
     }
     if connection.client.is_connected() {
@@ -400,7 +400,7 @@ fn net_transport_system(
             &mut authority,
             &mut server_npcs,
         );
-        *status = NetStatus::Lost(reason);
+        status.set_if_neq(NetStatus::Lost(reason));
     }
 }
 
@@ -547,9 +547,9 @@ fn net_message_system(
         }
     }
     if state.session.welcomed {
-        *state.status = NetStatus::Connected {
+        state.status.set_if_neq(NetStatus::Connected {
             players: state.session.known_players.len().max(1),
-        };
+        });
     }
     if let Some(slot) = state.session.pending_slot {
         let outcome = apply_spawn_slot(
