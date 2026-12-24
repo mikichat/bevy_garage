@@ -190,6 +190,7 @@ fn handle_install_update(
         return;
     }
     if !matches!(sha256_file(&ready.path), Ok(actual) if actual == ready.sha256) {
+        warn!("update not installed: the installer file changed or cannot be read");
         status.set_if_neq(UpdateStatus::InstallFailed { version });
         return;
     }
@@ -200,7 +201,8 @@ fn handle_install_update(
         Ok(_child) => {
             exit.write(AppExit::Success);
         }
-        Err(_) => {
+        Err(error) => {
+            warn!("update not installed: the installer did not start: {error}");
             status.set_if_neq(UpdateStatus::InstallFailed { version });
         }
     }
