@@ -234,6 +234,8 @@
 renet 2.0.1은 `slice_index >= num_slices`인 조각 패킷에 패닉한다(`src/packet.rs`, `src/channel/slice_constructor.rs`). 방 코드 인증을 통과한 참가자만 보낼 수 있고, 결과는 서버 스레드가 멈춰 방이 닫히는 것이다. 방장 게임 프로세스는 살아 있고 메모리 침범은 없다. 반대로 조작된 방장은 참가자 게임을 끝낼 수 있다고 본다(시험하지 않음).
 친구에게만 코드를 주는 방이라 첫 판은 이대로 내고 공개 글에 적는다. 고치려면 renet을 저장소에 넣고 `[patch.crates-io]`로 조각 번호를 검사해야 한다.
 
-## 메뉴 입력 칸의 포커스 (2026-12-25)
+## 메뉴 입력 칸과 마우스 (2026-12-25)
 
-`UiWidgetsPlugins`에 든 `PointerFocusPlugin`은 누른 곳에 `TabIndex`가 없으면 키보드 포커스를 지운다. 입력 칸에 `TabIndex`가 없어서, 자동 포커스로는 입력되다가 칸을 누르는 순간 입력이 끊겼다. 누를 수 있는 입력 칸에는 `TabIndex(0)`을 붙인다.
+`app/Cargo.toml`이 `bevy_picking`만 켜고 `ui_picking`을 켜지 않아, 실제 마우스 누름이 UI에 닿지 않고 창으로만 갔다. `UiWidgetsPlugins`에 든 `PointerFocusPlugin`은 창이 눌리면 키보드 포커스를 지우므로, 화면 어디든 누르면 닉네임 입력이 끊겼다. 단추도 마우스로 눌리지 않았다. 0.1.0 설치판에 이 문제가 있다.
+
+고친 것은 둘이다. `ui_picking`을 켰고, 누른 입력 칸이 포커스를 받도록 `TabIndex(0)`을 붙였다. 앞선 시험은 단추 엔티티에 누름 사건을 직접 보내서 이 문제를 잡지 못했다. 마우스 시험은 `CursorMoved`와 `MouseButtonInput`부터 넣어야 한다.

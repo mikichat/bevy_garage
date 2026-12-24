@@ -275,6 +275,17 @@ mod tests {
         }
     }
 
+    /// Without the `ui_picking` feature this does not compile. In that case real mouse clicks
+    /// reach the window only, never a menu button or a text field.
+    #[test]
+    fn ui_receives_mouse_clicks() {
+        use bevy::ui::picking_backend::{UiPickingPlugin, UiPickingSettings};
+
+        let mut app = App::new();
+        app.add_plugins(UiPickingPlugin);
+        assert!(app.world().contains_resource::<UiPickingSettings>());
+    }
+
     #[test]
     fn room_buttons_stay_while_status_and_players_change() {
         assert_buttons_stable(Screen::Room, Role::Host);
