@@ -5,12 +5,24 @@ mod autoplay;
 mod files;
 mod game_log;
 mod menu;
+#[cfg(debug_assertions)]
 mod shot;
 
-use bevy::{log::LogPlugin, prelude::*};
+use bevy::{log::LogPlugin, prelude::*, window::WindowResolution};
 use bevy_garage::{fps_limit::FpsLimitPlugin, open_world_app};
 use bevy_garage_camera::CarCameraPlugin;
 use bevy_garage_net_client::NetClientPlugin;
+
+/// Window size: the screenshot tool may set it in debug builds only.
+#[cfg(debug_assertions)]
+fn window_resolution() -> WindowResolution {
+    shot::window_resolution().unwrap_or_default()
+}
+
+#[cfg(not(debug_assertions))]
+fn window_resolution() -> WindowResolution {
+    WindowResolution::default()
+}
 
 fn main() -> AppExit {
     game_log::install_panic_hook();
@@ -20,7 +32,7 @@ fn main() -> AppExit {
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: "Bevy Garage".to_string(),
-                    resolution: shot::window_resolution().unwrap_or_default(),
+                    resolution: window_resolution(),
                     ..default()
                 }),
                 ..default()
@@ -36,10 +48,9 @@ fn main() -> AppExit {
         CarCameraPlugin,
         NetClientPlugin { connect: None },
         menu::MenuPlugin,
-        shot::ShotPlugin,
     ));
     #[cfg(debug_assertions)]
-    app.add_plugins(autoplay::AutoplayPlugin);
+    app.add_plugins((shot::ShotPlugin, autoplay::AutoplayPlugin));
     // Tests set this to cap the frame rate; normal play follows vsync.
     if let Some(fps) = std::env::var("BEVY_GARAGE_FPS")
         .ok()

@@ -116,6 +116,7 @@ impl Flow {
     }
 
     /// Puts the flow on a screen without any network work. Only the screenshot tool uses it.
+    #[cfg(debug_assertions)]
     pub fn show(
         &mut self,
         screen: Screen,

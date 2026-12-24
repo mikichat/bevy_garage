@@ -13,19 +13,22 @@ pub fn data_dir() -> Option<PathBuf> {
     env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("BevyGarage"))
 }
 
-/// The `assets` folder: next to the executable when installed, otherwise the repository's
-/// `assets` during `cargo run`. Bevy's own lookup would use `CARGO_MANIFEST_DIR` (this
-/// crate's folder) under cargo, so the path is set explicitly.
+/// The `assets` folder next to the executable. Bevy's own lookup would use
+/// `CARGO_MANIFEST_DIR` under cargo, so the path is set explicitly. A debug run without
+/// that folder (`cargo run`) uses the repository's `assets`; the release build never
+/// refers to the development folder.
 pub fn asset_dir() -> PathBuf {
     let beside_exe = env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("assets")));
-    match beside_exe {
-        Some(dir) if dir.is_dir() => dir,
-        _ => Path::new(env!("CARGO_MANIFEST_DIR"))
+        .and_then(|exe| exe.parent().map(|dir| dir.join("assets")))
+        .unwrap_or_else(|| PathBuf::from("assets"));
+    #[cfg(debug_assertions)]
+    if !beside_exe.is_dir() {
+        return Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("assets"),
+            .join("assets");
     }
+    beside_exe
 }
 
 /// The saved nickname, or an empty string when there is none.
