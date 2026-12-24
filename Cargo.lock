@@ -862,6 +862,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bevy_garage_app"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "bevy_garage",
+ "bevy_garage_camera",
+ "bevy_garage_net_client",
+ "bevy_garage_p2p",
+ "bevy_garage_server",
+]
+
+[[package]]
 name = "bevy_garage_camera"
 version = "0.1.0"
 dependencies = [
@@ -907,6 +919,10 @@ dependencies = [
  "renet",
  "renet_netcode",
 ]
+
+[[package]]
+name = "bevy_garage_p2p"
+version = "0.1.0"
 
 [[package]]
 name = "bevy_garage_server"

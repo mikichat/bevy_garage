@@ -15,6 +15,7 @@ use bevy_garage_net::{
 use bevy_garage_world::{NpcSim, NpcSimPlayer};
 use renet::{ClientId, RenetServer, ServerEvent};
 
+pub mod local;
 pub mod npc;
 pub mod parked;
 use renet_netcode::{NetcodeServerTransport, ServerAuthentication, ServerConfig as NetcodeConfig};

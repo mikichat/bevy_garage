@@ -190,6 +190,18 @@
 - [ ] SUV 옆 유리 번쩍임, 사이드미러 밑 찌그러짐 (car-wheels, MCode)
 - [ ] 앞 범퍼 아래쪽: 안개등 겹침, 모서리 자투리, 밝기 단차 (car-press, MCode)
 - [ ] 도색 자투리: SUV 바퀴 위 회색 선, 문 아래 토막, 승합차·트럭 긁힘 (car-paint, Haiku)
-- [ ] 사람 4번 뺨, 5번 턱의 검은 삼각형 (people-detail, Haiku)
+- [x] 사람 4번 뺨, 5번 턱의 검은 삼각형 (dbb4049 병합). 6번 수염 옆 삼각형도 줄임. 남은 것: 6번 오른뺨 톱니 줄, 2번 목 흰 조각, 3번 턱 어두운 조각
 - [ ] 다섯 갈래 병합, 차 GLB 12개 다시 굽기, README 숫자 갱신
 - [ ] 고치기 전·뒤 그림 검토, 테스트, 60fps 게임 화면 확인, 성능 비교, 푸시
+
+## 13차: 윈도우 설치 파일과 P2P 방 (2026-12-24)
+
+- [x] 크레이트 뼈대와 함수 모양 (`p2p`, `app`, `server/src/local.rs`, `NetCommand`, `NetStatus`)
+- [ ] P2P 통로: 방 코드, 암호화 연결, 패킷 나르기 (mp-server, Haiku)
+- [ ] 실행 중 접속·끊기, 게임 안 내장 서버 (remote-anim, MCode)
+- [ ] 시작 메뉴, 방 화면, 한글 입력 (race-car, MCode)
+- [ ] Inno Setup 설치 파일, 아이콘, 배포 빌드 스크립트
+- [ ] 병합, 보안 검토, 한 PC에서 두 게임을 공개 중계로 잇는 시험
+- [ ] 설치·실행·제거 시험 (60fps, deskcrew)
+- [ ] GitHub Releases(mikichat/bevy_garage)에 공개
+- [ ] 다른 집 PC와 실제 연결 (사용자 확인 필요)

@@ -77,6 +77,27 @@ impl Plugin for NetClientPlugin {
     }
 }
 
+/// Asks the client to join or leave a server while the game runs.
+#[derive(Message, Clone, Debug)]
+pub enum NetCommand {
+    Connect { server: SocketAddr, name: String },
+    Disconnect,
+}
+
+/// Connection state for the menu.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub enum NetStatus {
+    /// Single player.
+    #[default]
+    Offline,
+    Connecting,
+    /// Welcomed by the server. `players` counts everyone, this player included.
+    Connected { players: usize },
+    /// The attempt or the connection failed; single player again. Holds a short English
+    /// detail for the log.
+    Lost(String),
+}
+
 #[derive(Resource)]
 struct NetConfig {
     server: SocketAddr,

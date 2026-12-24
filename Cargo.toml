@@ -26,6 +26,8 @@ members = [
     "net",
     "net_client",
     "server",
+    "p2p",
+    "app",
     # "overture_maps",
     # "renet",
 ]
