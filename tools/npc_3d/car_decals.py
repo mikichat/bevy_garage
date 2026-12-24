@@ -38,7 +38,12 @@ MIRROR_FILL_ITERS = 20000   # 라플라스 채우기 반복 상한
 MIRROR_FILL_TOL = 1e-7     # 라플라스 채우기 수렴 기준 (m)
 PROUD_STEP_M = 0.01   # 가림 검사 광선 간격 (m)
 PROUD_PUSH_M = 0.005  # 가림을 없앨 때 앞선 거리에 더해 더 안쪽으로 미는 거리 (m)
+PROUD_GAP_M = 0.002   # 차체는 덮개보다 이만큼 이상 안쪽이어야 한다 (이보다 얕은 광선도 가림으로 셈해 민다) (m)
+PROUD_TAPER_M = 0.03  # 그 여유는 덮개 가장자리에서 0으로 시작해 이 거리 안쪽에서 PROUD_GAP_M까지 커진다 (가장자리 찢어짐 방지) (m)
 PROUD_ROUNDS = 60     # 가림을 없애는 반복 상한 (넘으면 빌드 실패)
+PRESS_ITERS = 4        # 법선 방향 누르기 되풀이 수 (목표와 가중치를 매번 다시 잰다)
+CLEAR_SMOOTH = 2       # 가림 제거 밀기를 이웃과 평균하는 횟수 (밀기 뒤 광선을 다시 쏜다)
+PRESS_SMOOTH = 32      # 누른 이동을 이웃과 평균하는 횟수 (누르지 않은 정점은 고정)
 GRID_PX = 4           # 부드러운 깊이 격자 간격 (사진 px)
 SMOOTH_SIGMA = 1.5     # 부드러운 깊이 평활 (격자 칸)
 GLASS_PLANE_MIX = 0.7  # 유리 덮개 법선 = 최소제곱 평면 법선 0.7 + 차체 법선 0.3
@@ -396,7 +401,7 @@ def _fill_mirror(body, mirror_model):
 
 
 def _proud_rays(pos, regions):
-    """덮개마다 1 cm 간격 (모델 좌표) 광선을 축 방향으로 쏜다. 차체의 가장 바깥 면이 같은 광선의 덮개 면보다 바깥이면 가림이다.
+    """덮개마다 1 cm 간격 (모델 좌표) 광선을 축 방향으로 쏜다. 차체의 가장 바깥 면이 같은 광선의 덮개 면보다 바깥이거나 PROUD_GAP_M보다 얕으면 가림이다.
     덮개 면은 그 영역의 삼각형만 쓴다 (다른 영역의 덮개가 같은 광선에 잡히면 엉뚱한 깊이와 비교한다).
     반환: 가림 광선마다 (차체 삼각형 번호, 앞선 거리, 축 번호, 부호), 덮개 키 번호, 덮개별 광선 수 (키 목록)."""
     tri_ids, amts, wis, signs, rids = [], [], [], [], []
@@ -432,11 +437,12 @@ def _proud_rays(pos, regions):
         s_b = sign * (bb * bW[tb]).sum(axis=1)
         s_d = sign * (db * dW[td]).sum(axis=1)
         # 덮개는 광선 쪽 면에 있어야 한다 (s_d > 0). 이 자리에 쪽 덮개가 없으면 반대쪽 덮개가 잡히므로 셈하지 않는다
-        ids = np.nonzero(okb & okd & (s_d > 0) & (s_b > s_d))[0]
+        gap = PROUD_GAP_M * np.clip(shapely.distance(mpoly.exterior, shapely.points(q)) / PROUD_TAPER_M, 0.0, 1.0)
+        ids = np.nonzero(okb & okd & (s_d > 0) & (s_b > s_d - gap))[0]
         if len(ids) == 0:
             continue
         tri_ids.append(bsel[tb[ids]])
-        amts.append(s_b[ids] - s_d[ids])
+        amts.append(s_b[ids] - s_d[ids] + gap[ids])
         wis.append(np.full(len(ids), wi))
         signs.append(np.full(len(ids), sign))
         rids.append(np.full(len(ids), len(keys) - 1))
@@ -446,48 +452,49 @@ def _proud_rays(pos, regions):
             np.concatenate(rids), keys, counts)
 
 
+def _ref_normals(nrm, inv, nu):
+    """정점 법선 (K,3,3)을 같은 위치끼리 평균한 고유 정점 법선 (nu,3), 단위 길이. 바깥 쪽 기준이다 (누르기와 가림 제거의 방향)."""
+    acc = np.zeros((nu, 3))
+    np.add.at(acc, inv, nrm.reshape(-1, 3))
+    cnt = np.maximum(np.bincount(inv, minlength=nu), 1)[:, None]
+    n = acc / cnt
+    return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+
+
 def _clear_proud(body, regions):
-    """가림 광선이 0이 될 때까지 차체 정점을 안쪽으로 민다. 삼각형마다 가장 큰 앞선 거리 + PROUD_PUSH_M만큼 가림 축 방향 안쪽으로
-    민다. 같은 위치의 정점은 항상 같이 움직인다 (틈이 생기지 않는다). 끝까지 0이 되지 않으면 빌드를 실패시킨다."""
+    """가림 광선이 0이 될 때까지 차체 정점을 법선 방향 안쪽으로 민다. 광선이 막는 정점마다 (앞선 거리 + PROUD_PUSH_M)에 |n·축|을 곱한
+    거리만큼 안쪽 법선 쪽으로 옮기고 (정점마다 가장 큰 밀기), CLEAR_SMOOTH회 이웃과 평균한 뒤 다시 쏜다.
+    같은 위치의 정점은 항상 같이 움직인다. 끝까지 0이 되지 않으면 빌드를 실패시킨다."""
     for _ in range(PROUD_ROUNDS):
-        tri, amt, wi, sgn, _, _, _ = _proud_rays(body[0], regions)
+        tri, amt, wis, sgns, _, _, _ = _proud_rays(body[0], regions)
         if len(tri) == 0:
             return body
         pos, nrm, uv, mat, side = body
         K = len(pos)
-        idx = np.lexsort((amt, tri))
-        ts = tri[idx]
-        last = np.r_[ts[1:] != ts[:-1], True]
-        sel = idx[last]
-        off_t = tri[sel]
-        need_t = amt[sel] + PROUD_PUSH_M
-        ax_t = wi[sel]
-        dir_t = -sgn[sel]
-        upos_idx = _unique_index(pos)[1]
-        corner_u = upos_idx.reshape(K, 3)[off_t].reshape(-1)
-        sh = np.repeat(need_t, 3)
-        ax = np.repeat(ax_t, 3)
-        dr = np.repeat(dir_t, 3)
-        o2 = np.lexsort((sh, corner_u))
-        uu = corner_u[o2]
-        last2 = np.r_[uu[1:] != uu[:-1], True]
-        pick = o2[last2]
-        n_u = int(upos_idx.max()) + 1
-        U_sh, U_ax, U_dr = np.zeros(n_u), np.zeros(n_u, dtype=int), np.zeros(n_u)
-        U_sh[corner_u[pick]] = sh[pick]
-        U_ax[corner_u[pick]] = ax[pick]
-        U_dr[corner_u[pick]] = dr[pick]
-        flat = pos.reshape(-1, 3).copy()
-        cu = upos_idx
-        ax_c = U_ax[cu]
-        dr_c = U_dr[cu]
-        w_c = flat[np.arange(len(flat)), ax_c]
-        # 광선 쪽 면의 정점만 민다 (반대쪽 면의 정점을 밀면 그 면이 바깥으로 나가 두 면이 번갈아 밀린다)
-        ok = (-dr_c * w_c) >= -1e-6
-        rows = np.arange(len(flat))[ok]
-        flat[rows, ax_c[ok]] += dr_c[ok] * U_sh[cu][ok]
-        body = (flat.reshape(pos.shape), nrm, uv, mat, side)
-    tri, amt, _, _, _, keys, counts = _proud_rays(body[0], regions)
+        upos, inv, adj = _unique_index(pos)
+        nu = len(upos)
+        nref = _ref_normals(nrm, inv, nu)
+        corners = inv.reshape(K, 3)
+        need = amt + PROUD_PUSH_M
+        cv = corners[tri].reshape(-1)
+        cn = np.repeat(need, 3)
+        cw = np.repeat(wis, 3)
+        cs = np.repeat(sgns, 3)
+        c = cs * nref[cv, cw]
+        ok = c > 0
+        cv, cn, c = cv[ok], cn[ok], c[ok]
+        dvec = -nref[cv] * (cn * c)[:, None]
+        o = np.lexsort((np.linalg.norm(dvec, axis=1), cv))
+        cv_s = cv[o]
+        last = np.r_[cv_s[1:] != cv_s[:-1], True]
+        pick = o[last]
+        disp = np.zeros((nu, 3))
+        disp[cv[pick]] = dvec[pick]
+        deg = np.maximum(np.asarray(adj.sum(axis=1)).ravel(), 1.0)[:, None]
+        for _ in range(CLEAR_SMOOTH):
+            disp = 0.5 * disp + 0.5 * (adj @ disp) / deg
+        body = (pos + disp[inv].reshape(K, 3, 3), nrm, uv, mat, side)
+    tri, amt, _, _, _, _, _ = _proud_rays(body[0], regions)
     if len(tri):
         raise SystemExit(f"덮개 위로 나온 차체가 {PROUD_ROUNDS}번 밀어도 남았다 ({len(tri)} 광선, 최대 {float(amt.max()):.4f} m)")
     return body
@@ -510,37 +517,52 @@ def _press_weight(pm):
 
 
 def _press_target(pts, vals):
-    """덮개 면의 깊이 (부호 공간) vals를 덮개 점 pts (모델 좌표)에서 선형 보간하고 PRESS_M 안쪽을 목표로 한다.
-    덮개 점 밖은 가장 가까운 덮개 점의 깊이를 쓴다 (다각형 가장자리 바깥 차체도 같은 높이로 이어진다)."""
+    """최종 덮개 삼각형의 꼭짓점 pts (모델 좌표)와 그 깊이 vals (부호 공간)에서 선형 보간하고 PRESS_M 안쪽을 목표로 한다.
+    덮개 삼각형이 덮지 않는 자리는 NaN이다 (목표 없음: 그 정점은 이웃 평균으로만 움직인다)."""
     lin = LinearNDInterpolator(pts, vals)
-    near = cKDTree(pts)
 
     def target(a, b):
         q = np.column_stack([a.ravel(), b.ravel()])
-        out = lin(q)
-        miss = np.isnan(out)
-        if miss.any():
-            _, idx = near.query(q[miss])
-            out[miss] = vals[idx]
-        return (out - PRESS_M).reshape(a.shape)
+        return (lin(q) - PRESS_M).reshape(a.shape)
     return target
 
 
 def _press_body(body, pname, sign, weight, target):
-    """차체 정점을 투영 축 방향으로 누른다. 부호 있는 깊이 d = sign * (축 좌표)가 목표보다 바깥이면 이동 비율만큼 목표 쪽으로 옮긴다.
-    안쪽 정점은 그대로 둔다. 자르지 않으므로 삼각형 수와 모양 (정점 수)은 그대로다. body: (위치, 법선, UV, 재질, 옆면)."""
-    pos, nrm, uv, mat, side = body
+    """차체 정점을 면 법선 방향 안쪽으로 누른다. 축 방향으로 모자란 깊이 gap (부호 공간 깊이 - 목표, 0 이상)에 |n·축|을 곱한 거리만큼
+    안쪽 법선 쪽으로 옮긴다. 축 방향으로 옮기면 축과 나란한 비스듬한 면에서 이동이 gap / |n·축|으로 커져 면이 접힌다.
+    덮개를 보지 않는 정점 (n·축 <= 0)은 옮기지 않는다. PRESS_ITERS회 되풀이하며 목표와 가중치를 그때마다 다시 잰다.
+    body: (위치, 법선, UV, 재질, 옆면). 삼각형 수와 정점 수는 그대로다."""
+    pos0, nrm, uv, mat, side = body
     ab, wi = PLANE[pname]
-    a = pos[:, :, ab[0]]
-    b = pos[:, :, ab[1]]
-    wgt = weight(a, b)
-    hit = wgt > 0
-    d = sign * pos[:, :, wi]
-    tgt = np.where(hit, target(a, b), d)
-    new_d = np.where(hit, d - wgt * np.maximum(0.0, d - tgt), d)
-    out = pos.copy()
-    out[:, :, wi] = sign * new_d
-    return out, nrm, uv, mat, side
+    K = len(pos0)
+    _, inv, adj = _unique_index(pos0)
+    nu = int(inv.max()) + 1
+    nref = _ref_normals(nrm, inv, nu)[inv].reshape(K, 3, 3)
+    pos = pos0.copy()
+    for _ in range(PRESS_ITERS):
+        a = pos[:, :, ab[0]]
+        b = pos[:, :, ab[1]]
+        wgt = weight(a, b)
+        hit = wgt > 0
+        d = sign * pos[:, :, wi]
+        tg = target(a, b)
+        tgt = np.where(hit & np.isfinite(tg), tg, d)
+        gap = np.maximum(0.0, d - tgt) * wgt
+        c = sign * nref[:, :, wi]
+        mv = np.where(c > 0, gap * c, 0.0)
+        pos = pos - nref * mv[..., None]
+    # 누른 이동을 이웃과 이어지게 편다: 누르지 않은 정점은 0에 고정, 눌린 정점은 이웃 평균을 PRESS_SMOOTH회 되풀이한다
+    cnt = np.maximum(np.bincount(inv, minlength=nu), 1)[:, None]
+    x = np.zeros((nu, 3))
+    np.add.at(x, inv, (pos - pos0).reshape(-1, 3))
+    x = x / cnt
+    wu = np.bincount(inv, weights=wgt.reshape(-1), minlength=nu)[:, None] / cnt
+    free = wu[:, 0] > 0
+    deg = np.maximum(np.asarray(adj.sum(axis=1)).ravel(), 1.0)[:, None]
+    for _ in range(PRESS_SMOOTH):
+        x = np.where(free[:, None], (adj @ x) / deg, x)
+    pos = pos0 + x[inv].reshape(K, 3, 3)
+    return pos, nrm, uv, mat, side
 
 
 def _fill_bad(s, P, bad):
@@ -621,7 +643,6 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side, mirror
     body_orig = (pos, nrm, uv, mat, side)
     regions = []
     press_polys = {}
-    press_src = {}
     deco = {}
     # 1) 모든 영역의 부드러운 깊이와 덮개 삼각형은 자르기 전 차체로 구한다
     recut = {}
@@ -684,7 +705,6 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side, mirror
                 s1[miss] = sign * qpt[miss, wi] + OFFSET_M[vname]
                 p3 = _to_xyz(pname, ca, cb, sign * s1)
                 dist, qpt, _ = closest_on_mesh(p3, pos)
-            press_src.setdefault((vname, sign), []).append((np.stack([ca, cb], axis=1), s1))
             bad_t = (dist[tg] > DIST_LIM_M).any(axis=1)
             discarded = int(bad_t.sum())
             tg = tg[~bad_t]
@@ -752,12 +772,15 @@ def project_decals(decals, views, shapes, uv_of, pos, nrm, uv, mat, side, mirror
     covered = _covered(body, views, pms, order)
     for vname in order:
         view = views[vname]
+        ab, wi = PLANE[view["plane"]]
         for sign, _ in view["sides"]:
-            src = press_src.get((vname, sign))
-            if not src:
+            # 목표는 이 뷰·부호의 최종 덮개 삼각형 꼭짓점에서 얻는다 (상대 자리의 잘못된 깊이가 섞이지 않는다)
+            dec = [r["deco"] for r in regions if r["key"].split("/")[0] == vname and r["sign"] == sign]
+            if not dec:
                 continue
-            pts = np.concatenate([q for q, _ in src])
-            vals = np.concatenate([s for _, s in src])
+            D = np.concatenate(dec)
+            pts = D[:, :, list(ab)].reshape(-1, 2)
+            vals = sign * D[:, :, wi].reshape(-1)
             body = _press_body(body, view["plane"], sign, _press_weight(pms[vname]), _press_target(pts, vals))
     body = _clear_proud(body, regions)   # 덮개 위로 나온 차체를 0이 될 때까지 안쪽으로 민다
     deco_out = {m: tuple(np.concatenate([part[i] for part in parts]) for i in range(3)) for m, parts in deco.items()}

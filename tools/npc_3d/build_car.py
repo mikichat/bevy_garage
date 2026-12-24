@@ -407,7 +407,15 @@ def grid_normals(grid, center):
     sign = np.sign(np.einsum("ijk,ijk->ij", acc, grid - np.asarray(center)))
     sign[sign == 0] = 1.0
     acc = acc * sign[..., None]
-    return acc / np.maximum(np.linalg.norm(acc, axis=-1, keepdims=True), 1e-12)
+    n = acc / np.maximum(np.linalg.norm(acc, axis=-1, keepdims=True), 1e-12)
+    # 바닥 옆 모서리 정점(j=0, j=LOOP-2) 법선은 옆면 방향 수평으로 둔다.
+    # 옆면과 바닥면을 평균한 사선 법선은 아래로 뾰족한 어두운 삼각 톱니를 만든다 (승합차 밑단).
+    for j in (0, LOOP - 2):
+        vx = n[:, j, 0].copy(); vz = n[:, j, 2].copy()
+        ln = np.maximum(np.hypot(vx, vz), 1e-12)
+        n[:, j, 0] = vx / ln; n[:, j, 1] = 0.0; n[:, j, 2] = vz / ln
+    n[:, -1] = n[:, 0]
+    return n
 
 
 def sample_channels(img, rows, cols):
@@ -744,6 +752,10 @@ def build_car(args, report):
     # 지붕 윤곽: 중앙값 필터로 튀는 정점을 없앤 뒤 완만하게 한다 (뒤 모서리의 뾰족한 조각 원인)
     tops = np.clip(ndi.gaussian_filter1d(ndi.median_filter(np.interp(zs, zc, top_m), size=7, mode="nearest"), 2.0, mode="nearest"), SILL + 0.3, H)
     bots = np.clip(np.interp(zs, zc, bot_m), SILL * 0.6, SILL + 0.1)
+    if kind in ("bus", "van"):
+        # 바퀴 그림자·바퀴 열 보간으로 꺼진 밑선을 편다 (버스 문 아래·앞바퀴 뒤 물결, 승합차 밑단 노치)
+        bots = np.maximum(bots, SILL * 0.95)
+        bots = ndi.gaussian_filter1d(bots, 1.2, mode="nearest")
     e_rear = np.clip((-zs - (L / 2 - 0.35)) / 0.35, 0, 1)      # 뒤 끝 아래 모서리를 올려 상자 바닥을 둥글린다 (뒤쪽만)
     bots = bots + 0.10 * e_rear ** 2
 
@@ -874,7 +886,10 @@ def build_car(args, report):
     tri_pos = all_v[tri_view]
     tri_nrm = all_n[tri_view]
     tri_uvv = all_uv[tri_view]
-    side_t = np.abs(tri_nrm.mean(axis=1)[:, 0]) > 0.5
+    # 옆면 판정은 면 법선으로 한다 (바닥면 삼각형은 yz 투영 면적이 0이라 아치 자르기에서 빼야 한다)
+    fn0 = np.cross(tri_pos[:, 1] - tri_pos[:, 0], tri_pos[:, 2] - tri_pos[:, 0])
+    fn0 = fn0 / np.maximum(np.linalg.norm(fn0, axis=1, keepdims=True), 1e-12)
+    side_t = np.abs(fn0[:, 0]) > 0.5
     # 측면 아치: 아치 원 (32각형)으로 자른다. 삼각형 단위 톱니를 없앤다
     tri_pos, tri_nrm, tri_uvv, tri_mat, side_t = carve_arches(
         tri_pos, tri_nrm, tri_uvv, tri_mat, side_t, [(zc, yc, r) for zc, yc, r in arch], ARCH_SCALE, M=32)
