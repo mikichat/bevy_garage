@@ -185,6 +185,8 @@
 
 ## 12차: 남은 흠 고치기 (6명: Claude 3, MCode 3, 2026-12-24)
 
+차 작업은 2026-12-24 22:30쯤 사용자 요청으로 멈췄다. P2P와 설치 파일을 끝낸 뒤 다시 한다. 뒤 기둥은 npc-3d(ca5a0e6), 도색은 car-paint(15fa51d)에 검증 전 코드가 있다. 유리·번쩍임·범퍼는 커밋한 것이 없다. 작업 지시는 `target/detail/r4/`에 있다.
+
 - [ ] 세단·해치백 뒤 기둥 접힘, 세단 뒤 유리 흰 점 (npc-3d, Haiku)
 - [ ] 유리 가장자리 흰 조각, 지붕 가장자리 검은 점선, 유리 뿔 (car-mirrors, MCode)
 - [ ] SUV 옆 유리 번쩍임, 사이드미러 밑 찌그러짐 (car-wheels, MCode)
@@ -198,8 +200,8 @@
 
 - [x] 크레이트 뼈대와 함수 모양 (`p2p`, `app`, `server/src/local.rs`, `NetCommand`, `NetStatus`)
 - [ ] P2P 통로: 방 코드, 암호화 연결, 패킷 나르기 (mp-server, Haiku)
-- [ ] 실행 중 접속·끊기, 게임 안 내장 서버 (remote-anim, MCode)
-- [ ] 시작 메뉴, 방 화면, 한글 입력 (race-car, MCode)
+- [ ] 실행 중 접속·끊기, 게임 안 내장 서버 (remote-anim, Haiku가 이어받음)
+- [ ] 시작 메뉴, 방 화면, 한글 입력 (race-car, Haiku가 이어받음)
 - [ ] Inno Setup 설치 파일, 아이콘, 배포 빌드 스크립트
 - [ ] 병합, 보안 검토, 한 PC에서 두 게임을 공개 중계로 잇는 시험
 - [ ] 설치·실행·제거 시험 (60fps, deskcrew)
