@@ -16,6 +16,14 @@ Wasm demo <https://alexi.chepura.space/bevy-garage>
 - sound <https://github.com/harudagondi/bevy_fundsp> & <https://github.com/SamiPerttu/fundsp>
 - virtual joystick <https://github.com/SergioRibera/virtual_joystick>
 
+## Install (Windows)
+
+Run `BevyGarage-Setup-<version>.exe`. It installs for the current user only, so no administrator rights are needed. The default folder is `%LOCALAPPDATA%\Programs\BevyGarage`, and the installer adds a Start menu shortcut and an optional desktop shortcut. Close the game before installing or uninstalling.
+
+Uninstall from Windows Settings. The uninstaller also deletes `%LOCALAPPDATA%\BevyGarage`, which holds the nickname and logs.
+
+To build the installer yourself, run `installer/build.sh`. It needs Inno Setup 6 and the Visual Studio C++ build tools, and writes `target/dist/BevyGarage-Setup-<version>.exe`.
+
 ## Run
 
 ```sh

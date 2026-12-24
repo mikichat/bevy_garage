@@ -1,0 +1,92 @@
+; Bevy Garage 윈도우 설치 파일 정의 (사용자별 설치, 64비트 전용, 한국어 화면, 제거 시 사용자 데이터 삭제)
+; Build with installer\build.sh, which stages files into target\dist\BevyGarage first.
+
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+#define AppName "Bevy Garage"
+#define AppExe "BevyGarage.exe"
+#define StageDir "..\target\dist\BevyGarage"
+
+[Setup]
+; Fixed GUID: an installed copy with the same AppId is upgraded in place.
+AppId={{7636297A-9AD6-4992-A531-9F3610C6037B}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher={#AppName}
+VersionInfoVersion={#AppVersion}
+DefaultDirName={localappdata}\Programs\BevyGarage
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir=..\target\dist
+OutputBaseFilename=BevyGarage-Setup-{#AppVersion}
+SetupIconFile=icon.ico
+UninstallDisplayIcon={app}\{#AppExe}
+UninstallDisplayName={#AppName}
+Compression=lzma2/max
+SolidCompression=yes
+
+[Languages]
+Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
+
+[CustomMessages]
+korean.GameRunning=Bevy Garage가 실행 중이다. 게임을 닫은 뒤 설치를 다시 실행하라.
+korean.GameRunningUninstall=Bevy Garage가 실행 중이다. 게임을 닫은 뒤 제거를 다시 실행하라.
+
+[Tasks]
+Name: "desktopicon"; Description: "바탕 화면에 바로가기 만들기"; GroupDescription: "추가 아이콘"; Flags: unchecked
+
+[Files]
+Source: "{#StageDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\CREDITS.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\FONTS-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\THIRD_PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; Remove assets from an older version so that no stale files remain after an upgrade.
+Type: filesandordirs; Name: "{app}\assets"
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall
+
+[UninstallDelete]
+; Nickname and logs live in the user's local app data folder.
+Type: filesandordirs; Name: "{localappdata}\BevyGarage"
+
+[Code]
+// True when BevyGarage.exe is running for any user (tasklist finds the image name).
+// The System32 copies are used, so a PATH that holds another find.exe does not matter.
+function GameIsRunning(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{cmd}'),
+    ExpandConstant('/c {sys}\tasklist.exe /FI "IMAGENAME eq {#AppExe}" /NH | {sys}\find.exe /I "{#AppExe}" >nul'),
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := not GameIsRunning();
+  // Silent installs get only the exit code, so no dialog blocks them.
+  if (not Result) and (not WizardSilent()) then
+    MsgBox(ExpandConstant('{cm:GameRunning}'), mbError, MB_OK);
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := not GameIsRunning();
+  if (not Result) and (not UninstallSilent()) then
+    MsgBox(ExpandConstant('{cm:GameRunningUninstall}'), mbError, MB_OK);
+end;
