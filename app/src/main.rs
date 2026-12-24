@@ -7,6 +7,7 @@ mod game_log;
 mod menu;
 #[cfg(debug_assertions)]
 mod shot;
+mod update;
 
 use bevy::{log::LogPlugin, prelude::*, window::WindowResolution};
 use bevy_garage::{fps_limit::FpsLimitPlugin, open_world_app};
@@ -48,6 +49,7 @@ fn main() -> AppExit {
         CarCameraPlugin,
         NetClientPlugin { connect: None },
         menu::MenuPlugin,
+        update::UpdatePlugin,
     ));
     #[cfg(debug_assertions)]
     app.add_plugins((shot::ShotPlugin, autoplay::AutoplayPlugin));
