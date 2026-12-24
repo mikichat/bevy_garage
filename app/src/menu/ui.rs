@@ -8,7 +8,7 @@ use crate::files;
 use bevy::{
     clipboard::Clipboard,
     ecs::hierarchy::ChildSpawnerCommands,
-    input_focus::AutoFocus,
+    input_focus::{tab_navigation::TabIndex, AutoFocus},
     log::{info, warn},
     prelude::*,
     text::{EditableText, FontSource, TextCursorStyle, TextEdit},
@@ -392,6 +392,8 @@ fn field<M: Component>(
         BorderColor::all(BORDER),
         BackgroundColor(FIELD),
         TextInput,
+        // Without this, a click on the field clears the keyboard focus instead of taking it.
+        TabIndex(0),
         EditableText {
             max_characters,
             ..EditableText::new(value)

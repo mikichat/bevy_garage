@@ -246,6 +246,35 @@ mod tests {
         );
     }
 
+    /// Clicks the text field, then types. A click on an entity that cannot take focus clears
+    /// the focus, and the typed keys are lost.
+    #[test]
+    fn clicked_fields_take_keyboard_focus() {
+        use bevy::input_focus::{pointer_focus::PointerFocusPlugin, InputFocus, InputFocusPlugin};
+
+        for screen in [Screen::Start, Screen::Join] {
+            let mut app = menu_app(screen, Role::Solo);
+            app.add_plugins((InputFocusPlugin, PointerFocusPlugin));
+            app.world_mut()
+                .spawn((Window::default(), bevy::window::PrimaryWindow));
+            app.update();
+            let mut query = app
+                .world_mut()
+                .query_filtered::<Entity, With<bevy::ui_widgets::TextInput>>();
+            let fields: Vec<Entity> = query.iter(app.world()).collect();
+            assert!(!fields.is_empty(), "{screen:?} shows no text field");
+            for field in fields {
+                press(&mut app, field);
+                app.update();
+                assert_eq!(
+                    app.world().resource::<InputFocus>().get(),
+                    Some(field),
+                    "{screen:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn room_buttons_stay_while_status_and_players_change() {
         assert_buttons_stable(Screen::Room, Role::Host);
