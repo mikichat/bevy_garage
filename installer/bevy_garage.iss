@@ -19,6 +19,9 @@ VersionInfoVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\BevyGarage
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
+; An upgrade reuses the previous install folder and desktop shortcut choice by default.
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -59,12 +62,18 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app
 
 [Run]
 Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; A silent install started with /RELAUNCH=1 opens the game again once it has finished.
+Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: ShouldRelaunchAfterInstall
 
 [UninstallDelete]
 ; Nickname and logs live in the user's local app data folder.
 Type: filesandordirs; Name: "{localappdata}\BevyGarage"
 
 [Code]
+// Milliseconds since boot, for the bounded wait in InitializeSetup.
+function GetTickCountMs(): Cardinal;
+  external 'GetTickCount@kernel32.dll stdcall';
+
 // True when BevyGarage.exe is running for any user (tasklist finds the image name).
 // The System32 copies are used, so a PATH that holds another find.exe does not matter.
 function GameIsRunning(): Boolean;
@@ -76,9 +85,39 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
-function InitializeSetup(): Boolean;
+// True when the update button started Setup with /RELAUNCH=1.
+function RelaunchRequested(): Boolean;
 begin
-  Result := not GameIsRunning();
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+// A silent install with /RELAUNCH=1 starts the game once the install is complete.
+function ShouldRelaunchAfterInstall(): Boolean;
+begin
+  Result := WizardSilent() and RelaunchRequested();
+end;
+
+function InitializeSetup(): Boolean;
+var
+  StartedAt: Cardinal;
+  StillRunning: Boolean;
+begin
+  StillRunning := GameIsRunning();
+  // With /RELAUNCH=1, wait up to 20 seconds for the old game to exit (every 0.5 s).
+  if RelaunchRequested() and StillRunning then
+  begin
+    StartedAt := GetTickCountMs();
+    while (GetTickCountMs() - StartedAt) < 20000 do
+    begin
+      Sleep(500);
+      if (GetTickCountMs() - StartedAt) >= 20000 then
+        Break;
+      StillRunning := GameIsRunning();
+      if not StillRunning then
+        Break;
+    end;
+  end;
+  Result := not StillRunning;
   // Silent installs get only the exit code, so no dialog blocks them.
   if (not Result) and (not WizardSilent()) then
     MsgBox(ExpandConstant('{cm:GameRunning}'), mbError, MB_OK);

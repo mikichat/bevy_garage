@@ -72,7 +72,8 @@ Write-Output $p.Id
 
 
 wait_game_alive() {
-    VERIFY_PID="$GAME_PID" VERIFY_GAME_EXE="$GAME_EXE_WIN" VERIFY_SECONDS=20 \
+    local seconds="${1:-20}"
+    VERIFY_PID="$GAME_PID" VERIFY_GAME_EXE="$GAME_EXE_WIN" VERIFY_SECONDS="$seconds" \
         powershell.exe -NoProfile -NonInteractive -Command '
 $end = [DateTime]::UtcNow.AddSeconds([int]$env:VERIFY_SECONDS)
 while ([DateTime]::UtcNow -lt $end) {
@@ -101,6 +102,31 @@ for ($i = 0; $i -lt 50; $i++) {
 }
 exit 1
 '
+}
+
+
+wait_for_new_game() {
+    local old_pid="$1"
+    local found=""
+    local i
+    for ((i = 0; i < 40; i++)); do
+        found="$(
+            VERIFY_OLD_PID="$old_pid" VERIFY_GAME_EXE="$GAME_EXE_WIN" \
+                powershell.exe -NoProfile -NonInteractive -Command '
+$p = Get-Process -Name BevyGarage -ErrorAction SilentlyContinue | Where-Object {
+    if ($_.Id -eq [int]$env:VERIFY_OLD_PID) { return $false }
+    try { return ($_.Path -ieq $env:VERIFY_GAME_EXE) } catch { return $false }
+} | Select-Object -First 1
+if ($p) { Write-Output $p.Id }
+' | tr -d '\r' | tail -n 1
+        )"
+        if [[ "$found" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$found"
+            return 0
+        fi
+        sleep 0.25
+    done
+    return 1
 }
 
 
@@ -215,7 +241,7 @@ main() {
     local install_dir_win
     install_dir_win="$(cygpath -w "$INSTALL_DIR")"
 
-    log "== 1/5 무인 설치: $install_dir_win"
+    log "== 1/6 무인 설치: $install_dir_win"
     local rc=0
     "$installer_path" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$install_dir_win" || rc=$?
     if (( rc != 0 )); then
@@ -223,10 +249,10 @@ main() {
     fi
     [[ -f "$INSTALL_DIR/BevyGarage.exe" ]] || die "설치 뒤 BevyGarage.exe가 없다: $INSTALL_DIR"
 
-    log "== 2/5 설치 파일 목록 비교"
+    log "== 2/6 설치 파일 목록 비교"
     compare_installed_files
 
-    log "== 3/5 게임 실행 (BEVY_GARAGE_FPS=60, 20초)"
+    log "== 3/6 게임 실행 (BEVY_GARAGE_FPS=60, 20초)"
     GAME_EXE_WIN="$(cygpath -w "$INSTALL_DIR/BevyGarage.exe")"
     start_game
     log "게임 시작: PID $GAME_PID"
@@ -243,7 +269,61 @@ main() {
     GAME_PID=""
     log "게임 프로세스를 종료했다: PID $stopped_pid"
 
-    log "== 4/5 무인 제거"
+    log "== 4/6 업데이트: 게임이 곧 꺼지면 기다렸다가 설치하고 다시 켠다"
+    printf 'verify-nickname\n' > "$USER_DATA_DIR/nickname.txt"
+    cp "$USER_DATA_DIR/nickname.txt" "$WORK_DIR/nickname-before.txt"
+
+    start_game
+    local old_pid="$GAME_PID"
+    log "업데이트 전 게임 시작: PID $old_pid"
+
+    (
+        sleep 4
+        stop_game
+    ) &
+    local stopper_pid=$!
+
+    local update_start=$SECONDS
+    rc=0
+    "$installer_path" /SILENT /NORESTART /RELAUNCH=1 || rc=$?
+    local update_elapsed=$((SECONDS - update_start))
+    if ! wait "$stopper_pid"; then
+        die "업데이트 전 게임 프로세스를 종료하지 못했다 (PID $old_pid)"
+    fi
+    if (( rc != 0 )); then
+        die "업데이트 설치가 실패했다 (exit $rc)"
+    fi
+    if (( update_elapsed < 3 )); then
+        die "설치 프로그램이 게임이 꺼지기를 기다리지 않았다 (${update_elapsed}초)"
+    fi
+    log "게임이 꺼진 뒤 업데이트 설치가 끝났다: ${update_elapsed}초"
+
+    GAME_PID=""
+    compare_installed_files
+
+    local relaunched_pid
+    if ! relaunched_pid="$(wait_for_new_game "$old_pid")"; then
+        die "업데이트 뒤 게임이 다시 켜지지 않았다"
+    fi
+    GAME_PID="$relaunched_pid"
+    log "업데이트 뒤 게임을 다시 켰다: PID $GAME_PID"
+    if ! wait_game_alive 3; then
+        die "다시 켠 게임이 3초 동안 살아 있지 않았다 (PID $GAME_PID)"
+    fi
+    if ! cmp -s "$WORK_DIR/nickname-before.txt" "$USER_DATA_DIR/nickname.txt"; then
+        die "업데이트가 닉네임 파일을 지우거나 바꿨다: $USER_DATA_DIR/nickname.txt"
+    fi
+    log "닉네임 파일이 업데이트 뒤에도 그대로다: $USER_DATA_DIR/nickname.txt"
+    check_game_log
+
+    stopped_pid="$GAME_PID"
+    if ! stop_game; then
+        die "다시 켠 게임 프로세스를 종료하지 못했다 (PID $GAME_PID)"
+    fi
+    GAME_PID=""
+    log "다시 켠 게임 프로세스를 종료했다: PID $stopped_pid"
+
+    log "== 5/6 무인 제거"
     local uninstaller="$INSTALL_DIR/unins000.exe"
     [[ -f "$uninstaller" ]] || die "제거 프로그램이 없다: $uninstaller"
     rc=0
@@ -261,7 +341,7 @@ main() {
         sleep 1
     done
 
-    log "== 5/5 남은 파일과 레지스트리 확인"
+    log "== 6/6 남은 파일과 레지스트리 확인"
     if [[ -e "$INSTALL_DIR" ]]; then
         find "$INSTALL_DIR" -maxdepth 3 -print >&2 || true
         die "설치 폴더가 남았다: $INSTALL_DIR"
@@ -273,7 +353,7 @@ main() {
         die "사용자 데이터 폴더가 남았다: $USER_DATA_DIR"
     fi
 
-    log "검증 성공: 설치, 20초 실행, game.log, 무인 제거가 모두 통과했다 (${SECONDS}초)"
+    log "검증 성공: 설치, 20초 실행, game.log, 업데이트 뒤 다시 켜기, 무인 제거가 모두 통과했다 (${SECONDS}초)"
 }
 
 
