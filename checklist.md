@@ -199,7 +199,7 @@
 ## 13차: 윈도우 설치 파일과 P2P 방 (2026-12-24)
 
 - [x] 크레이트 뼈대와 함수 모양 (`p2p`, `app`, `server/src/local.rs`, `NetCommand`, `NetStatus`)
-- [ ] P2P 통로: 방 코드, 암호화 연결, 패킷 나르기 (mp-server, Haiku)
+- [x] P2P 통로: 방 코드, 암호화 연결, 패킷 나르기 (0acff6b 병합). 한 PC에서 공개 중계 시험 통과, 두 PC 사이는 확인하지 못함
 - [ ] 실행 중 접속·끊기, 게임 안 내장 서버 (remote-anim, Haiku가 이어받음)
 - [ ] 시작 메뉴, 방 화면, 한글 입력 (race-car, Haiku가 이어받음)
 - [ ] Inno Setup 설치 파일, 아이콘, 배포 빌드 스크립트
