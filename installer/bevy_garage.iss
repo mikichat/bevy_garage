@@ -66,25 +66,27 @@ Type: filesandordirs; Name: "{localappdata}\BevyGarage"
 
 [Code]
 // True when BevyGarage.exe is running for any user (tasklist finds the image name).
+// The System32 copies are used, so a PATH that holds another find.exe does not matter.
 function GameIsRunning(): Boolean;
 var
   ResultCode: Integer;
 begin
   Result := Exec(ExpandConstant('{cmd}'),
-    '/c tasklist /FI "IMAGENAME eq {#AppExe}" /NH | find /I "{#AppExe}" >nul',
+    ExpandConstant('/c {sys}\tasklist.exe /FI "IMAGENAME eq {#AppExe}" /NH | {sys}\find.exe /I "{#AppExe}" >nul'),
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
 function InitializeSetup(): Boolean;
 begin
   Result := not GameIsRunning();
-  if not Result then
+  // Silent installs get only the exit code, so no dialog blocks them.
+  if (not Result) and (not WizardSilent()) then
     MsgBox(ExpandConstant('{cm:GameRunning}'), mbError, MB_OK);
 end;
 
 function InitializeUninstall(): Boolean;
 begin
   Result := not GameIsRunning();
-  if not Result then
+  if (not Result) and (not UninstallSilent()) then
     MsgBox(ExpandConstant('{cm:GameRunningUninstall}'), mbError, MB_OK);
 end;
