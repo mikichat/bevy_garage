@@ -389,6 +389,26 @@ def build_rings(zs, tops, bots, wfun, L, wfun_r=None, clamps=()):
     return rings
 
 
+# 뒤 기둥 접힘 (sedan·hatchback): 기둥 구간의 단면 폭을 z 방향으로 편다. 허리 턱 높이가 지붕 높이를 따라 움직여
+# 폭이 기둥을 따라 튀므로 (바깥으로 불룩한 단면) 접힌 줄이 생긴다. 높이는 그대로 둔다.
+PILLAR_KINDS = ("sedan", "hatchback")
+PILLAR_Z_M = (-1.9, -0.4)    # 평활 구간 (차 중심 기준 z, m)
+PILLAR_RAMP_M = 0.25         # 구간 밖 이 거리에서 평활 강도를 0으로 줄인다 (m)
+PILLAR_SIGMA = 3.0           # 평활 표준편차 (단면 칸 수)
+
+
+def smooth_pillar_widths(rings, zs, kind):
+    if kind not in PILLAR_KINDS:
+        return rings
+    zs = np.asarray(zs, float)
+    lo, hi = PILLAR_Z_M
+    w = np.clip(np.minimum((zs - (lo - PILLAR_RAMP_M)) / PILLAR_RAMP_M, ((hi + PILLAR_RAMP_M) - zs) / PILLAR_RAMP_M), 0.0, 1.0)
+    S = ndi.gaussian_filter1d(rings[:, :, 0], PILLAR_SIGMA, axis=0, mode="nearest")
+    out = rings.copy()
+    out[:, :, 0] = w[:, None] * S + (1 - w[:, None]) * rings[:, :, 0]
+    return out
+
+
 def grid_with_seam(rings):
     return np.concatenate([rings, rings[:, :1, :]], axis=1)
 
@@ -764,6 +784,7 @@ def build_car(args, report):
     clamps = [(z_ax, wheel_outer, cfg["radius"]) for z_ax in [cfg["front_z"]] + list(cfg["rear_zs"])]
     rings = build_rings(zs, tops, bots, wfun, L, wfun_r, clamps)
     rings = ndi.median_filter(rings, size=(5, 1, 1), mode="nearest")   # 단면 사이 한 칸짜리 튐 제거 (정점 방향)
+    rings = smooth_pillar_widths(rings, zs, kind)   # 뒤 기둥 접힘: 기둥 구간 폭을 z 방향으로 편다
     grid = grid_with_seam(rings)
     center = np.array([0.0, 0.6, 0.0])
     # 정점 검사: 이웃 단면 사이 이동량이 튀는 곳을 report에 남긴다
