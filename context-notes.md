@@ -228,3 +228,8 @@
 - 방 코드는 60비트 난수다. Argon2id로 늘려 방장의 iroh 키와 입장 토큰을 만든다. 참가자가 같은 계산으로 방장을 바로 찾으므로 방 목록 서버가 필요 없다.
 - 이 저장소에서 `gh`는 기본으로 원본 저장소(alexichepura/bevy_garage)를 가리킨다. 릴리스 명령에는 반드시 `-R mikichat/bevy_garage`를 붙인다.
 - iroh의 필수 의존성 가운데 webpki-roots(CDLA-Permissive-2.0)와 icu 계열(Unicode-3.0)이 있다. 재배포를 허용하는 라이선스라 쓰기로 했고 설치 파일에 고지문을 넣는다. iroh 1.7의 주소 공개는 기본이 `AddrFilter::relay_only`라 n0 DNS에는 중계 주소만 올라가고 IP 주소는 올라가지 않는다. 중계 서버 자신은 접속한 IP를 본다.
+
+## 첫 공개판의 알려진 보안 한계 (2026-12-25)
+
+renet 2.0.1은 `slice_index >= num_slices`인 조각 패킷에 패닉한다(`src/packet.rs`, `src/channel/slice_constructor.rs`). 방 코드 인증을 통과한 참가자만 보낼 수 있고, 결과는 서버 스레드가 멈춰 방이 닫히는 것이다. 방장 게임 프로세스는 살아 있고 메모리 침범은 없다. 반대로 조작된 방장은 참가자 게임을 끝낼 수 있다고 본다(시험하지 않음).
+친구에게만 코드를 주는 방이라 첫 판은 이대로 내고 공개 글에 적는다. 고치려면 renet을 저장소에 넣고 `[patch.crates-io]`로 조각 번호를 검사해야 한다.
