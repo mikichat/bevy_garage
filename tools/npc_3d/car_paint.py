@@ -51,6 +51,8 @@ LAMP_SAT = 0.50              # 방향지시등 등: 채도 0.5 초과 밝은 작
 LAMP_MIN_AREA = 0.0001       # 등 최소 넓이 (m², 1 cm²)
 RULE_KINDS = ("sedan", "hatchback", "suv")   # 부품 규칙을 쓰는 차종 (앞·옆 사진 영역만. 뒤는 고치기 전 상태)
 REAR_ZONE_M = 0.70           # 뒤 끝에서 이 거리 안 (뒤 사진 영역)은 고치기 전 상태 그대로 둔다
+REAR_FEATHER_M = 0.06        # 뒤 구역 경계를 섞는 반폭 (m). 경계 앞뒤로 이만큼 밝기를 잇는다 (hatchback_pillar_r.png 대각선 단차)
+REAR_MATCH_M = 0.05          # 뒤 구역 밝기를 앞 바탕에 맞출 때 경계 앞·뒤 띠 폭 (m)
 MIRROR_PAD_M = 0.05          # 사이드미러 다각형 둘레를 이만큼 넓힌 구역은 부품 규칙을 끄고 주변 도색으로 채운다
 MIRROR_DISC_M = 0.25         # 앞 기둥 밑 모서리를 중심으로 이 반지름 안 (창·등 제외)도 주변 도색으로 채운다
 FILL_BOX_M = {   # 차종별 주변 도색 채움 범위 목록 (z0, z1, y0, y1) m: 창·등 제외, 부품·선 보존 규칙을 끈다
@@ -69,7 +71,9 @@ PAINT_FRONT_M = 0.10         # 흠 채움 범위: 앞 기둥 밑 모서리의 z�
 PAINT_DARK_PATCH_M = {       # 차종별 (z0, z1, y0, y1) m 범위 안의 어두운 덩어리 (커서 흠 규칙에 안 걸리는 기둥·미러 밑 짙은 조각)는 바탕색으로 채운다
     "truck": [(3.12, 3.42, 2.12, 2.28),   # 앞 유리 기둥 위쪽 검은 조각
               (3.30, 3.60, 1.34, 1.68),   # 미러 밑 검은 덩어리
-              (3.60, 3.80, 0.50, 0.85)],  # 앞 범퍼 안개등 둘레의 유령 윤곽 (안개등은 앞면 덮개로 따로 그린다)
+              (3.60, 3.80, 0.50, 0.85),   # 앞 범퍼 안개등 둘레의 유령 윤곽 (안개등은 앞면 덮개로 따로 그린다)
+              (-3.47, -3.20, 0.82, 0.92)],  # 적재함 뒤 아래 검은 부스러기 (truck_box_r.png 적재함 뒤 아래 (505~560, 375~395) 자리, 3D y 0.84~0.90). 주황 표시등 (y 1.05~1.11)과 빨간 반사판은 밖이라 남는다
+    "van": [(1.76, 1.90, 1.20, 1.36)],   # 헤드라이트 둘레 짧은 검은 긁힘 (van_fender_r.png 헤드라이트 위 대각 조각, 3D z 1.78~1.87 y 1.23~1.32). z 1.42 세로 선은 문 틈선이라 남긴다
 }
 PAINT_KEEP_BLOB_M = {        # 차종별 (z0, z1, y0, y1) m 범위: 흠 규칙을 적용하지 않는다 (진짜 부품인 보닛 워셔 노즐)
     "truck": [(3.50, 3.80, 1.30, 1.90)],
@@ -77,7 +81,24 @@ PAINT_KEEP_BLOB_M = {        # 차종별 (z0, z1, y0, y1) m 범위: 흠 규칙�
 PAINT_LINE_M = {             # 차종별 옆면 세로 선 (z 중심, 폭, y0, y1) m: 명암 띠가 바뀌던 자리 (운전실과 짐칸 사이 틈)
     "truck": [(1.83, 0.0275, 0.15, 2.65)],   # y 2.65 위는 지붕 곡면이라 선을 끝낸다
 }
+PAINT_GRAY_PATCH_M = {       # 차종별 (z0, z1, y0, y1) m 범위 안의 회색 긁힘 (흠 규칙 PAINT_BLOB_LUM 0.72보다 밝은 0.82 아래)을 바탕색으로 채운다
+    "truck": [(3.20, 3.40, 1.84, 2.18)],   # 앞 기둥 회색 긁힘 (truck_bumper_r.png 앞 기둥 위, 3D 자리 z 3.24~3.39, y 1.86~2.16). 유리는 창 구역 (skip)이라 건드리지 않는다
+}
+PAINT_GRAY_LUM = 0.82        # PAINT_GRAY_PATCH_M에서 채울 밝기 상한
 PAINT_LINE_DARK = 0.45       # 옆면 세로 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다). 문 틈선 LINE_DARK보다 조금 진하다
+SILL_KINDS = ("sedan", "hatchback")   # 맨 아래 가장자리 토막을 지우고 한 줄로 긋는 차종
+SILL_BAND_M = 0.04           # 앞·뒤 아치 사이 문 아래 바닥 (sill, sedan y 0.218 m)에서 이 높이 (m) 안은 부품 검출에서 뺀다 (회색 토막: sedan_sill_r.png 아랫변, 사진 바닥 그림자가 부품으로 남은 것)
+SILL_LINE_M = 0.012          # 앞·뒤 아치 사이 바닥에서 이 높이 (m)에 맨 아래 한 줄을 긋는다
+SILL_LINE_W_M = 0.008        # 한 줄의 반폭 (m). 맨 아래 한 줄과 몰딩 한 줄에 같이 쓴다
+MOLD_KINDS = ("suv",)        # 문 아래 몰딩을 한 줄로 잇는 차종
+MOLD_Y_M = 0.47              # SUV 문 아래 몰딩 높이 (m). 사진 suv_side.png 문 아래 크롬 띠 (x 490~865, y 490 px), 아틀라스 이음선 조각 y 0.46~0.47
+MOLD_BAND_M = 0.03           # 몰딩 조각을 지울 띠 반폭 (m)
+ARCH_RIM_OFF_KINDS = ("suv",)   # 바퀴 아치 테두리 원색 선을 끈다: suv_fender_r.png 아치 위 회색 톱니선 (사진 아치 몰딩 자투리)
+ARCH_OUT_M = 0.07            # ARCH_RIM_OFF_KINDS: 아치 바깥 이 거리 (m)까지 이음선을 긋지 않는다 (아치 몰딩의 밝은 띠에서 생긴 회색 선)
+ARCH_TOP_BOX_M = {           # 차종별 [(z0, z1, y0, y1), ...] m: 바퀴 아치 위 곡선 이음선 (사진 아치 위 몰딩 자투리, suv_fender_r.png의 톱니 선)을 긋지 않는 구역. 검은 아치 테두리 (넓은 부품)는 남긴다
+    "suv": [(1.05, 1.90, 0.78, 1.00),    # 앞 바퀴 위 (이음선 곡선 z 1.1~1.8, y 0.81~0.96; 문 틈선 z≈0.85 밖)
+            (-1.95, -1.25, 0.78, 1.00)], # 뒤 바퀴 위 (이음선 곡선 z -1.9~-1.3, y 0.89~0.95)
+}
 LINE_DARK = 0.38              # 선 진하기 (바탕 밝기에서 이만큼 곱해 뺀다)
 HOUGH_THRESH = 28             # Hough 투표 임계값
 HOUGH_MIN_LEN = 36            # Hough 최소 직선 길이 (px)
@@ -262,7 +283,7 @@ def seam_alpha(region, pr, pc, suppress=None, zy=None):
         cv2.polylines(canvas, [pts], False, 255, thickness=3, lineType=cv2.LINE_AA)
     return cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
 
-def _part_mask(region, area, pr, pc, excl=None, zy=None):
+def _part_mask(region, area, pr, pc, excl=None, zy=None, excl_small=None):
     """사진 색 영역에서 부품을 찾는다. 도색보다 뚜렷하게 어둡거나 (Y < PART_LUM) 채도가 높은 (S > PART_SAT) 덩어리 가운데
     넓이 PART_MIN_AREA 이상인 것, 또는 길이 20 cm 이상의 거의 곧은 가는 선이다. excl은 찾지 않을 구역 (바퀴 둘레).
     area는 텍셀 넓이 (m²), pr·pc는 행·열 한 칸의 길이 (m)."""
@@ -291,6 +312,8 @@ def _part_mask(region, area, pr, pc, excl=None, zy=None):
     for l in np.nonzero(small)[0]:
         idx = order[starts[l]:starts[l + 1]]
         r, c = np.divmod(idx, w)
+        if excl_small is not None and excl_small[r, c].any():
+            continue
         ok = _side_line_ok(zy[r, c]) if zy is not None else _is_long_straight(c * pc, r * pr)
         if ok:
             keep[r, c] = True
@@ -385,14 +408,14 @@ def _fill_front_blobs(img, P, rows, zm, keep=()):
             band[sl][comp] = BASE
 
 
-def _fill_dark_patches(img, P, rows, zm, boxes):
-    """boxes의 (z, y) 범위 안에서 PAINT_BLOB_LUM보다 어두운 텍셀을 바탕색으로 채운다. 창·등 (zm['skip'])은 건드리지 않는다.
+def _fill_dark_patches(img, P, rows, zm, boxes, lum_max=PAINT_BLOB_LUM):
+    """boxes의 (z, y) 범위 안에서 lum_max (기본 PAINT_BLOB_LUM)보다 어두운 텍셀을 바탕색으로 채운다. 창·등 (zm['skip'])은 건드리지 않는다.
     img: 고른 뒤의 아틀라스 (원자리에서 고친다), P: 텍셀 3D 위치, zm: side_zone_masks 결과."""
     band = img[:rows]
     lum = band @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     z, y = P[:rows, :, 2], P[:rows, :, 1]
     for z0, z1, y0, y1 in boxes:
-        sel = (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1) & ~zm["skip"][:rows] & (lum < PAINT_BLOB_LUM)
+        sel = (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1) & ~zm["skip"][:rows] & (lum < lum_max)
         band[sel] = BASE
 
 
@@ -497,6 +520,7 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
         zm = side_zone_masks(P0, side_zones or {})
         _fill_front_blobs(evened, P0, rows, zm, PAINT_KEEP_BLOB_M.get(kind, []))
         _fill_dark_patches(evened, P0, rows, zm, PAINT_DARK_PATCH_M.get(kind, []))
+        _fill_dark_patches(evened, P0, rows, zm, PAINT_GRAY_PATCH_M.get(kind, []), lum_max=PAINT_GRAY_LUM)
         _draw_side_lines(evened, P0, rows, zm, PAINT_LINE_M.get(kind, []))
         return _stain_only(evened, rows)
     g = np.asarray(grid, dtype=np.float32)
@@ -524,6 +548,7 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
     f_bottom = 1.0 - BOTTOM_DARK * (1.0 - _smoothstep(s_hi / BOTTOM_FRAC)) ** 1.2
     f_arch = np.ones((rows, size), dtype=np.float32)
     arch_zone = np.zeros((rows, size), dtype=bool)  # 부품·선을 찾지 않을 구역
+    arch_out = np.zeros((rows, size), dtype=bool)   # 아치 바깥 ARCH_OUT_M까지 (ARCH_RIM_OFF_KINDS는 이 띠의 이음선도 뺀다)
     for zc, yc, r in arch:
         rr = ARCH_SCALE * float(r)
         dist = np.sqrt((y - float(yc)) ** 2 + (z - float(zc)) ** 2)
@@ -531,7 +556,9 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
         fa = ARCH_DARK + (1.0 - ARCH_DARK) * _smoothstep(t)
         f_arch = np.minimum(f_arch, fa)
         arch_zone |= dist < rr + ARCH_FADE_M
-        keep[:rows] |= np.abs(dist - rr) <= ARCH_RIM_M   # 아치 테두리 선은 원색
+        arch_out |= dist < rr + ARCH_OUT_M
+        if kind not in ARCH_RIM_OFF_KINDS:
+            keep[:rows] |= np.abs(dist - rr) <= ARCH_RIM_M   # 아치 테두리 선은 원색
     fade = f_bottom * f_arch
     out[:rows] = BASE[None, None, :] * fade[..., None]
     # ---- 2. 앞·뒤 덮개: 바탕 + 맨 아래 부드러운 어둡게 ----
@@ -540,7 +567,26 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
     out[rows:, :CAP_COLS] = BASE[None, None, :] * f_cap[..., None]
     # ---- 3. 부품 보존: 어둡거나 채도 높은 큰 덩어리와 곧은 긴 선은 원색으로 둔다 (가장자리 1 cm 포함) ----
     zy_b = np.stack([z, y], axis=-1)                # 옆면 선은 실제 차체 좌표 (z, y)로 본다
-    keep[:rows] |= _part_mask(src[:rows], area_b, pr_b, pc_b, excl=arch_zone | mir, zy=zy_b)
+    side_b = np.abs(P[..., 0]) >= 0.75 * float(np.abs(P[..., 0]).max())   # 옆 벽 텍셀
+    # 앞·뒤 아치 사이 옆면: 가로 한 줄을 긋는 구역 (sedan·hatchback은 문 아래 바닥, suv는 문 아래 몰딩)
+    zc_lo, zc_hi = min(a[0] for a in arch), max(a[0] for a in arch)
+    between = side_b & (z >= zc_lo) & (z <= zc_hi) & ~arch_zone
+    hl_zone = np.zeros((rows, size), dtype=bool)   # 부품 검출과 이음선을 뺄 띠 (토막·끊긴 몰딩 조각)
+    hl_y = None                                     # 한 줄의 높이 (m)
+    if kind in SILL_KINDS:
+        # 문 아래 바닥 높이 (y_sill)를 기준으로 맨 아래 띠와 한 줄을 정한다 (차체 맨 아래 y_min은 바퀴 둘레라 더 낮다)
+        # y_sill: z 5 cm 칸마다 가장 낮은 점의 중앙값 (아치 끝의 낮은 바퀴 둘레 한두 칸에 흔들리지 않게)
+        zk = np.round(z[between] / 0.05).astype(np.int64)
+        zk = zk - zk.min() + 1
+        col_min = ndi.minimum(y[between], labels=zk, index=np.unique(zk))
+        y_sill = float(np.median(col_min))
+        hl_y = y_sill + SILL_LINE_M
+        hl_zone = y < y_sill + SILL_BAND_M
+    elif kind in MOLD_KINDS:
+        hl_y = MOLD_Y_M
+        hl_zone = between & (np.abs(y - MOLD_Y_M) <= MOLD_BAND_M)
+    arch_extra = arch_out if kind in ARCH_RIM_OFF_KINDS else None   # 아치 바깥 띠의 가는 선 부품 (곡선 회색 톱니선)은 원색으로 두지 않는다. 검은 아치 테두리는 넓어서 남긴다
+    keep[:rows] |= _part_mask(src[:rows], area_b, pr_b, pc_b, excl=arch_zone | mir | hl_zone, zy=zy_b, excl_small=arch_extra)
     # 방향지시등: 채도 높은 밝은 작은 덩어리 (1 cm² 이상)는 사진 색 그대로 둔다
     b_lum = src[:rows] @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     b_mx = src[:rows].max(axis=2)
@@ -564,9 +610,14 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
     # ---- 4. 이음선: 곧고 긴 것만 다시 입힌다 (얼룩 경계 같은 휘어진 선은 버린다) ----
     front_zone = z > (float(z.max()) - FRONT_SEAM_ZONE_M)   # 앞 모서리: 얼룩 경계가 선으로 남던 곳, 선을 긋지 않는다
     side_sup = arch_zone | (s_hi < BOTTOM_FRAC * 0.75) | front_zone | mir
+    if kind in ARCH_RIM_OFF_KINDS:
+        side_sup |= arch_out   # 아치 바깥 띠의 회색 선 (아치 몰딩 자투리)도 긋지 않는다
+    for z0, z1, y0, y1 in ARCH_TOP_BOX_M.get(kind, []):
+        side_sup |= side_b & (z >= z0) & (z <= z1) & (y >= y0) & (y <= y1)
     alpha = np.zeros((size, size), dtype=np.float32)
     alpha[:rows] = seam_alpha(src[:rows], pr_b, pc_b, side_sup, zy=zy_b)
     alpha[:rows][mir] = 0.0
+    alpha[:rows][hl_zone] = 0.0   # 한 줄 구역의 끊긴 이음선 조각은 아래에서 긋는 한 줄로 대신한다
     flap = FUEL_FLAPS.get(kind)
     if flap is not None:
         cx, cy, w, h, ang = flap
@@ -578,10 +629,23 @@ def clean_paint_atlas(atlas, body_mask, grid, arch, kind=None, side_zones=None):
     cap_sup[:, :CAP_COLS // 2] = True   # 앞 덮개에는 선을 긋지 않는다 (보닛 틈선은 옆면 띠에 있다)
     alpha[rows:, :CAP_COLS] = seam_alpha(src[rows:, :CAP_COLS], pr_c, pc_c, cap_sup)
     out = out * (1.0 - LINE_DARK * alpha[..., None])
+    if hl_y is not None:
+        # 가로 한 줄: 앞·뒤 아치 사이 옆면에 가는 선 하나 (토막을 지운 자리, 끊긴 몰딩 조각을 잇는 자리)
+        hline = between & ~mir & (np.abs(y - hl_y) <= SILL_LINE_W_M)
+        out[:rows] *= 1.0 - LINE_DARK * hline[..., None]
     out = np.where(keep[..., None], src, out)
-    # ---- 5. 뒤: 고치기 전 상태 그대로 (뒤 끝 REAR_ZONE_M 옆면 띠와 뒤 덮개) ----
-    rear_b = z < float(z.min()) + REAR_ZONE_M
-    out[:rows][rear_b] = before[:rows][rear_b]
+    # ---- 5. 뒤: 고치기 전 상태 (뒤 끝 REAR_ZONE_M 옆면 띠는 밝기를 맞춰 경계에서 섞고, 뒤 덮개는 그대로) ----
+    # 뒤 구역 경계 (옆 사진 뒤쪽 어둡고 밝은 띠 vs 앞 바탕 단차, hatchback_side_r.png 뒷바퀴 뒤 회색 네모): 뒤 쪽 밝기를 앞 바탕에 맞추고 REAR_FEATHER_M 폭으로 섞는다
+    zb = float(z.min()) + REAR_ZONE_M
+    lum_o =out[:rows] @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    lum_b = before[:rows] @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    ref_f = side_b & ~arch_zone & (z >= zb) & (z < zb + REAR_MATCH_M)   # 바퀴 아치 어둡게 한 곳은 기준에서 뺀다
+    ref_r = side_b & ~arch_zone & (z < zb) & (z >= zb - REAR_MATCH_M)
+    gain = (float(np.median(lum_o[ref_f])) / max(float(np.median(lum_b[ref_r])), 1e-4)) if ref_f.any() and ref_r.any() else 1.0
+    rear_val = np.clip(before[:rows] * gain, 0.0, 1.0)
+    t = np.clip((z - (zb - REAR_FEATHER_M)) / (2.0 * REAR_FEATHER_M), 0.0, 1.0)[..., None]
+    blend = (z < zb + REAR_FEATHER_M)[..., None]
+    out[:rows] = np.where(blend, out[:rows] * t + rear_val * (1.0 - t), out[:rows])
     half = CAP_COLS // 2
     out[rows:, half:CAP_COLS] = src[rows:, half:CAP_COLS]
     # ---- 6. 자유 영역은 원본 유지 ----
