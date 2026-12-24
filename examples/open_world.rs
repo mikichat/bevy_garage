@@ -45,8 +45,7 @@ fn parse_net_args<I: Iterator<Item = String>>(args: I) -> Result<Option<NetClien
     }
     match connect {
         Some(server) => Ok(Some(NetClientPlugin {
-            server,
-            name: name.unwrap_or_else(|| "Player".to_string()),
+            connect: Some((server, name.unwrap_or_else(|| "Player".to_string()))),
         })),
         None if name.is_some() => Err("--name requires --connect".to_string()),
         None => Ok(None),

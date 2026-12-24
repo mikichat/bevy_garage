@@ -4,43 +4,26 @@
 //!
 //! Every type here is non-blocking: `start` returns at once, the work runs on a
 //! background thread, `status` is polled once per frame, and dropping the tunnel closes it.
-use std::{fmt, net::SocketAddr, str::FromStr};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 
-/// Shared secret of one room. Shown as `XXXX-XXXX-XXXX`. Whoever knows it can join.
-#[derive(Clone, PartialEq, Eq)]
-pub struct RoomCode(String);
+mod code;
+mod frame;
+mod host;
+mod join;
+mod keys;
+mod net;
+mod worker;
 
-impl RoomCode {
-    /// A new random code.
-    pub fn generate() -> Self {
-        Self("0000-0000-0000".to_string())
-    }
-}
+#[cfg(test)]
+mod tunnel_tests;
 
-impl fmt::Display for RoomCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+pub use code::{InvalidRoomCode, RoomCode};
 
-/// Hides the secret, so it does not end up in a log by accident.
-impl fmt::Debug for RoomCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RoomCode(..)")
-    }
-}
-
-/// The text is not a room code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidRoomCode;
-
-impl FromStr for RoomCode {
-    type Err = InvalidRoomCode;
-
-    fn from_str(_text: &str) -> Result<Self, Self::Err> {
-        Err(InvalidRoomCode)
-    }
-}
+use net::Net;
+use worker::{lock, Worker};
 
 /// Why a tunnel failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,20 +53,34 @@ pub enum Path {
 pub enum HostStatus {
     Starting,
     /// The room can be joined. `peers` is the number of connected PCs.
-    Open { peers: usize },
+    Open {
+        peers: usize,
+    },
     Failed(P2pError),
 }
 
 /// Host side: accepts PCs that know `code` and forwards their packets to `server`.
-pub struct HostTunnel {}
+pub struct HostTunnel {
+    status: Arc<Mutex<HostStatus>>,
+    _worker: Worker,
+}
 
 impl HostTunnel {
-    pub fn start(_code: RoomCode, _server: SocketAddr) -> Self {
-        Self {}
+    pub fn start(code: RoomCode, server: SocketAddr) -> Self {
+        Self::start_with(code, server, Net::Public, keys::alpn())
+    }
+
+    fn start_with(code: RoomCode, server: SocketAddr, net: Net, alpn: Vec<u8>) -> Self {
+        let status = Arc::new(Mutex::new(HostStatus::Starting));
+        let worker = host::spawn(code, server, net, alpn, status.clone());
+        Self {
+            status,
+            _worker: worker,
+        }
     }
 
     pub fn status(&self) -> HostStatus {
-        HostStatus::Failed(P2pError::Other("not implemented".to_string()))
+        lock(&self.status).clone()
     }
 }
 
@@ -91,19 +88,34 @@ impl HostTunnel {
 pub enum JoinStatus {
     Connecting,
     /// Connect the game client to `local`; packets sent there reach the host's server.
-    Ready { local: SocketAddr, path: Path },
+    Ready {
+        local: SocketAddr,
+        path: Path,
+    },
     Failed(P2pError),
 }
 
 /// Joining side: finds the host by `code` and opens a local UDP address for the game client.
-pub struct JoinTunnel {}
+pub struct JoinTunnel {
+    status: Arc<Mutex<JoinStatus>>,
+    _worker: Worker,
+}
 
 impl JoinTunnel {
-    pub fn start(_code: RoomCode) -> Self {
-        Self {}
+    pub fn start(code: RoomCode) -> Self {
+        Self::start_with(code, Net::Public, keys::alpn())
+    }
+
+    fn start_with(code: RoomCode, net: Net, alpn: Vec<u8>) -> Self {
+        let status = Arc::new(Mutex::new(JoinStatus::Connecting));
+        let worker = join::spawn(code, net, alpn, status.clone());
+        Self {
+            status,
+            _worker: worker,
+        }
     }
 
     pub fn status(&self) -> JoinStatus {
-        JoinStatus::Failed(P2pError::Other("not implemented".to_string()))
+        lock(&self.status).clone()
     }
 }

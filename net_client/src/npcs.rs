@@ -681,6 +681,7 @@ mod tests {
                 ..default()
             })
             .init_resource::<NetInbox>()
+            .init_resource::<crate::NetStatus>()
             .init_resource::<ClockSync>()
             .init_resource::<RemotePlayers>()
             .insert_resource(CarRes {

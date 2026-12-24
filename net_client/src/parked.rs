@@ -222,13 +222,17 @@ fn spawn_foot_sideways(
     }
 }
 
-/// Disconnect: drops every server-owned parked car spawned on this client and
-/// clears pending requests. Local player cars left parked stay in the world.
+/// Disconnect: drops every parked car the server owns on this client, both the
+/// remote copies and the local cars this client registered, and clears pending
+/// requests. The server keeps those cars and sends them back on the next Welcome,
+/// so keeping the local copies would register them twice. A car the player is
+/// driving has lost its parked tag and stays in the world.
 pub(crate) fn reset_parked_system(
     mut commands: Commands,
     session: Res<NetSession>,
     mut parked: ResMut<ParkedCars>,
     wheels: Query<&CarWheels>,
+    parked_tags: Query<(), With<ParkedCar>>,
 ) {
     if session.connected {
         return;
@@ -239,6 +243,7 @@ pub(crate) fn reset_parked_system(
         && parked.by_request.is_empty()
         && parked.pending_enter.is_empty()
         && parked.removed_while_pending.is_empty()
+        && parked.next_request_id == 0
     {
         return;
     }
@@ -262,11 +267,18 @@ pub(crate) fn reset_parked_system(
         let car_wheels = wheels.get(entity).ok().map(|wheels| wheels.entities);
         despawn_car(&mut commands, entity, car_wheels);
     }
-    parked.local.clear();
+    let local_entities: Vec<Entity> = parked.local.drain().map(|(entity, _)| entity).collect();
+    for entity in local_entities {
+        if parked_tags.contains(entity) {
+            let car_wheels = wheels.get(entity).ok().map(|wheels| wheels.entities);
+            despawn_car(&mut commands, entity, car_wheels);
+        }
+    }
     parked.local_by_id.clear();
     parked.by_request.clear();
     parked.pending_enter.clear();
     parked.removed_while_pending.clear();
+    parked.next_request_id = 0;
 }
 
 fn is_parked_message(message: &ServerMessage) -> bool {
@@ -914,6 +926,64 @@ mod tests {
 
         assert!(app.world().resource::<ParkedCars>().remote.is_empty());
         assert!(app.world().get_entity(entity).is_err());
+    }
+
+    #[test]
+    fn disconnect_drops_registered_local_parked_car_but_keeps_driven_car() {
+        let mut app = test_app();
+        app.world_mut().resource_mut::<NetSession>().connected = false;
+        let parked_car = app
+            .world_mut()
+            .spawn((Car::default(), Transform::default(), ParkedCar::new(None)))
+            .id();
+        // A registered car the player got into: its parked tag is gone and the
+        // enter request is still pending.
+        let driven_car = app
+            .world_mut()
+            .spawn((Car::default(), Transform::default(), Player))
+            .id();
+        {
+            let mut parked = app.world_mut().resource_mut::<ParkedCars>();
+            parked.local.insert(
+                parked_car,
+                LocalParked {
+                    request_id: None,
+                    server_id: Some(4),
+                    entered_before_ack: false,
+                    pending_enter: false,
+                    awaiting_repark: false,
+                },
+            );
+            parked.local_by_id.insert(4, parked_car);
+            parked.local.insert(
+                driven_car,
+                LocalParked {
+                    request_id: None,
+                    server_id: Some(5),
+                    entered_before_ack: false,
+                    pending_enter: true,
+                    awaiting_repark: false,
+                },
+            );
+            parked.local_by_id.insert(5, driven_car);
+            parked.pending_enter.insert(
+                5,
+                PendingEnter {
+                    entity: driven_car,
+                    remote: false,
+                },
+            );
+        }
+        app.add_systems(Update, reset_parked_system);
+        app.update();
+
+        assert!(app.world().get_entity(parked_car).is_err());
+        assert!(app.world().get_entity(driven_car).is_ok());
+        let parked = app.world().resource::<ParkedCars>();
+        assert!(parked.local.is_empty());
+        assert!(parked.local_by_id.is_empty());
+        assert!(parked.pending_enter.is_empty());
+        assert_eq!(parked.next_request_id, 0);
     }
 
     #[test]

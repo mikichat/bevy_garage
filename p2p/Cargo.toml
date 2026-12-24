@@ -5,3 +5,13 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+argon2 = "0.6"
+bevy_garage_net = { workspace = true }
+getrandom = "0.3"
+iroh = { version = "1.7", default-features = false, features = [
+    "fast-apple-datapath",
+    "portmapper",
+    "tls-ring-ml-kem",
+] }
+subtle = "2.6"
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
