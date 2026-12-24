@@ -17,4 +17,4 @@
 * Car and racing models from [Kenny's Racing Kit](https://www.kenney.nl/assets/racing-kit) (CC0 1.0 Universal)
 * Game icons from [Kenney's Game Icons](https://www.kenney.nl/assets/game-icons) (CC0 1.0 Universal)
 * Wgsl noise from [Stefan Gustavson, Munrocket](https://gist.github.com/munrocket/236ed5ba7e409b8bdf1ff6eca5dcdc39) (MIT License)
-* FiraMono by The Mozilla Foundation and Telefonica S.A (SIL Open Font License, Version 1.1: assets/fonts/FiraMono-LICENSE)
+* FiraMono by The Mozilla Foundation and Telefonica S.A (SIL Open Font License, Version 1.1: installer/licenses/FONTS-LICENSE.txt)

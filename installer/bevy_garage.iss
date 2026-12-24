@@ -34,8 +34,8 @@ SolidCompression=yes
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [CustomMessages]
-korean.GameRunning=Bevy Garage가 실행 중이다. 게임을 닫은 뒤 설치를 다시 실행하라.
-korean.GameRunningUninstall=Bevy Garage가 실행 중이다. 게임을 닫은 뒤 제거를 다시 실행하라.
+korean.GameRunning=Bevy Garage가 실행 중입니다. 게임을 닫은 뒤 설치 파일을 다시 실행해 주세요.
+korean.GameRunningUninstall=Bevy Garage가 실행 중입니다. 게임을 닫은 뒤 다시 제거해 주세요.
 
 [Tasks]
 Name: "desktopicon"; Description: "바탕 화면에 바로가기 만들기"; GroupDescription: "추가 아이콘"; Flags: unchecked
