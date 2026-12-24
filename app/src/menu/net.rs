@@ -25,6 +25,8 @@ pub struct Network {
     host_seen: Option<HostStatus>,
     join_seen: Option<JoinStatus>,
     players_seen: Option<usize>,
+    /// Last status seen. Compared by value, because the client may write the same status every frame.
+    net_seen: Option<NetStatus>,
     server_stop_reported: bool,
     /// Frames left before a left room is torn down.
     leaving: Option<u32>,
@@ -113,7 +115,8 @@ fn poll(network: &mut Network, net_status: Option<&Res<NetStatus>>) -> Vec<Event
         }
     }
     if let Some(status) = net_status {
-        if status.is_changed() {
+        if network.net_seen.as_ref() != Some(&**status) {
+            network.net_seen = Some((**status).clone());
             events.push(Event::Net((**status).clone()));
         }
     }

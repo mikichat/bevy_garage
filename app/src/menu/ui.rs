@@ -157,17 +157,41 @@ pub fn sync_drafts(
     }
 }
 
-/// Rebuilds the whole overlay when the flow changes. Typed text survives through `Drafts`.
+/// What the overlay draws. The overlay is rebuilt only when this changes. Status updates and
+/// player counts do not change it, so a button keeps its entity between a press and its release.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OverlayView {
+    screen: Screen,
+    role: Role,
+    notice: Option<String>,
+    room_code: Option<String>,
+}
+
+impl OverlayView {
+    fn of(flow: &Flow) -> Self {
+        Self {
+            screen: flow.screen,
+            role: flow.role,
+            notice: flow.notice.clone(),
+            room_code: flow.room_code.as_ref().map(|code| code.to_string()),
+        }
+    }
+}
+
+/// Rebuilds the overlay when `OverlayView` changes. Typed text survives through `Drafts`.
 pub fn rebuild_menu(
     mut commands: Commands,
     menu: Res<Menu>,
     drafts: Res<Drafts>,
     korean: Res<KoreanFont>,
     roots: Query<Entity, With<MenuRoot>>,
+    mut shown: Local<Option<OverlayView>>,
 ) {
-    if !menu.is_changed() {
+    let view = OverlayView::of(&menu.0);
+    if shown.as_ref() == Some(&view) {
         return;
     }
+    *shown = Some(view);
     for root in &roots {
         commands.entity(root).despawn();
     }
