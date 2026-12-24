@@ -1,13 +1,8 @@
 // 멀티플레이 서버 실행 파일: 명령줄 인자를 읽고 고정 틱으로 서버를 돌린다
-use std::{
-    net::SocketAddr,
-    process::ExitCode,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, process::ExitCode};
 
-use bevy_garage_net::{DEFAULT_PORT, TICK_HZ};
-use bevy_garage_server::{Activity, GameServer, ServerConfig};
+use bevy_garage_net::DEFAULT_PORT;
+use bevy_garage_server::{run_tick_loop, Activity, GameServer, ServerConfig};
 
 const USAGE: &str = "Usage: bevy_garage_server [--bind <ip:port>] [--max-players <1..=64>] [--help]\n";
 const DEFAULT_MAX_PLAYERS: usize = 16;
@@ -61,33 +56,13 @@ fn run(config: ServerConfig) -> ExitCode {
     };
 
     println!("listening on {}", server.local_addr());
-    let tick = Duration::from_secs_f64(1.0 / f64::from(TICK_HZ));
-    let mut last_tick = Instant::now();
-    let mut next_tick = last_tick + tick;
-    loop {
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(last_tick);
-        last_tick = now;
-        if let Err(err) = server.tick(elapsed) {
-            eprintln!("tick error: {err}");
+    run_tick_loop(&mut server, || false, |activity| match activity {
+        Activity::Joined { id, slot, name } => {
+            println!("joined id={id} slot={slot} name={name}");
         }
-        for activity in server.take_activity() {
-            match activity {
-                Activity::Joined { id, slot, name } => println!("joined id={id} slot={slot} name={name}"),
-                Activity::Left { id } => println!("left id={id}"),
-            }
-        }
-        let now = Instant::now();
-        if now < next_tick {
-            thread::sleep(next_tick - now);
-        }
-        let after_sleep = Instant::now();
-        next_tick += tick;
-        if next_tick <= after_sleep {
-            // Skip missed ticks after a long stall instead of bursting them.
-            next_tick = after_sleep + tick;
-        }
-    }
+        Activity::Left { id } => println!("left id={id}"),
+    }, |_| {});
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
