@@ -1,4 +1,9 @@
 // 통로마다 전용 스레드와 tokio 런타임을 띄우고, drop할 때 정리를 요청하고 기다리는 모듈
+#[cfg(test)]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{
     future::Future,
     sync::{mpsc, Mutex, MutexGuard},
@@ -17,6 +22,8 @@ const RUNTIME_GRACE: Duration = Duration::from_millis(100);
 pub(crate) struct Worker {
     stop: Option<oneshot::Sender<()>>,
     done: mpsc::Receiver<()>,
+    #[cfg(test)]
+    finished: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -28,6 +35,10 @@ impl Worker {
     {
         let (stop, stop_rx) = oneshot::channel();
         let (done_tx, done) = mpsc::channel();
+        #[cfg(test)]
+        let finished = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let thread_finished = Arc::clone(&finished);
         thread::Builder::new()
             .name("bevy-garage-p2p".to_string())
             .spawn(move || {
@@ -38,12 +49,22 @@ impl Worker {
                 runtime.block_on(body(stop_rx));
                 runtime.shutdown_timeout(RUNTIME_GRACE);
                 let _ = done_tx.send(());
+                #[cfg(test)]
+                thread_finished.store(true, Ordering::Relaxed);
             })
             .expect("the OS allows one more thread");
         Self {
             stop: Some(stop),
             done,
+            #[cfg(test)]
+            finished,
         }
+    }
+
+    /// Shared flag that turns true when the worker thread has returned. Tests only.
+    #[cfg(test)]
+    pub(crate) fn finished_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.finished)
     }
 }
 

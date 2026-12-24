@@ -67,10 +67,17 @@ async fn run(
         Ok(endpoint) => endpoint,
         Err(_) => return set_failed(&status, P2pError::Offline),
     };
-    if net.waits_online() && timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
-        set_failed(&status, P2pError::Offline);
-        close(&endpoint).await;
-        return;
+    if net.waits_online() {
+        tokio::select! {
+            _ = &mut stop => return close(&endpoint).await,
+            online = timeout(ONLINE_TIMEOUT, endpoint.online()) => {
+                if online.is_err() {
+                    set_failed(&status, P2pError::Offline);
+                    close(&endpoint).await;
+                    return;
+                }
+            }
+        }
     }
     let Some(target) = net.target(keys.host_id()) else {
         set_failed(&status, P2pError::Other("host address unknown".to_string()));

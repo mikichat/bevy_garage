@@ -24,6 +24,9 @@ pub(crate) enum Net {
     /// Loopback only, with no relay and no address lookup. The host writes its address here.
     #[cfg(test)]
     Local(Arc<OnceLock<EndpointAddr>>),
+    /// Loopback with no relay at all: the endpoint can never become online. Tests only.
+    #[cfg(test)]
+    Offline,
 }
 
 impl Net {
@@ -37,7 +40,7 @@ impl Net {
                 .secret_key(secret)
                 .alpns(vec![alpn]),
             #[cfg(test)]
-            Net::Local(_) => local_builder().secret_key(secret).alpns(vec![alpn]),
+            Net::Local(_) | Net::Offline => local_builder().secret_key(secret).alpns(vec![alpn]),
         }
     }
 
@@ -47,7 +50,7 @@ impl Net {
             #[cfg(test)]
             Net::PublicRelayOnly => Endpoint::builder(presets::N0).clear_ip_transports(),
             #[cfg(test)]
-            Net::Local(_) => local_builder(),
+            Net::Local(_) | Net::Offline => local_builder(),
         }
     }
 
@@ -59,6 +62,8 @@ impl Net {
             Net::PublicRelayOnly => true,
             #[cfg(test)]
             Net::Local(_) => false,
+            #[cfg(test)]
+            Net::Offline => true,
         }
     }
 
@@ -70,6 +75,8 @@ impl Net {
             Net::PublicRelayOnly => Some(EndpointAddr::from(host)),
             #[cfg(test)]
             Net::Local(published) => published.get().cloned(),
+            #[cfg(test)]
+            Net::Offline => None,
         }
     }
 
@@ -85,6 +92,8 @@ impl Net {
             Net::Local(published) => {
                 let _ = published.set(endpoint.addr());
             }
+            #[cfg(test)]
+            Net::Offline => {}
         }
     }
 }
