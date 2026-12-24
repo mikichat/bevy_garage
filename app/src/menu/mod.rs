@@ -16,7 +16,7 @@ use gate::gate_game_input;
 use net::menu_flow_system;
 use ui::{
     load_korean_font, load_saved_nickname, on_menu_button, rebuild_menu, spawn_hud, sync_drafts,
-    update_hud, update_start_controls, DataDir, KoreanFont,
+    update_hud, update_start_controls, update_start_status, DataDir, KoreanFont,
 };
 
 /// The flow state, held as a resource so every system reads the same screen.
@@ -65,7 +65,8 @@ impl Plugin for MenuPlugin {
                     sync_drafts.in_set(MenuSet::Drafts),
                     menu_flow_system.in_set(MenuSet::Flow),
                     rebuild_menu.in_set(MenuSet::Build),
-                    (update_start_controls, update_hud).in_set(MenuSet::Controls),
+                    (update_start_controls, update_start_status, update_hud)
+                        .in_set(MenuSet::Controls),
                 ),
             );
     }
@@ -74,6 +75,7 @@ impl Plugin for MenuPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::{InstallUpdate, UpdateStatus};
     use bevy::camera::NormalizedRenderTarget;
     use bevy::picking::{
         backend::HitData,
@@ -83,8 +85,8 @@ mod tests {
     use bevy::window::WindowCloseRequested;
     use bevy_garage_net_client::{NetCommand, NetStatus};
     use bevy_garage_p2p::RoomCode;
-    use flow::{Role, Screen};
-    use ui::MenuButton;
+    use flow::{Role, Screen, Step};
+    use ui::{MenuButton, UpdateSlot};
 
     /// The menu systems wired the way the plugin wires them, without the rest of the game.
     fn menu_app(screen: Screen, role: Role) -> App {
@@ -93,12 +95,24 @@ mod tests {
             .init_resource::<Drafts>()
             .init_resource::<KoreanFont>()
             .init_resource::<NetStatus>()
+            .init_resource::<UpdateStatus>()
             .insert_resource(DataDir(None))
             .insert_non_send(Network::default())
             .add_message::<UiRequest>()
             .add_message::<NetCommand>()
             .add_message::<WindowCloseRequested>()
-            .add_systems(Update, (net::menu_flow_system, ui::rebuild_menu).chain());
+            .add_message::<InstallUpdate>()
+            .add_systems(
+                Update,
+                (
+                    net::menu_flow_system,
+                    ui::rebuild_menu,
+                    ui::update_start_controls,
+                    ui::update_start_status,
+                    ui::update_hud,
+                )
+                    .chain(),
+            );
         app.world_mut()
             .resource_mut::<Menu>()
             .0
@@ -201,6 +215,47 @@ mod tests {
             .expect("button is on screen")
     }
 
+    fn visible_update_texts(app: &mut App) -> Vec<String> {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(&Text, &Node), With<UpdateSlot>>();
+        let mut texts: Vec<String> = query
+            .iter(app.world())
+            .filter(|(_, node)| node.display != Display::None)
+            .map(|(text, _)| text.0.clone())
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    fn install_button_shown(app: &mut App) -> bool {
+        let button = button_of(app, MenuButton::InstallUpdate);
+        app.world()
+            .get::<Node>(button)
+            .is_some_and(|node| node.display != Display::None)
+    }
+
+    fn update_slot_ticks(app: &mut App) -> Vec<(Entity, u32, Option<u32>)> {
+        let mut query = app.world_mut().query_filtered::<Entity, With<UpdateSlot>>();
+        let mut entities: Vec<Entity> = query.iter(app.world()).collect();
+        entities.sort();
+        entities
+            .into_iter()
+            .map(|entity| {
+                let entity_ref = app.world().entity(entity);
+                let node = entity_ref
+                    .get_ref::<Node>()
+                    .expect("update slot has a node")
+                    .last_changed()
+                    .get();
+                let text = entity_ref
+                    .get_ref::<Text>()
+                    .map(|text| text.last_changed().get());
+                (entity, node, text)
+            })
+            .collect()
+    }
+
     #[test]
     fn tool_written_nickname_reaches_the_field() {
         let mut app = menu_app(Screen::Start, Role::Solo);
@@ -295,5 +350,212 @@ mod tests {
     fn pause_buttons_stay_while_status_and_players_change() {
         assert_buttons_stable(Screen::Paused, Role::Host);
         assert_buttons_stable(Screen::Paused, Role::Guest);
+    }
+
+    #[test]
+    fn update_status_none_shows_nothing_on_the_start_screen() {
+        let mut app = menu_app(Screen::Start, Role::Solo);
+        app.update();
+        assert!(visible_update_texts(&mut app).is_empty());
+        assert!(!install_button_shown(&mut app));
+        let mut query = app.world_mut().query_filtered::<&Node, With<UpdateSlot>>();
+        assert!(query
+            .iter(app.world())
+            .all(|node| node.display == Display::None));
+    }
+
+    #[test]
+    fn update_status_shows_its_words_and_install_button() {
+        let mut app = menu_app(Screen::Start, Role::Solo);
+        app.update();
+        let cases: Vec<(UpdateStatus, Vec<&str>, bool)> = vec![
+            (
+                UpdateStatus::Downloading {
+                    version: "0.1.2".to_string(),
+                    percent: 37,
+                },
+                vec!["새 버전 0.1.2를 받는 중입니다. 37%"],
+                false,
+            ),
+            (
+                UpdateStatus::Ready {
+                    version: "0.1.2".to_string(),
+                },
+                vec![
+                    "0.1.2 버전으로 업데이트",
+                    "게임이 닫히고 설치가 끝나면 다시 켜집니다.",
+                ],
+                true,
+            ),
+            (
+                UpdateStatus::InstallFailed {
+                    version: "0.1.2".to_string(),
+                },
+                vec!["업데이트를 시작하지 못했습니다. 게임을 다시 켜 주세요."],
+                false,
+            ),
+            (UpdateStatus::None, vec![], false),
+        ];
+        for (status, mut expected, shows_install) in cases {
+            *app.world_mut().resource_mut::<UpdateStatus>() = status;
+            app.update();
+            expected.sort();
+            assert_eq!(visible_update_texts(&mut app), expected);
+            assert_eq!(install_button_shown(&mut app), shows_install);
+        }
+    }
+
+    #[test]
+    fn update_status_changes_keep_the_start_menu_entities() {
+        let mut app = menu_app(Screen::Start, Role::Solo);
+        app.update();
+        let field = {
+            let mut query = app
+                .world_mut()
+                .query_filtered::<Entity, With<ui::NicknameField>>();
+            query.iter(app.world()).next().expect("one nickname field")
+        };
+        let buttons = button_entities(&mut app);
+        let statuses = vec![
+            UpdateStatus::Downloading {
+                version: "0.1.2".to_string(),
+                percent: 37,
+            },
+            UpdateStatus::Downloading {
+                version: "0.1.2".to_string(),
+                percent: 38,
+            },
+            UpdateStatus::Ready {
+                version: "0.1.2".to_string(),
+            },
+            UpdateStatus::InstallFailed {
+                version: "0.1.2".to_string(),
+            },
+            UpdateStatus::None,
+            UpdateStatus::Ready {
+                version: "0.1.3".to_string(),
+            },
+        ];
+        for status in statuses {
+            *app.world_mut().resource_mut::<UpdateStatus>() = status;
+            app.update();
+            let current_field = {
+                let mut query = app
+                    .world_mut()
+                    .query_filtered::<Entity, With<ui::NicknameField>>();
+                query.iter(app.world()).next().expect("one nickname field")
+            };
+            assert_eq!(current_field, field);
+            assert_eq!(button_entities(&mut app), buttons);
+        }
+    }
+
+    #[test]
+    fn install_button_sends_one_install_update_with_empty_nickname() {
+        let mut app = menu_app(Screen::Start, Role::Solo);
+        app.add_plugins(bevy::ui_widgets::ButtonPlugin)
+            .add_observer(ui::on_menu_button);
+        *app.world_mut().resource_mut::<UpdateStatus>() = UpdateStatus::Ready {
+            version: "0.1.2".to_string(),
+        };
+        app.update();
+        assert!(app.world().resource::<Drafts>().nickname.is_empty());
+        let install = button_of(&mut app, MenuButton::InstallUpdate);
+        assert!(app
+            .world()
+            .get::<bevy::ui::InteractionDisabled>(install)
+            .is_none());
+
+        press(&mut app, install);
+        app.update();
+        click_and_release(&mut app, install);
+        app.update();
+
+        let installs: Vec<InstallUpdate> = app
+            .world_mut()
+            .resource_mut::<Messages<InstallUpdate>>()
+            .drain()
+            .collect();
+        assert_eq!(installs.len(), 1);
+        let requests: Vec<UiRequest> = app
+            .world_mut()
+            .resource_mut::<Messages<UiRequest>>()
+            .drain()
+            .collect();
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn update_controls_are_absent_outside_the_start_screen() {
+        let screens = [
+            (Screen::Join, Role::Guest),
+            (Screen::Connecting(Step::Finding), Role::Guest),
+            (Screen::Room, Role::Host),
+            (Screen::Paused, Role::Host),
+            (Screen::Playing, Role::Host),
+        ];
+        for (screen, role) in screens {
+            let mut app = menu_app(screen, role);
+            *app.world_mut().resource_mut::<UpdateStatus>() = UpdateStatus::Ready {
+                version: "0.1.2".to_string(),
+            };
+            app.update();
+            let mut query = app.world_mut().query_filtered::<Entity, With<UpdateSlot>>();
+            assert_eq!(query.iter(app.world()).count(), 0, "{screen:?}");
+        }
+
+        let mut app = menu_app(Screen::Start, Role::Solo);
+        *app.world_mut().resource_mut::<UpdateStatus>() = UpdateStatus::Ready {
+            version: "0.1.2".to_string(),
+        };
+        app.update();
+        assert!(install_button_shown(&mut app));
+        app.world_mut().resource_mut::<Menu>().0.show(
+            Screen::Room,
+            Role::Host,
+            1,
+            Some(RoomCode::generate()),
+        );
+        app.update();
+        let mut query = app.world_mut().query_filtered::<Entity, With<UpdateSlot>>();
+        assert_eq!(query.iter(app.world()).count(), 0);
+    }
+
+    #[test]
+    fn a_rebuilt_start_screen_shows_the_current_update_status() {
+        let mut app = menu_app(Screen::Room, Role::Host);
+        *app.world_mut().resource_mut::<UpdateStatus>() = UpdateStatus::Downloading {
+            version: "0.1.2".to_string(),
+            percent: 37,
+        };
+        app.update();
+        app.world_mut().resource_mut::<Menu>().0.show(
+            Screen::Start,
+            Role::Solo,
+            1,
+            Some(RoomCode::generate()),
+        );
+        app.update();
+        assert_eq!(
+            visible_update_texts(&mut app),
+            vec!["새 버전 0.1.2를 받는 중입니다. 37%"]
+        );
+    }
+
+    #[test]
+    fn an_equal_update_status_does_not_change_any_update_component() {
+        let mut app = menu_app(Screen::Start, Role::Solo);
+        *app.world_mut().resource_mut::<UpdateStatus>() = UpdateStatus::Ready {
+            version: "0.1.2".to_string(),
+        };
+        app.update();
+        let before = update_slot_ticks(&mut app);
+        app.update();
+        assert_eq!(update_slot_ticks(&mut app), before);
+        *app.world_mut().resource_mut::<UpdateStatus>() = UpdateStatus::Ready {
+            version: "0.1.2".to_string(),
+        };
+        app.update();
+        assert_eq!(update_slot_ticks(&mut app), before);
     }
 }

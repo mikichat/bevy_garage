@@ -3,6 +3,7 @@ use crate::menu::{
     flow::{Event, Role, Screen, Step},
     Drafts, Menu, MenuSet, UiRequest,
 };
+use crate::update::UpdateStatus;
 use bevy::{
     log::warn,
     prelude::*,
@@ -121,6 +122,9 @@ impl Plugin for ShotPlugin {
             warn!("screenshot folder not created: {error}");
             return;
         }
+        if let Some(status) = test_update_status() {
+            app.insert_resource(status);
+        }
         app.insert_resource(ShotState {
             dir,
             steps: script(),
@@ -128,6 +132,27 @@ impl Plugin for ShotPlugin {
             wait: 0,
         })
         .add_systems(Update, drive.after(MenuSet::Drafts).before(MenuSet::Flow));
+    }
+}
+
+/// Debug-only update status for screen tests, from `BEVY_GARAGE_TEST_UPDATE`.
+fn test_update_status() -> Option<UpdateStatus> {
+    let value = std::env::var("BEVY_GARAGE_TEST_UPDATE").ok()?;
+    match value.as_str() {
+        "ready" => Some(UpdateStatus::Ready {
+            version: "0.1.2".to_string(),
+        }),
+        "downloading" => Some(UpdateStatus::Downloading {
+            version: "0.1.2".to_string(),
+            percent: 37,
+        }),
+        "failed" => Some(UpdateStatus::InstallFailed {
+            version: "0.1.2".to_string(),
+        }),
+        _ => {
+            warn!("BEVY_GARAGE_TEST_UPDATE is not ready, downloading or failed: {value}");
+            None
+        }
     }
 }
 
