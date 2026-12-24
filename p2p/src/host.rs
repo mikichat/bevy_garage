@@ -123,10 +123,17 @@ async fn run(
         Err(_) => return set_failed(&status, P2pError::Offline),
     };
     net.publish(&endpoint);
-    if net.waits_online() && timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
-        set_failed(&status, P2pError::Offline);
-        close(&endpoint).await;
-        return;
+    if net.waits_online() {
+        tokio::select! {
+            _ = &mut stop => return close(&endpoint).await,
+            online = timeout(ONLINE_TIMEOUT, endpoint.online()) => {
+                if online.is_err() {
+                    set_failed(&status, P2pError::Offline);
+                    close(&endpoint).await;
+                    return;
+                }
+            }
+        }
     }
     *lock(&status) = HostStatus::Open { peers: 0 };
 
