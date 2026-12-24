@@ -4,10 +4,13 @@ use super::{
     rules::{clean_nickname, room_code_text, NICKNAME_MAX_CHARS},
     Menu,
 };
-use crate::files;
+use crate::{
+    files,
+    update::{InstallUpdate, UpdateStatus},
+};
 use bevy::{
     clipboard::Clipboard,
-    ecs::hierarchy::ChildSpawnerCommands,
+    ecs::{hierarchy::ChildSpawnerCommands, system::SystemParam},
     input_focus::{tab_navigation::TabIndex, AutoFocus},
     log::{info, warn},
     prelude::*,
@@ -33,6 +36,7 @@ const DIM_PAUSED: Color = Color::srgba(0.0, 0.0, 0.0, 0.5);
 
 const MALGUN: &str = r"C:\Windows\Fonts\malgun.ttf";
 const MALGUN_BOLD: &str = r"C:\Windows\Fonts\malgunbd.ttf";
+const UPDATE_CAPTION: &str = "게임이 닫히고 설치가 끝나면 다시 켜집니다.";
 
 /// A request from a button or from the game's keys, handled by `menu_flow_system`.
 #[derive(Message, Clone, Debug)]
@@ -81,6 +85,16 @@ pub struct CodeField;
 #[derive(Component)]
 pub struct ReasonLabel;
 
+/// One piece of the start screen's update block.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateSlot {
+    Area,
+    Progress,
+    Install,
+    Caption,
+    Failure,
+}
+
 #[derive(Component)]
 pub struct Hud;
 
@@ -96,6 +110,7 @@ pub enum MenuButton {
     Resume,
     LeaveGame,
     Quit,
+    InstallUpdate,
 }
 
 pub fn load_korean_font(mut fonts: ResMut<Assets<Font>>, mut korean: ResMut<KoreanFont>) {
@@ -199,6 +214,7 @@ pub fn rebuild_menu(
     menu: Res<Menu>,
     drafts: Res<Drafts>,
     korean: Res<KoreanFont>,
+    update: Res<UpdateStatus>,
     roots: Query<Entity, With<MenuRoot>>,
     mut shown: Local<Option<OverlayView>>,
 ) {
@@ -246,7 +262,7 @@ pub fn rebuild_menu(
                 },
                 BackgroundColor(PANEL),
             ))
-            .with_children(|panel| build_panel(panel, flow, &drafts, &korean));
+            .with_children(|panel| build_panel(panel, flow, &drafts, &korean, &update));
         });
 }
 
@@ -255,9 +271,10 @@ fn build_panel(
     flow: &Flow,
     drafts: &Drafts,
     korean: &KoreanFont,
+    update: &UpdateStatus,
 ) {
     match flow.screen {
-        Screen::Start => start_panel(panel, flow, drafts, korean),
+        Screen::Start => start_panel(panel, flow, drafts, korean, update),
         Screen::Join => join_panel(panel, flow, drafts, korean),
         Screen::Connecting(step) => connecting_panel(panel, step, korean),
         Screen::Room => room_panel(panel, flow, korean),
@@ -271,6 +288,7 @@ fn start_panel(
     flow: &Flow,
     drafts: &Drafts,
     korean: &KoreanFont,
+    update: &UpdateStatus,
 ) {
     title(panel, korean, "Bevy Garage");
     caption(panel, korean, "닉네임을 정하고 시작하세요.");
@@ -294,6 +312,121 @@ fn start_panel(
     button(panel, korean, "혼자 하기", MenuButton::Solo);
     button(panel, korean, "방 만들기", MenuButton::Host);
     button(panel, korean, "참가하기", MenuButton::Join);
+    update_area(panel, korean, update);
+}
+
+/// The words and visibility the start screen uses for an update status.
+#[derive(Default)]
+struct UpdateCopy {
+    progress: Option<String>,
+    install: Option<String>,
+    failure: Option<String>,
+}
+
+impl UpdateCopy {
+    fn of(status: &UpdateStatus) -> Self {
+        match status {
+            UpdateStatus::None => Self::default(),
+            UpdateStatus::Downloading { version, percent } => Self {
+                progress: Some(format!("새 버전 {version}를 받는 중입니다. {percent}%")),
+                ..default()
+            },
+            UpdateStatus::Ready { version } => Self {
+                install: Some(format!("{version} 버전으로 업데이트")),
+                ..default()
+            },
+            UpdateStatus::InstallFailed { .. } => Self {
+                failure: Some("업데이트를 시작하지 못했습니다. 게임을 다시 켜 주세요.".to_string()),
+                ..default()
+            },
+        }
+    }
+
+    fn shown(&self) -> bool {
+        self.progress.is_some() || self.install.is_some() || self.failure.is_some()
+    }
+}
+
+fn slot_display(shown: bool) -> Display {
+    if shown {
+        Display::Flex
+    } else {
+        Display::None
+    }
+}
+
+fn update_area(panel: &mut ChildSpawnerCommands, korean: &KoreanFont, status: &UpdateStatus) {
+    let copy = UpdateCopy::of(status);
+    let show_install = copy.install.is_some();
+    panel
+        .spawn((
+            UpdateSlot::Area,
+            Node {
+                display: slot_display(copy.shown()),
+                width: percent(100.),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(12.),
+                ..default()
+            },
+        ))
+        .with_children(|area| {
+            area.spawn((
+                UpdateSlot::Progress,
+                Text::new(copy.progress.as_deref().unwrap_or_default()),
+                font_for(korean, false, 17.0),
+                TextColor(MUTED),
+                Node {
+                    display: slot_display(copy.progress.is_some()),
+                    ..default()
+                },
+            ));
+            area.spawn((
+                Button,
+                MenuButton::InstallUpdate,
+                UpdateSlot::Install,
+                Node {
+                    display: slot_display(show_install),
+                    width: percent(100.),
+                    height: px(46.),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                BackgroundColor(BUTTON),
+            ))
+            .with_children(|button| {
+                button.spawn((
+                    UpdateSlot::Install,
+                    Text::new(copy.install.as_deref().unwrap_or_default()),
+                    font_for(korean, false, 20.0),
+                    TextColor(TEXT),
+                    Node {
+                        display: slot_display(show_install),
+                        ..default()
+                    },
+                ));
+            });
+            area.spawn((
+                UpdateSlot::Caption,
+                Text::new(UPDATE_CAPTION),
+                font_for(korean, false, 17.0),
+                TextColor(MUTED),
+                Node {
+                    display: slot_display(show_install),
+                    ..default()
+                },
+            ));
+            area.spawn((
+                UpdateSlot::Failure,
+                Text::new(copy.failure.as_deref().unwrap_or_default()),
+                font_for(korean, false, 16.0),
+                TextColor(ERROR),
+                Node {
+                    display: slot_display(copy.failure.is_some()),
+                    ..default()
+                },
+            ));
+        });
 }
 
 fn join_panel(panel: &mut ChildSpawnerCommands, flow: &Flow, drafts: &Drafts, korean: &KoreanFont) {
@@ -432,6 +565,13 @@ fn button(panel: &mut ChildSpawnerCommands, korean: &KoreanFont, label: &str, ac
         });
 }
 
+/// The message writers used by the menu buttons.
+#[derive(SystemParam)]
+pub struct MenuButtonWriters<'w> {
+    requests: MessageWriter<'w, UiRequest>,
+    installs: MessageWriter<'w, InstallUpdate>,
+}
+
 /// Runs every button press. Host and join are blocked here too, not only shown as disabled.
 pub fn on_menu_button(
     activate: On<Activate>,
@@ -439,7 +579,7 @@ pub fn on_menu_button(
     drafts: Res<Drafts>,
     data_dir: Res<DataDir>,
     menu: Res<Menu>,
-    mut requests: MessageWriter<UiRequest>,
+    mut writers: MenuButtonWriters,
     clipboard: Option<ResMut<Clipboard>>,
 ) {
     let Ok(button) = buttons.get(activate.entity) else {
@@ -462,6 +602,10 @@ pub fn on_menu_button(
             copy_room_code(&menu, clipboard);
             return;
         }
+        MenuButton::InstallUpdate => {
+            writers.installs.write(InstallUpdate);
+            return;
+        }
     };
     if matches!(
         button,
@@ -473,7 +617,7 @@ pub fn on_menu_button(
             }
         }
     }
-    requests.write(UiRequest(event));
+    writers.requests.write(UiRequest(event));
 }
 
 fn copy_room_code(menu: &Menu, clipboard: Option<ResMut<Clipboard>>) {
@@ -523,6 +667,42 @@ pub fn update_start_controls(
     for mut text in &mut reasons {
         if text.0 != reason {
             text.0 = reason.clone();
+        }
+    }
+}
+
+/// Applies the update status to the start screen's existing nodes. Only text and display
+/// change, so typing and button entities survive every status change.
+pub fn update_start_status(
+    status: Res<UpdateStatus>,
+    mut slots: Query<(&UpdateSlot, &mut Node, Option<&mut Text>)>,
+) {
+    let copy = UpdateCopy::of(&status);
+    for (slot, mut node, text) in &mut slots {
+        let (shown, wanted) = match slot {
+            UpdateSlot::Area => (copy.shown(), None),
+            UpdateSlot::Progress => (
+                copy.progress.is_some(),
+                Some(copy.progress.as_deref().unwrap_or_default()),
+            ),
+            UpdateSlot::Install => (
+                copy.install.is_some(),
+                Some(copy.install.as_deref().unwrap_or_default()),
+            ),
+            UpdateSlot::Caption => (copy.install.is_some(), Some(UPDATE_CAPTION)),
+            UpdateSlot::Failure => (
+                copy.failure.is_some(),
+                Some(copy.failure.as_deref().unwrap_or_default()),
+            ),
+        };
+        let display = slot_display(shown);
+        if node.display != display {
+            node.display = display;
+        }
+        if let (Some(mut text), Some(wanted)) = (text, wanted) {
+            if text.0.as_str() != wanted {
+                text.0 = wanted.to_string();
+            }
         }
     }
 }
