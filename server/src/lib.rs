@@ -3,7 +3,8 @@ use std::{
     collections::HashMap,
     error::Error,
     net::{SocketAddr, UdpSocket},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bevy::math::{Quat, Vec3};
@@ -18,6 +19,7 @@ use renet::{ClientId, RenetServer, ServerEvent};
 pub mod local;
 pub mod npc;
 pub mod parked;
+pub use local::LocalServer;
 use renet_netcode::{NetcodeServerTransport, ServerAuthentication, ServerConfig as NetcodeConfig};
 
 pub const MAX_PLAYERS: usize = 64;
@@ -682,6 +684,52 @@ impl GameServer {
     }
 }
 
+/// Runs the fixed-tick server loop shared by the standalone binary and
+/// `LocalServer`. Returns once `stop` is true. Join and leave notices go to
+/// `on_activity`, and `on_tick` runs after every tick with the updated server.
+pub fn run_tick_loop(
+    server: &mut GameServer,
+    stop: impl Fn() -> bool,
+    mut on_activity: impl FnMut(Activity),
+    mut on_tick: impl FnMut(&GameServer),
+) {
+    let tick = Duration::from_secs_f64(1.0 / f64::from(TICK_HZ));
+    let mut last_tick = Instant::now();
+    let mut next_tick = last_tick + tick;
+    loop {
+        if stop() {
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(last_tick);
+        last_tick = now;
+        if let Err(err) = server.tick(elapsed) {
+            eprintln!("tick error: {err}");
+        }
+        for activity in server.take_activity() {
+            on_activity(activity);
+        }
+        on_tick(server);
+        loop {
+            if stop() {
+                return;
+            }
+            let now = Instant::now();
+            if now >= next_tick {
+                break;
+            }
+            let remaining = next_tick - now;
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+        let after_sleep = Instant::now();
+        next_tick += tick;
+        if next_tick <= after_sleep {
+            // Skip missed ticks after a long stall instead of bursting them.
+            next_tick = after_sleep + tick;
+        }
+    }
+}
+
 /// Strips control characters, trims outer whitespace, and truncates to `MAX_NAME_CHARS`.
 pub fn sanitize_name(raw: &str) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
@@ -950,6 +998,60 @@ mod tests {
         let multibyte = "가".repeat(MAX_NAME_CHARS + 5);
         assert_eq!(sanitize_name(&multibyte).chars().count(), MAX_NAME_CHARS);
         assert_eq!(sanitize_name("  홍길동  "), "홍길동");
+    }
+
+    fn korean_name_of_max_length() -> String {
+        (0..MAX_NAME_CHARS)
+            .map(|index| char::from_u32(0xAC00 + index as u32).expect("hangul syllable"))
+            .collect()
+    }
+
+    #[test]
+    fn korean_name_at_max_length_passes_sanitize_name_unchanged() {
+        let name = korean_name_of_max_length();
+        assert_eq!(name.chars().count(), MAX_NAME_CHARS);
+        assert_eq!(sanitize_name(&name), name);
+        assert_eq!(sanitize_name(&format!("  {name}  ")), name);
+        let longer = format!("{name}가나다");
+        assert_eq!(sanitize_name(&longer), name);
+    }
+
+    #[test]
+    fn korean_name_survives_hello_and_joined_broadcast() {
+        let name = korean_name_of_max_length();
+        let mut server = GameServer::new(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 4,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut clients = vec![TestClient::new(addr, 501), TestClient::new(addr, 502)];
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |_, clients| {
+            clients.iter().all(|client| client.renet.is_connected())
+        });
+        clients[0].send(RELIABLE, &ClientMessage::Hello { name: name.clone() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 1 && clients[0].welcome().is_some()
+        });
+        let expected_joined = ServerMessage::Joined {
+            id: 501,
+            name: name.clone(),
+        };
+        clients[1].send(RELIABLE, &ClientMessage::Hello { name: "Second".to_string() });
+        wait_until(&mut server, &mut clients, Duration::from_secs(5), |server, clients| {
+            server.player_count() == 2
+                && clients[1].welcome().is_some()
+                && clients[1].messages.contains(&expected_joined)
+        });
+        let activity = server.take_activity();
+        assert!(activity.iter().any(|entry| matches!(
+            entry,
+            Activity::Joined { id: 501, name: joined, .. } if *joined == name
+        )));
+        assert!(clients[0].messages.iter().any(|message| matches!(
+            message,
+            ServerMessage::Joined { id: 502, name: joined } if joined == "Second"
+        )));
     }
 
     #[test]
