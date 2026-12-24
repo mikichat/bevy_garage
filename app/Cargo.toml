@@ -16,3 +16,7 @@ bevy_garage_camera = { workspace = true }
 bevy_garage_net_client = { workspace = true }
 bevy_garage_p2p = { path = "../p2p" }
 bevy_garage_server = { path = "../server" }
+
+# Embeds the icon and version info into BevyGarage.exe (Windows builds only).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
