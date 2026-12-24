@@ -4,7 +4,7 @@ mod gate;
 mod net;
 mod notice;
 mod rules;
-mod ui;
+pub mod ui;
 
 pub use net::Network;
 pub use ui::{Drafts, UiRequest};

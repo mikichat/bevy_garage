@@ -1,12 +1,15 @@
 // 디버그 빌드 전용 시험 도구: BEVY_GARAGE_TEST_PLAN 파일의 명령을 차례로 실행해 창 조작 없이 방을 시험한다
 use crate::menu::{
     flow::{Event, Screen},
+    ui::MenuButton,
     Drafts, Menu, MenuSet, UiRequest,
 };
+use crate::update::UpdateStatus;
 use bevy::{
     log::{info, warn},
     prelude::*,
     render::view::screenshot::{save_to_disk, Screenshot},
+    ui_widgets::Activate,
 };
 use std::{
     collections::VecDeque,
@@ -33,6 +36,10 @@ enum Command {
     WaitFile(PathBuf),
     /// Creates an empty file, to signal the other game.
     Touch(PathBuf),
+    /// Waits until an update is downloaded and checked.
+    WaitUpdate,
+    /// Presses the update button of the start menu.
+    PressUpdate,
     StartGame,
     Pause,
     Resume,
@@ -66,6 +73,8 @@ fn parse(text: &str) -> Result<Vec<Command>, String> {
             }
             "wait_file" => Command::WaitFile(PathBuf::from(rest)),
             "touch" => Command::Touch(PathBuf::from(rest)),
+            "wait_update" => Command::WaitUpdate,
+            "press_update" => Command::PressUpdate,
             "start" => Command::StartGame,
             "pause" => Command::Pause,
             "resume" => Command::Resume,
@@ -129,10 +138,13 @@ impl Plugin for AutoplayPlugin {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive(
     mut commands: Commands,
     mut autoplay: ResMut<Autoplay>,
     menu: Res<Menu>,
+    update: Res<UpdateStatus>,
+    buttons: Query<(Entity, &MenuButton)>,
     mut drafts: ResMut<Drafts>,
     mut requests: MessageWriter<UiRequest>,
     mut exit: MessageWriter<AppExit>,
@@ -148,6 +160,7 @@ fn drive(
         Command::WaitScreen(screen) => menu.0.screen == *screen,
         Command::WaitPlayers(count) => menu.0.players == *count,
         Command::WaitFile(path) => path.exists(),
+        Command::WaitUpdate => matches!(*update, UpdateStatus::Ready { .. }),
         Command::WriteCode(path) => match &menu.0.room_code {
             Some(code) => {
                 if let Err(error) = fs::write(path, code.to_string()) {
@@ -204,6 +217,13 @@ fn drive(
                 warn!("signal file not written: {error}");
             }
         }
+        Command::PressUpdate => {
+            for (entity, button) in &buttons {
+                if *button == MenuButton::InstallUpdate {
+                    commands.trigger(Activate { entity });
+                }
+            }
+        }
         Command::StartGame => {
             requests.write(UiRequest(Event::StartGame));
         }
@@ -223,6 +243,7 @@ fn drive(
         | Command::WaitScreen(_)
         | Command::WaitPlayers(_)
         | Command::WaitFile(_)
+        | Command::WaitUpdate
         | Command::WriteCode(_) => {}
     }
 }
