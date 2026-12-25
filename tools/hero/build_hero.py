@@ -25,6 +25,7 @@ sys.path.insert(0, str(REPO / "tools" / "npc_3d"))
 import geometry as G  # noqa: E402
 import rig as RG  # noqa: E402
 import glb_writer as GW  # noqa: E402
+from scipy import sparse  # noqa: E402
 from scipy.spatial import cKDTree  # noqa: E402
 
 PACKS = Path("C:/Users/cmy/bevy_garage/target/hero/packs")
@@ -65,15 +66,20 @@ ASYM_TARGETS = {          # 좌우를 조금 다르게 (완전 대칭 방지)
     "asym-eye-1-r": 0.05,
 }
 TARGET_HEIGHT_M = 1.78    # 신발 포함 키
-ARM_OUT_DEG = 15.0        # bind 자세에서 팔을 몸 바깥으로 벌린 각
+ARM_OUT_DEG = 6.5         # bind 자세에서 팔을 몸 바깥으로 벌린 각 (수직에서, 5~8도)
+ANKLE_X_DM = 1.0          # 두 발목 중심 사이 거리의 절반 (dm). 발 중심 간격 약 0.2 m
 ELBOW_BEND_DEG = -10.0    # 팔꿈치 굽힘 (음수 = 앞쪽)
 FINGER_CURL_DEG = 25.0    # 손가락 굽힘 (마디 배율 1, 1.6, 1.2)
 CLEAR_TOL_DM = 0.02       # 옷이 몸을 뚫었다고 볼 깊이 (dm, 0.2 mm)
 CLEAR_MARGIN_DM = 0.03    # 뚫림 보정 뒤 남기는 여유 (dm, 0.3 mm)
 CLEAR_CAP_DM = 0.15       # 뚫림 보정으로 한 정점이 옮겨질 수 있는 최대 거리 (dm, 1.5 cm)
 FIX_PASSES = 20           # 뚫림 보정 반복 횟수 (자세 4개를 번갈아 확인)
-TEX_MAX = 1024            # 원본 자료 텍스처를 쓸 때 최대 변
-TEX_MAX_MAP = 1024        # H2 법선·ORM 을 넣을 때 최대 변 (GLB 12 MB 상한)
+TEX_SIZE = 1024           # 모든 재질의 base·normal·orm 한 변 (같은 크기, GLB 12 MB 상한)
+NORMAL_STRENGTH = 0.5     # 법선 맵의 XY 세기 배율 (1 = 원본)
+SLEEVE_EASE_DM = 0.22     # 팔 옆 소매의 몸 법선 방향 여유 (dm, 2.2 cm)
+ARMPIT_LATERAL_DM = 0.2   # 겨드랑이 띠의 옷을 옆으로 넓히는 양 (dm, 2 cm)
+SPIKE_DMAX_DM = 0.25      # 어깨 띠에서 옷이 몸 표면에서 떨어질 최대 거리 (dm), 넘으면 눌러 내린다
+SHOULDER_SMOOTH = 12      # 어깨 띠 가중치를 이웃과 섞는 횟수
 HAIR_VARIANT = "short02"  # 머리 모델 이름 (--hair 와 같게 맞춘다)
 MOTION_POSES = ["stand", "walk", "run", "jump_arms"]
 MATERIAL_ORDER = ["skin", "eyes", "eyelashes", "teeth", "hair", "outfit", "shoes"]
@@ -267,6 +273,36 @@ def top4_dense(W):
     return dense_from_top4(idx, w, W.shape[1])
 
 
+def smooth_band_weights(W16, V, BF, band, iters=SHOULDER_SMOOTH):
+    """어깨 띠 정점의 관절 가중치를 이웃과 섞어 부드럽게 한다 (팔을 올릴 때 늘어나는 모서리를 줄인다)."""
+    n = len(V)
+    e = np.concatenate([BF[:, [0, 1]], BF[:, [1, 2]], BF[:, [2, 0]]])
+    rows = np.concatenate([e[:, 0], e[:, 1]])
+    cols = np.concatenate([e[:, 1], e[:, 0]])
+    A = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
+    deg = np.maximum(np.asarray(A.sum(axis=1)).reshape(-1), 1.0)
+    W = W16.copy()
+    for _ in range(iters):
+        avg = (A @ W) / deg[:, None]
+        W[band] = 0.5 * W[band] + 0.5 * avg[band]
+    return W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
+
+
+def covered_body(Vb_all, nrm_b, outfit_pos, cand):
+    """소매가 덮은 몸 정점: 몸 법선 쪽 0.35 dm 안에 옷 정점이 있으면 가려진 것으로 본다 (손목 쪽 피부가 소매 밖으로 나오지 않게)."""
+    tree = cKDTree(outfit_pos)
+    covered = np.zeros(len(Vb_all), dtype=bool)
+    for i in np.nonzero(cand)[0]:
+        nb = tree.query_ball_point(Vb_all[i], 0.35)
+        if not nb:
+            continue
+        q = outfit_pos[nb] - Vb_all[i]
+        dist = np.linalg.norm(q, axis=1)
+        cos = (q @ nrm_b[i]) / np.maximum(dist, 1e-9)
+        covered[i] = bool(np.any((cos > 0.8) & (dist > 0.08)))
+    return covered
+
+
 def build_model(hair):
     """형상·골격·옷 맞춤·세분·뚫림 보정을 거쳐 부분 메시 목록을 돌려준다 (단위 dm, 아직 m 로 바꾸지 않음)."""
     tindex = find_target_files()
@@ -277,13 +313,19 @@ def build_model(hair):
 
     srig = RG.load_std_rig(DATA / "rigs/standard/rig.default.json",
                            DATA / "rigs/standard/weights.default.json", base, V)
-    locals_bind = RG.bind_locals(srig, ARM_OUT_DEG, ELBOW_BEND_DEG, FINGER_CURL_DEG)
+    locals_bind = RG.bind_locals(srig, ARM_OUT_DEG, ELBOW_BEND_DEG, FINGER_CURL_DEG, ANKLE_X_DM)
     Rb, Pb = RG.fk(srig, locals_bind)
     J16 = np.stack([Pb[srig.index[RG.JOINT_SRC_BONE[j]]] for j in RG.JOINTS])
     W_full = srig.W
     W16_raw, unmapped = RG.joint_weights(W_full, srig)
-    W16_base = top4_dense(W16_raw)
     Vbind_all = RG.dqs_pose(V, W_full, srig, Rb, Pb)
+    # 어깨 띠 가중치 부드럽게 (몸과 옷이 같은 가중치를 쓴다)
+    xb, yb = np.abs(Vbind_all[:, 0]), Vbind_all[:, 1]
+    band_w = (xb > 1.2) & (xb < 2.6) & (yb > 4.4) & (yb < 6.6)
+    W16_base = top4_dense(smooth_band_weights(W16_raw, Vbind_all, BF, band_w))
+    occ = occluded_faces(Vbind_all, BF)
+    BFr = BF[~occ]
+    S0, Sn0 = body_samples(Vbind_all, BFr)
 
     clo = []
     for d in clothes_definitions(hair):
@@ -291,13 +333,38 @@ def build_model(hair):
         o = G.parse_obj(mh.obj_file)
         assert (o.ft >= 0).all(), f"UV 없는 면: {d['name']}"
         rest = G.fit_mhclo(mh, V)
-        Wc = G.transfer_mhclo(mh, W_full)
-        bind = RG.dqs_pose(rest, Wc, srig, Rb, Pb)
-        W16c, _ = RG.joint_weights(Wc, srig)
-        clo.append(dict(d, pos=bind, UV=o.vt, F=o.fv, FT=o.ft, W=top4_dense(W16c),
-                        delete=mh.delete_verts))
+        bind = RG.dqs_pose(rest, G.transfer_mhclo(mh, W_full), srig, Rb, Pb)
+        Wc = top4_dense(G.transfer_mhclo(mh, W16_base))
+        uv = o.vt.copy()
+        if d["name"] == "eyelashes":
+            uv[:, 0] *= 0.5                      # 속눈썹은 아틀라스 왼쪽 절반
+        elif d["name"] == "eyebrow":
+            uv[:, 0] = 0.5 + 0.5 * uv[:, 0]      # 눈썹은 아틀라스 오른쪽 절반
+        if d["name"] == "outfit":
+            # 어깨·위팔 띠의 솟은 조각(견장 끈 등)은 몸 표면에서 SPIKE_DMAX_DM 을 넘지 못하게 눌러 내린다
+            _, k = penetration(bind, S0, Sn0)
+            dout = np.sum((bind - S0[k]) * Sn0[k], axis=1)
+            band = (np.abs(bind[:, 0]) > 1.2) & (bind[:, 1] > 4.5) & (bind[:, 1] < 7.0)
+            over = band & (dout > SPIKE_DMAX_DM)
+            bind[over] -= Sn0[k][over] * (dout[over] - SPIKE_DMAX_DM)[:, None]
+            # 팔을 몸 옆으로 내리면 소매가 옆구리를 파고든다. 팔·어깨 띠 옷에 몸 법선 방향 여유를 준다
+            _, k2 = penetration(bind, S0, Sn0)
+            wx = np.clip((np.abs(bind[:, 0]) - 1.4) / 0.3, 0.0, 1.0)
+            wy = ((bind[:, 1] > 1.5) & (bind[:, 1] < 6.4)).astype(np.float64)
+            bind += Sn0[k2] * (SLEEVE_EASE_DM * wx * wy)[:, None]
+            # 겨드랑이 틈: 팔이 몸에 가까워 생기는 좁은 틈을 옆으로 넓힌다 (몸 쪽 면이 아니라 바깥 방향)
+            ax = np.abs(bind[:, 0])
+            arm_pit = (ax > 1.6) & (ax < 2.4) & (bind[:, 1] > 3.8) & (bind[:, 1] < 5.8)
+            bind[arm_pit, 0] += np.sign(bind[arm_pit, 0]) * ARMPIT_LATERAL_DM
+        clo.append(dict(d, pos=bind, UV=uv, F=o.fv, FT=o.ft, W=Wc, delete=mh.delete_verts))
 
-    del_all = np.unique(np.concatenate([c["delete"] for c in clo if c["name"] in ("outfit", "shoes")]))
+    # 소매 안 피부: 옷이 덮은 몸 정점은 지운다 (손목 쪽 피부가 소매 끝으로 나오지 않게)
+    outfit_pos = next(c["pos"] for c in clo if c["name"] == "outfit")
+    nrm_b = G.smooth_normals(Vbind_all, BF)
+    cand = (np.abs(Vbind_all[:, 0]) > 1.6) & (Vbind_all[:, 1] > 2.0) & (Vbind_all[:, 1] < 6.6)
+    cov = covered_body(Vbind_all, nrm_b, outfit_pos, cand)
+    del_all = np.unique(np.concatenate([c["delete"] for c in clo if c["name"] in ("outfit", "shoes")]
+                                       + [np.nonzero(cov)[0]]))
     Vb, UVb, Fb, FTb, used = G.cut_body(Vbind_all, base.vt, BF, BFT, del_all)
     body = dict(name="skin", mat="skin", sub=True, pos=Vb, UV=UVb, F=Fb, FT=FTb, W=W16_base[used])
 
@@ -310,15 +377,13 @@ def build_model(hair):
             Vf, UVf, Ff, Wf = G.corner_mesh(p["pos"], p["UV"], p["F"], p["FT"], p["W"])
         parts.append(dict(name=p["name"], mat=p["mat"], pos=Vf, UV=UVf, F=Ff, W=top4_dense(Wf)))
 
-    # 뚫림 기준 면: 몸 안에 묻힌 면(팔 뿌리 등)은 뺀다
-    occ = occluded_faces(Vbind_all, BF)
-    BFr = BF[~occ]
     fit_parts = [p for p in parts if p["name"] in ("outfit", "shoes", "hair")]
     clip_before = fix_clearance(fit_parts, Vbind_all, W16_base, BFr, J16)
     _, clip_after = penetration_map(MOTION_POSES, fit_parts, Vbind_all, W16_base, BFr, J16)
     return dict(V=V, macro=macro, srig=srig, J16=J16, parts=parts, fit_parts=fit_parts,
                 clip_before=clip_before, clip_after=clip_after, unmapped=unmapped,
-                W16_base=W16_base, BF=BFr, Vbind_all=Vbind_all, occluded=int(occ.sum()))
+                W16_base=W16_base, BF=BFr, Vbind_all=Vbind_all, occluded=int(occ.sum()),
+                covered=int(cov.sum()))
 
 
 def finalize_parts(parts):
@@ -347,12 +412,13 @@ def finalize_parts(parts):
 
 
 def to_meters(final, J16):
-    """dm -> m 로 바꾸고, 발바닥 가운데를 원점으로, 신발 포함 키를 TARGET_HEIGHT_M 로 맞춘다."""
+    """dm -> m 로 바꾸고, 두 발바닥 가운데를 원점으로, 신발 포함 키를 TARGET_HEIGHT_M 로 맞춘다."""
     allp = np.concatenate([m["pos"] for m in final.values()]) * 0.1
     ymin, ymax = allp[:, 1].min(), allp[:, 1].max()
     k = TARGET_HEIGHT_M / (ymax - ymin)
-    feet = (J16[RG.JOINT_INDEX["foot_L"]] + J16[RG.JOINT_INDEX["foot_R"]]) * 0.5 * 0.1
-    origin = np.array([feet[0], ymin, feet[2]])
+    sole = final["shoes"]["pos"]
+    bottom = sole[sole[:, 1] * 0.1 < ymin + 0.02]  # 신발 바닥 2 cm 안의 정점
+    origin = np.array([bottom[:, 0].mean() * 0.1, ymin, bottom[:, 2].mean() * 0.1])
     for m in final.values():
         m["pos"] = (m["pos"] * 0.1 - origin) * k
     Jm = (J16 * 0.1 - origin) * k
@@ -382,62 +448,94 @@ def _encode(im):
     if im.mode == "RGBA":
         im.save(buf, format="PNG")
         return buf.getvalue(), "image/png"
-    im.convert("RGB").save(buf, format="JPEG", quality=90)
+    im.convert("RGB").save(buf, format="JPEG", quality=92)
     return buf.getvalue(), "image/jpeg"
 
 
+def _load_tex(kind, mat, fallback):
+    """tex 폴더의 H2 결과 한 장 (png 우선, 없으면 jpg). 없으면 fallback 원본 경로 (있으면)."""
+    for ext in ("png", "jpg"):
+        p = TEX_DIR / f"{mat}_{kind}.{ext}"
+        if p.exists():
+            return Image.open(io.BytesIO(p.read_bytes())), "H2"
+    if fallback is not None and Path(fallback).exists():
+        return Image.open(fallback), "원본"
+    return None, None
+
+
+def _fit(im, size, keep_alpha):
+    """정사각 size 로 맞춘다. 알파는 원하면 유지한다."""
+    if im is None:
+        return None
+    im = im.convert("RGBA" if keep_alpha else "RGB").resize(size, Image.LANCZOS)
+    return im
+
+
+def _normal_strength(im, s):
+    """법선 맵의 XY 세기를 s 배로 한다 (Z 는 그대로). 1 이면 원본."""
+    a = np.asarray(im.convert("RGB")).astype(np.float32) / 255.0
+    a[..., :2] = 0.5 + (a[..., :2] - 0.5) * s
+    return Image.fromarray(np.clip(a * 255 + 0.5, 0, 255).astype(np.uint8), "RGB")
+
+
+def _orm(ao_im, size, mat):
+    """ORM: R=AO, G=거칠기, B=금속성 (0). AO 가 없으면 1."""
+    a = ao_im.convert("L") if ao_im is not None else Image.new("L", size, 255)
+    g = Image.new("L", size, int(round(ROUGHNESS[mat] * 255)))
+    b = Image.new("L", size, 0)
+    return Image.merge("RGB", (a, g, b))
+
+
+def eyelash_images():
+    """속눈썹과 눈썹을 한 아틀라스 (왼쪽 속눈썹, 오른쪽 눈썹). 두 칸 모두 TEX_SIZE 정사각."""
+    S = (TEX_SIZE, TEX_SIZE)
+    A = ASSETS
+    lash, s1 = _load_tex("base", "eyelashes", A / "eyelashes/eyelashes01/eyelashes01.png")
+    brow, s2 = _load_tex("base", "eyebrows", A / "eyebrows/eyebrow001/eyebrow001.png")
+    ln, _ = _load_tex("normal", "eyelashes", None)
+    lo, _ = _load_tex("orm", "eyelashes", None)
+    lash = _fit(lash, S, True)
+    brow = _fit(brow, S, True)
+    base = Image.new("RGBA", (2 * S[0], S[1]))
+    base.paste(lash, (0, 0))
+    base.paste(brow, (S[0], 0))
+    nrm = _fit(ln, S, False) if ln is not None else Image.new("RGB", S, (128, 128, 255))
+    nrm_atlas = Image.new("RGB", (2 * S[0], S[1]))
+    nrm_atlas.paste(nrm, (0, 0))
+    nrm_atlas.paste(nrm, (S[0], 0))
+    ao = _fit(lo, S, False) if lo is not None else None
+    orm_one = _orm(ao, S, "eyelashes")
+    orm_atlas = Image.new("RGB", (2 * S[0], S[1]))
+    orm_atlas.paste(orm_one, (0, 0))
+    orm_atlas.paste(orm_one, (S[0], 0))
+    src = f"속눈썹 {s1 or '기본'}, 눈썹 {s2 or '기본'}"
+    return {"base": _encode(base), "normal": _encode(nrm_atlas), "orm": _encode(orm_atlas)}, True, src
+
+
 def material_images(mat, src):
-    """재질 텍스처 세 장. H2 결과(tex 폴더)가 있으면 그것, 없으면 원본 자료로 만든다."""
+    """재질 텍스처 세 장 (모두 TEX_SIZE 정사각). H2 결과가 있으면 그것, 없으면 원본 자료로 만든다."""
+    if mat == "eyelashes":
+        return eyelash_images()
     diffuse, normal, ao, alpha_wanted = src
-    out, note = {}, {}
     prefix = mat
     if mat == "hair" and HAIR_VARIANT == "short04" and any(TEX_DIR.glob("hair04_base.*")):
         prefix = "hair04"  # short04 전용 H2 결과가 있으면 그것을 쓴다
-    for kind in ("base", "normal", "orm"):
-        for ext in ("png", "jpg"):
-            p = TEX_DIR / f"{prefix}_{kind}.{ext}"
-            if p.exists():
-                data = p.read_bytes()
-                mime = "image/png" if ext == "png" else "image/jpeg"
-                if kind != "base" and Image.open(io.BytesIO(data)).size[0] > TEX_MAX_MAP:
-                    # 법선·ORM 은 1024 로 줄여 GLB 12 MB 상한을 지킨다 (base 는 그대로 둔다)
-                    im = Image.open(io.BytesIO(data)).convert("RGB")
-                    im = im.resize((TEX_MAX_MAP, TEX_MAX_MAP), Image.LANCZOS)
-                    data, mime = _encode(im)
-                out[kind] = (data, mime)
-                note[kind] = "H2"
-                break
-    if "base" in out:
-        im = Image.open(io.BytesIO(out["base"][0]))
-        has_alpha = "A" in im.mode or "transparency" in im.info
-        size = im.size
-    else:
-        im = Image.open(diffuse)
-        has_alpha = "A" in im.mode or "transparency" in im.info
-        im = im.convert("RGBA" if (alpha_wanted and has_alpha) else "RGB")
-        im.thumbnail((TEX_MAX, TEX_MAX), Image.LANCZOS)
-        out["base"] = _encode(im)
-        note["base"] = "원본"
-        size = im.size
-    if "normal" not in out:
-        if normal is not None:
-            nim = Image.open(normal).convert("RGB").resize(size, Image.LANCZOS)
-            note["normal"] = "원본"
-        else:
-            nim = Image.new("RGB", size, (128, 128, 255))
-            note["normal"] = "평평"
-        out["normal"] = _encode(nim)
-    if "orm" not in out:
-        if ao is not None:
-            a = Image.open(ao).convert("L").resize(size, Image.LANCZOS)
-            note["orm"] = "원본"
-        else:
-            a = Image.new("L", size, 255)
-            note["orm"] = "기본"
-        g = Image.new("L", size, int(round(ROUGHNESS[mat] * 255)))
-        b = Image.new("L", size, 0)
-        out["orm"] = _encode(Image.merge("RGB", (a, g, b)))
-    return out, bool(has_alpha and mat in ALPHA_MATERIALS), note
+    S = (TEX_SIZE, TEX_SIZE)
+    bim, bsrc = _load_tex("base", prefix, diffuse)
+    if bim is None:
+        raise FileNotFoundError(f"기본 텍스처 없음: {mat}")
+    has_alpha = "A" in bim.mode or "transparency" in bim.info
+    keep = bool(has_alpha and alpha_wanted)
+    base_im = _fit(bim, S, keep)
+    nim, nsrc = _load_tex("normal", prefix, normal)
+    if nim is None:
+        nim, nsrc = Image.new("RGB", S, (128, 128, 255)), "평평"
+    nim = _normal_strength(_fit(nim, S, False), NORMAL_STRENGTH)
+    oim, osrc = _load_tex("orm", prefix, ao)
+    orm_im = _orm(_fit(oim, S, False) if oim is not None else None, S, mat) if oim is None else _fit(oim, S, False)
+    src_note = {"base": bsrc, "normal": nsrc, "orm": osrc or "기본"}
+    alpha = bool(keep and mat in ALPHA_MATERIALS)
+    return {"base": _encode(base_im), "normal": _encode(nim), "orm": _encode(orm_im)}, alpha, src_note
 
 
 def write_glb(final, Jm, textures, out_path):

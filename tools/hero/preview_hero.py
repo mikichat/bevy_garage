@@ -68,11 +68,19 @@ class Glb:
 
 
 def sample_tex(tex, uv):
-    """uv (n,2) 에서 가장 가까운 텍셀을 고른다 (GLB 의 uv 는 이미 V 뒤집힌 상태)."""
+    """uv (n,2) 에서 쌍선형으로 텍스처를 읽는다 (GLB 의 uv 는 이미 V 뒤집힌 상태, 가로로 감싼다)."""
     h, w = tex.shape[:2]
-    x = np.clip((uv[:, 0] % 1.0) * w, 0, w - 1).astype(np.int64)
-    y = np.clip((uv[:, 1] % 1.0) * h, 0, h - 1).astype(np.int64)
-    return tex[y, x]
+    x = (uv[:, 0] % 1.0) * w - 0.5
+    y = np.clip((uv[:, 1] % 1.0) * h - 0.5, 0, h - 1.001)
+    x0 = np.floor(x).astype(np.int64) % w
+    x1 = (x0 + 1) % w
+    y0 = np.floor(y).astype(np.int64)
+    y1 = np.minimum(y0 + 1, h - 1)
+    fx = (x - np.floor(x))[:, None]
+    fy = (y - np.floor(y))[:, None]
+    top = tex[y0, x0] * (1 - fx) + tex[y0, x1] * fx
+    bot = tex[y1, x0] * (1 - fx) + tex[y1, x1] * fx
+    return top * (1 - fy) + bot * fy
 
 
 def skeleton(glb):
@@ -162,9 +170,15 @@ def look_at(cam, target):
     return f, r, u
 
 
+SUPERSAMPLE = 2  # 2배로 그린 뒤 줄여 계단을 없앤다
+
+
 def render(prims, mats, cam, target, size, fov_deg, out_path):
-    """소프트웨어 z 버퍼 렌더. prims 는 skin_primitives 결과, mats 는 재질별 (base, normal, alphaMode, cutoff)."""
-    W, H = size
+    """소프트웨어 z 버퍼 렌더. prims 는 skin_primitives 결과, mats 는 재질별 (base, normal, alphaMode, cutoff).
+
+    SUPERSAMPLE 배로 그린 뒤 size 로 줄여 저장한다.
+    """
+    W, H = size[0] * SUPERSAMPLE, size[1] * SUPERSAMPLE
     f, r, u = look_at(cam, target)
     focal = 0.5 * H / np.tan(np.radians(fov_deg) * 0.5)
     frags = []
@@ -188,7 +202,11 @@ def render(prims, mats, cam, target, size, fov_deg, out_path):
         e1 = s[:, 1] - s[:, 0]
         e2 = s[:, 2] - s[:, 0]
         area = 0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
-        m = np.clip(np.ceil(2.0 * np.sqrt(area)), 1, 40).astype(np.int64)
+        l01 = np.linalg.norm(s[:, 1] - s[:, 0], axis=1)
+        l02 = np.linalg.norm(s[:, 2] - s[:, 0], axis=1)
+        l12 = np.linalg.norm(s[:, 2] - s[:, 1], axis=1)
+        lmax = np.maximum(np.maximum(l01, l02), l12)
+        m = np.clip(np.ceil(np.maximum(2.0 * np.sqrt(area), 2.0 * lmax)), 1, 60).astype(np.int64)
         keep_ok = ok & (area > 1e-6)
         for mm in np.unique(m[keep_ok]):
             tri = np.nonzero(keep_ok & (m == mm))[0]
@@ -226,7 +244,7 @@ def render(prims, mats, cam, target, size, fov_deg, out_path):
         pix = py * W + px
         chunks.append((pix, dz, pi, bw, uv, tri_v))
     if not chunks:
-        Image.fromarray((out * 255).astype(np.uint8)).save(out_path)
+        _save(out, size, out_path)
         return
     pix = np.concatenate([x[0] for x in chunks])
     dz = np.concatenate([x[1] for x in chunks])
@@ -242,6 +260,7 @@ def render(prims, mats, cam, target, size, fov_deg, out_path):
     # 4) 가려지지 않은 점마다 색·법선맵·간단한 조명
     light = np.array([0.45, 0.8, 0.65]); light /= np.linalg.norm(light)
     fill = np.array([-0.6, 0.2, 0.5]); fill /= np.linalg.norm(fill)
+    back = np.array([0.2, 0.4, -1.0]); back /= np.linalg.norm(back)  # 뒷면 빛
     color = np.zeros((len(sel), 3))
     for pi in np.unique(pid[sel]):
         m = np.nonzero(pid[sel] == pi)[0]
@@ -261,10 +280,16 @@ def render(prims, mats, cam, target, size, fov_deg, out_path):
         Nm = ts[:, :1] * T + ts[:, 1:2] * Bv + ts[:, 2:3] * N
         Nm /= np.maximum(np.linalg.norm(Nm, axis=1, keepdims=True), 1e-9)
         col = sample_tex(base[..., :3], uv[g_idx])
-        diff = np.maximum(Nm @ light, 0) * 0.75 + np.maximum(Nm @ fill, 0) * 0.25 + 0.28
+        diff = np.maximum(Nm @ light, 0) * 0.75 + np.maximum(Nm @ fill, 0) * 0.25 + np.maximum(Nm @ back, 0) * 0.35 + 0.28
         color[m] = col * diff[:, None]
     out.reshape(-1, 3)[pix[sel]] = np.clip(color, 0, 1)
-    Image.fromarray((np.clip(out, 0, 1) * 255).astype(np.uint8)).save(out_path)
+    _save(out, size, out_path)
+
+
+def _save(out, size, out_path):
+    """줄여서(LANCZOS) PNG 로 저장한다."""
+    im = Image.fromarray((np.clip(out, 0, 1) * 255).astype(np.uint8))
+    im.resize(size, Image.LANCZOS).save(out_path)
 
 
 def main():
@@ -284,21 +309,19 @@ def main():
         p["mat"] = mat_names[p["mat"]]
     bind_map = {mat_names[i]: mats[i] for i in range(len(mats))}
 
-    body_c = np.array([0.0, 0.95, 0.1])
-    views = [
-        ("front", 0.0, body_c, 3.2, (640, 800)),
-        ("three_quarter", 45.0, body_c, 3.2, (640, 800)),
-        ("side", 90.0, body_c, 3.2, (640, 800)),
-        ("back", 180.0, body_c, 3.2, (640, 800)),
-    ]
-    head = J[RG.JOINT_INDEX["head"]] + np.array([0.0, 0.07, 0.0])
+    body_c = np.array([0.0, 0.9, 0.1])
+    head_c = J[RG.JOINT_INDEX["head"]] + np.array([0.0, -0.05, 0.0])  # 턱부터 머리 꼭대기까지
     hand = J[RG.JOINT_INDEX["hand_L"]]
-    cam_list = []
-    for name, yaw, tgt, dist, size in views:
-        cam_list.append((name, yaw, tgt, dist, size, 30.0, None))
-    cam_list.append(("face", 20.0, head, 0.42, (640, 640), 30.0, None))
-    cam_list.append(("hand", 20.0, hand, 0.45, (640, 640), 30.0, None))
-    for name, yaw, tgt, dist, size, fov, _ in cam_list:
+    cam_list = [
+        ("front", 0.0, body_c, 3.7, (640, 800), 30.0),
+        ("three_quarter", 45.0, body_c, 3.7, (640, 800), 30.0),
+        ("side", 90.0, body_c, 3.7, (640, 800), 30.0),
+        ("back", 180.0, body_c, 3.7, (640, 800), 30.0),
+        ("face_front", 0.0, head_c, 0.72, (640, 640), 30.0),
+        ("face_three_quarter", 40.0, head_c, 0.72, (640, 640), 30.0),
+        ("hand", 20.0, hand, 0.45, (640, 640), 30.0),
+    ]
+    for name, yaw, tgt, dist, size, fov in cam_list:
         cam = tgt + dist * np.array([np.sin(np.radians(yaw)), 0.0, np.cos(np.radians(yaw))])
         render(bind, bind_map, cam, tgt, size, fov, out_dir / f"{name}.png")
         print("그림", out_dir / f"{name}.png")
@@ -310,7 +333,7 @@ def main():
             p["mat"] = mat_names[p["mat"]]
         yaw = 30.0
         tgt = body_c
-        cam = tgt + 3.4 * np.array([np.sin(np.radians(yaw)), 0.0, np.cos(np.radians(yaw))])
+        cam = tgt + 3.7 * np.array([np.sin(np.radians(yaw)), 0.0, np.cos(np.radians(yaw))])
         name = f"pose_{kind}"
         render(prims, bind_map, cam, tgt, (640, 800), 30.0, out_dir / f"{name}.png")
         print("그림", out_dir / f"{name}.png")
