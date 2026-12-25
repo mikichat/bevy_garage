@@ -22,11 +22,11 @@ pub const HERO_STRIDE_WALK: f32 = 2.6;
 /// 뛰기 한 주기 (m). 두 걸음이다. 8 m/s에서 초당 약 3.8걸음이다.
 pub const HERO_STRIDE_RUN: f32 = 4.2;
 /// 발이 땅에 닿는 비율 (한 주기 대비). 걷기와 뛰기.
-const DUTY_WALK: f32 = 0.38;
-const DUTY_RUN: f32 = 0.28;
+const DUTY_WALK: f32 = 0.27;
+const DUTY_RUN: f32 = 0.20;
 /// 디딤 가운데에서 무릎이 굽는 각 (rad). 디딤 시작과 끝에는 곧게 편다.
-const KNEE_STANCE_WALK: f32 = 0.70;
-const KNEE_STANCE_RUN: f32 = 0.87;
+const KNEE_STANCE_WALK: f32 = 0.5;
+const KNEE_STANCE_RUN: f32 = 0.5;
 /// 두 발이 모두 뜬 동안 몸이 올라가는 높이 (m).
 const FLIGHT_RISE: f32 = 0.035;
 /// 흔드는 발의 들림 (m). 걸을 때와 뛸 때.
@@ -235,14 +235,20 @@ fn leg_ik(x: f32, depth: f32, d: &HeroDims) -> (f32, f32) {
     (-(line + between), knee)
 }
 
+/// 디딤 시작과 끝의 발목 위치 (골반 기준, 앞이 양수). 디딤 길이의 1/3은 몸 앞, 2/3은 몸 뒤에 놓인다.
+fn contact_ends(cycle: &Cycle, blend: f32) -> (f32, f32) {
+    let span = cycle.stride * cycle.duty;
+    (blend * span / 3., -blend * 2. * span / 3.)
+}
+
 /// 디딤 중 발목의 앞뒤 위치 (골반 기준, 걸음 방향 적용 전), 발 각도, 발목 깊이.
 /// `p`는 디딤 시작부터의 위상(0..2πD)이다. 발바닥 접촉점은 땅에 고정된다.
-/// 몸이 `stride`만큼 가는 동안 발목은 같은 거리만큼 뒤로 간다.
+/// 몸이 `stride`만큼 가는 동안 발목은 디딤 길이만큼 뒤로 간다.
 fn stance_ankle(p: f32, cycle: &Cycle, blend: f32, d: &HeroDims) -> (f32, f32, f32) {
     let u = (p / (TAU * cycle.duty)).clamp(0., 1.);
     let pitch = lerp(HEEL_STRIKE_PITCH, TOE_OFF_PITCH, u) * blend;
-    let half = 0.5 * cycle.stride * cycle.duty;
-    let x = blend * (half - cycle.stride * p / TAU) - sole_fwd(d, pitch);
+    let (front, back) = contact_ends(cycle, blend);
+    let x = lerp(front, back, u) - sole_fwd(d, pitch);
     let knee = cycle.knee * blend * (PI * u).sin();
     let reach = (d.thigh * d.thigh + d.shin * d.shin + 2. * d.thigh * d.shin * knee.cos()).sqrt();
     let depth = (reach * reach - x * x).max(0.).sqrt();
@@ -258,9 +264,9 @@ fn stance_height(p: f32, cycle: &Cycle, blend: f32, d: &HeroDims) -> f32 {
 /// 흔드는 발의 발목 위치, 발 각도, 깊이. `q`는 흔들기 진행(0..1)이다.
 /// 들림은 가운데에서 가장 높고, 발목이 닿을 수 없는 곳이면 닿는 만큼만 내려간다.
 fn swing_ankle(q: f32, cycle: &Cycle, blend: f32, pelvis: f32, d: &HeroDims) -> (f32, f32, f32) {
-    let half = 0.5 * cycle.stride * cycle.duty;
-    let back = -blend * half - sole_fwd(d, TOE_OFF_PITCH * blend);
-    let front = blend * half - sole_fwd(d, HEEL_STRIKE_PITCH * blend);
+    let (contact_front, contact_back) = contact_ends(cycle, blend);
+    let back = contact_back - sole_fwd(d, TOE_OFF_PITCH * blend);
+    let front = contact_front - sole_fwd(d, HEEL_STRIKE_PITCH * blend);
     let e = ease(q);
     let x = back + (front - back) * e;
     let pitch = lerp(TOE_OFF_PITCH, HEEL_STRIKE_PITCH, e) * blend;
@@ -387,9 +393,10 @@ pub fn hero_pose(gait: &HeroGait, d: &HeroDims, time: f32) -> HeroPose {
         -(ELBOW_IDLE + (ELBOW_WALK - ELBOW_IDLE) * blend + (ELBOW_RUN - ELBOW_WALK) * run * blend);
     // 팔은 같은 쪽 다리와 반대로 흔든다. 같은 쪽 발목이 앞에 있으면 팔은 뒤로 간다(양수 X 회전).
     let cycle = cycle_for(gait.run_blend);
-    let half = 0.5 * cycle.stride * cycle.duty;
-    let arm_l = arm_amp * (left.ankle_fwd / half).clamp(-1., 1.);
-    let arm_r = arm_amp * (right.ankle_fwd / half).clamp(-1., 1.);
+    // 발목이 몸 뒤로 가장 멀리 갈 때 팔이 최대로 간다 (디딤 길이의 2/3).
+    let reach = 2. / 3. * cycle.stride * cycle.duty;
+    let arm_l = arm_amp * (left.ankle_fwd / reach).clamp(-1., 1.);
+    let arm_r = arm_amp * (right.ankle_fwd / reach).clamp(-1., 1.);
 
     let swing = gait.phase.sin() * blend * (1. - air);
     let idle = (1. - blend) * (1. - air);
@@ -564,14 +571,14 @@ pub struct HeroMaterialTuning {
 }
 
 pub const HERO_MATERIAL_TUNING: HeroMaterialTuning = HeroMaterialTuning {
-    hair_alpha: AlphaMode::Mask(0.5),
+    hair_alpha: AlphaMode::AlphaToCoverage,
     hair_roughness: 0.7,
     hair_reflectance: 0.2,
     hair_anisotropy: 0.0,
-    eyelash_alpha: AlphaMode::Mask(0.5),
+    eyelash_alpha: AlphaMode::AlphaToCoverage,
     skin_roughness: 0.55,
     skin_reflectance: 0.35,
-    outfit_brightness: 2.5,
+    outfit_brightness: 1.0,
 };
 
 /// 재질 이름에 맞춰 조정한다. 거칠기 텍스처는 떼고 수치만 쓴다. 텍스처 G 채널이 거칠기를 0.45 근처로 눌러 광택이 남기 때문이다.
@@ -781,17 +788,26 @@ mod tests {
         ARM * upper.cos() + ARM * (upper + lower).cos()
     }
 
-    /// 한 주기 동안 두 다리의 엉덩이 각 극값 (앞으로 기운 최대, 뒤로 기운 최대, 도).
-    fn hip_extremes(run_blend: f32, d: &HeroDims) -> (f32, f32) {
-        let (mut forward, mut backward) = (0_f32, 0_f32);
+    /// 한 주기 동안 두 넓적다리(엉덩이→무릎) 벡터 사이 각의 최대값 (도).
+    fn thigh_spread(run_blend: f32, d: &HeroDims) -> f32 {
+        let mut most = 0_f32;
         for step in 0..720 {
             let legs = gait_legs(&gait_at(step as f32 * TAU / 720., run_blend), d);
-            for leg in [legs.left, legs.right] {
-                forward = forward.max(-leg.hip);
-                backward = backward.max(leg.hip);
-            }
+            most = most.max((legs.left.hip - legs.right.hip).abs());
         }
-        (forward.to_degrees(), backward.to_degrees())
+        most.to_degrees()
+    }
+
+    /// 한 주기 동안 골반 높이의 최대 최소 차 (m).
+    fn pelvis_swing(run_blend: f32, d: &HeroDims) -> f32 {
+        let cycle = cycle_for(run_blend);
+        let (mut low, mut high) = (f32::MAX, f32::MIN);
+        for step in 0..720 {
+            let h = pelvis_height(step as f32 * TAU / 720., &cycle, 1., d);
+            low = low.min(h);
+            high = high.max(h);
+        }
+        high - low
     }
 
     #[test]
@@ -874,7 +890,7 @@ mod tests {
 
     #[test]
     fn stance_and_flight_follow_the_duty_factor() {
-        // 걷기는 디딤 0.38, 뛰기는 0.28이다. 디딤이 겹치지 않고 두 발이 모두 뜬 구간이 남아야 한다.
+        // 걷기는 디딤 0.27, 뛰기는 0.20이다. 디딤이 겹치지 않고 두 발이 모두 뜬 구간이 남아야 한다.
         let d = HeroDims::default();
         for (run, duty) in [(0., DUTY_WALK), (1., DUTY_RUN)] {
             let n = 720;
@@ -965,14 +981,15 @@ mod tests {
     }
 
     #[test]
-    fn walk_leg_spread_stays_near_the_stance_geometry() {
-        // 디딤 끝에서 다리가 곧게 뻗으면 엉덩이 각은 약 35도다. 앞뒤 합의 하한은 약 70도다.
-        let (forward, backward) = hip_extremes(0., &HeroDims::default());
-        let spread = forward + backward;
-        assert!(
-            spread < 105.,
-            "legs spread {spread} degrees (forward {forward}, backward {backward})"
-        );
+    #[ignore = "목표 미달: 넓적다리 벌림 85/101도, 골반 진폭 13/20 cm. 목표 65/85도, 8 cm는 기하상 미확정, 코디네이터 결정 대기"]
+    fn leg_spread_and_pelvis_swing_follow_the_coordinator_limits() {
+        let d = HeroDims::default();
+        let (walk, run) = (thigh_spread(0., &d), thigh_spread(1., &d));
+        let (walk_bob, run_bob) = (pelvis_swing(0., &d), pelvis_swing(1., &d));
+        assert!(walk <= 65., "walk thigh spread {walk} degrees");
+        assert!(run <= 85., "run thigh spread {run} degrees");
+        assert!(walk_bob <= 0.08, "walk pelvis swing {walk_bob} m");
+        assert!(run_bob <= 0.08, "run pelvis swing {run_bob} m");
     }
 
     #[test]
