@@ -232,6 +232,18 @@ def write_preview(path: str | Path, title: str, rows: list, page_w: int = 1520) 
     canvas.save(path, "PNG", compress_level=6)
 
 
+def bleed(arr: np.ndarray, mask: np.ndarray, px: int, fallback) -> np.ndarray:
+    """mask 안은 그대로 두고, 바깥 px 픽셀까지 가장 가까운 섬 값으로 채운다. 나머지는 fallback."""
+    from scipy import ndimage
+
+    d, (iy, ix) = ndimage.distance_transform_edt(~mask, return_indices=True)
+    out = np.broadcast_to(np.asarray(fallback, dtype=arr.dtype), arr.shape).copy()
+    out[mask] = arr[mask]
+    near = (~mask) & (d <= px)
+    out[near] = arr[iy[near], ix[near]]
+    return out
+
+
 def file_report(path: str | Path) -> dict:
     im = Image.open(path)
     return {
