@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 use bevy::prelude::*;
 use bevy_garage_car::CarSpec;
 use bevy_garage_net::Body;
-use bevy_garage_world::{FootPart, VehicleKind};
+use bevy_garage_world::{hero::HeroGait, FootPart, VehicleKind};
 
 /// Real car GLB wheel node names, same list as world/src/npc_models.rs WHEEL_NODES.
 /// Only exact name matches are wheels; mesh children such as wheel_L_mesh are not.
@@ -342,6 +342,11 @@ impl RemoteFootAnim {
         }
     }
 
+    /// Walk phase, blend and run blend for the real-model gait (`hero.rs`).
+    pub(crate) fn gait(&self) -> (f32, f32, f32) {
+        (self.phase, self.blend, self.run_blend)
+    }
+
     /// Advances the walk phase from horizontal movement and eases the blend.
     pub(crate) fn observe(&mut self, position: Vec3, dt: f32) {
         if dt <= 0.0 || !position.is_finite() {
@@ -601,10 +606,23 @@ pub(crate) fn animate_remote_feet_system(
     children: Query<&Children>,
     is_part: Query<(), With<FootPart>>,
     mut parts: Query<&mut Transform, With<FootPart>>,
+    mut hero_gaits: Query<&mut HeroGait>,
 ) {
     let dt = time.delta_secs();
     for (root, transform, mut anim) in &mut roots {
         anim.observe(transform.translation, dt);
+        // The real-model figure is a child of the root and follows the same walk state.
+        // 주캐릭터의 걸음 위상은 이동 거리로 세므로 진폭과 공중 상태만 옮긴다.
+        let (_, blend, run_blend) = anim.gait();
+        if let Ok(kids) = children.get(root) {
+            for child in kids.iter() {
+                if let Ok(mut gait) = hero_gaits.get_mut(child) {
+                    gait.set_blend(blend, run_blend, 0.0);
+                    gait.observe_motion(transform.translation, transform.rotation);
+                    break;
+                }
+            }
+        }
         if anim.limbs.is_none() {
             anim.limbs = find_foot_limbs(root, &children, &is_part, &mut parts);
         }
@@ -624,8 +642,9 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::time::TimeUpdateStrategy;
+    use bevy_garage_world::hero::{hero_pose, HeroDims, HERO_STRIDE_WALK};
     use bevy_garage_world::spawn_foot_character_visual;
-    use std::f32::consts::FRAC_PI_2;
+    use std::f32::consts::{FRAC_PI_2, TAU};
     use std::time::Duration;
 
     const DT: f32 = 1.0 / 60.0;
@@ -1071,6 +1090,89 @@ mod tests {
             moved_foot_parts(&mut app, &rest) == 0,
             "limbs did not return to rest"
         );
+    }
+
+    #[test]
+    fn remote_walk_drives_the_real_model_gait() {
+        let mut app = anim_app(|app| {
+            app.init_resource::<Assets<Mesh>>()
+                .init_resource::<Assets<StandardMaterial>>()
+                .add_systems(Update, animate_remote_feet_system);
+        });
+        let root = app
+            .world_mut()
+            .spawn((Transform::from_xyz(0.0, 0.9, 0.0), RemoteFootAnim::new()))
+            .id();
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut meshes: ResMut<Assets<Mesh>>,
+                      mut materials: ResMut<Assets<StandardMaterial>>| {
+                    let visual = spawn_foot_character_visual(
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                        Transform::IDENTITY,
+                        None,
+                    );
+                    commands
+                        .entity(visual)
+                        .insert((ChildOf(root), HeroGait::new(Vec3::new(0.0, 0.9, 0.0))));
+                },
+            )
+            .unwrap();
+        app.update();
+        app.update();
+
+        let mut z = 0.0_f32;
+        for _ in 0..60 {
+            z += DT;
+            app.world_mut()
+                .entity_mut(root)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation = Vec3::new(0.0, 0.9, z);
+            app.update();
+        }
+        let gait = hero_gait_of(&mut app);
+        // 주캐릭터 위상은 이동 거리 z를 주캐릭터 보폭으로 나눈 만큼 돈다.
+        let expected = (z * TAU / HERO_STRIDE_WALK).rem_euclid(TAU);
+        assert!(
+            (gait.phase - expected).abs() < 1e-4,
+            "phase {} want {expected}",
+            gait.phase
+        );
+        assert!(gait.blend > 0.99, "blend {}", gait.blend);
+        assert_eq!(gait.dir, 1.0);
+        // 한 순간의 위상에서는 다리가 거의 곧을 수 있으므로 한 주기를 나눠 본다.
+        let swing = (0..8)
+            .map(|i| {
+                let mut cycle_gait = gait;
+                cycle_gait.phase = i as f32 * TAU / 8.;
+                hero_pose(&cycle_gait, &HeroDims::default(), 0.0)
+                    .upper_leg_l
+                    .abs()
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(swing > 0.3, "real model legs stayed still, swing {swing}");
+
+        // Walking backward flips the direction the feet are planted for.
+        for _ in 0..30 {
+            z -= DT;
+            app.world_mut()
+                .entity_mut(root)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation = Vec3::new(0.0, 0.9, z);
+            app.update();
+        }
+        assert_eq!(hero_gait_of(&mut app).dir, -1.0);
+    }
+
+    fn hero_gait_of(app: &mut App) -> HeroGait {
+        let world = app.world_mut();
+        let mut q = world.query::<&HeroGait>();
+        *q.iter(world).next().expect("hero gait on the visual")
     }
 
     fn moved_foot_parts(app: &mut App, rest: &HashMap<Entity, Transform>) -> usize {

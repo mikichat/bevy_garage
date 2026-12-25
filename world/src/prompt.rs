@@ -56,8 +56,9 @@ fn prompt_for(
 }
 
 /// Lazily spawns the bottom-center hint text nodes, hidden until a prompt applies.
-/// The F prompt sits at the bottom and the sprint hint sits above it so the two
-/// never overlap.
+/// The F prompt sits above the bottom edge, centered. The sprint hint sits in the
+/// bottom-left corner: the on-foot character stands at bottom center, so a centered
+/// hint would cover its feet.
 fn spawn_prompt(commands: &mut Commands) {
     commands
         .spawn(Node {
@@ -89,10 +90,8 @@ fn spawn_prompt(commands: &mut Commands) {
     commands
         .spawn(Node {
             position_type: PositionType::Absolute,
-            left: Val::Px(0.0),
-            right: Val::Px(0.0),
-            bottom: Val::Px(112.0),
-            justify_content: JustifyContent::Center,
+            left: Val::Px(16.0),
+            bottom: Val::Px(12.0),
             align_items: AlignItems::Center,
             ..default()
         })
