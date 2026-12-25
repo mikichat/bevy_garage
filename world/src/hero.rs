@@ -468,6 +468,7 @@ fn tune_material(tuning: &HeroMaterialTuning, name: &str, material: &mut Standar
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_hero_ready(
     ready: On<WorldInstanceReady>,
     parents: Query<&ChildOf>,
