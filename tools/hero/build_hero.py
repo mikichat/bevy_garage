@@ -79,6 +79,9 @@ SLEEVE_EASE_DM = 0.22     # 팔 옆 소매의 몸 법선 방향 여유 (dm, 2.2 
 ARMPIT_LATERAL_DM = 0.2   # 겨드랑이 띠의 옷을 옆으로 넓히는 양 (dm, 2 cm)
 SPIKE_DMAX_DM = 0.25      # 어깨 띠에서 옷이 몸 표면에서 떨어질 최대 거리 (dm), 넘으면 눌러 내린다
 SHOULDER_SMOOTH = 12      # 어깨 띠 가중치를 이웃과 섞는 횟수
+BROW_RAISE_DM = 0.2       # 눈 중심에서 눈썹 무게중심까지 높이 (dm, 약 2 cm)
+BROW_OFFSET_DM = 0.012    # 눈썹을 피부 법선 방향으로 띄우는 양 (dm, 약 1.2 mm)
+BROW_STROKE_V = {1.0: (0.473, 0.590), -1.0: (0.131, 0.258)}  # 눈썹 아틀라스 위·아래 줄기의 v 범위 (x 부호별)
 HAIR_VARIANT = "short02"  # 머리 모델 이름 (--hair 와 같게 맞춘다)
 MOTION_POSES = ["stand", "walk", "run", "jump_arms"]
 MATERIAL_ORDER = ["skin", "eyes", "eyelashes", "teeth", "hair", "outfit", "shoes"]
@@ -376,6 +379,12 @@ def build_model(hair):
             Vf, UVf, Ff, Wf = G.corner_mesh(p["pos"], p["UV"], p["F"], p["FT"], p["W"])
         parts.append(dict(name=p["name"], mat=p["mat"], pos=Vf, UV=UVf, F=Ff, W=top4_dense(Wf)))
 
+    # 눈썹: 세분된 피부 위로 옮긴다 (눈 중심 위 2 cm, 피부에서 1.2 mm 띄움)
+    skin_p = next(p for p in parts if p["name"] == "skin")
+    eyes_p = next(p for p in parts if p["name"] == "eyes")
+    for p in parts:
+        if p["name"] == "eyebrow":
+            p["pos"], p["UV"] = place_brows(p["pos"], p["UV"], skin_p, eyes_p)
     fit_parts = [p for p in parts if p["name"] in ("outfit", "shoes", "hair")]
     clip_before = fix_clearance(fit_parts, Vbind_all, W16_base, BFr, J16)
     _, clip_after = penetration_map(MOTION_POSES, fit_parts, Vbind_all, W16_base, BFr, J16)
@@ -383,6 +392,53 @@ def build_model(hair):
                 clip_before=clip_before, clip_after=clip_after, unmapped=unmapped,
                 W16_base=W16_base, BF=BFr, Vbind_all=Vbind_all, occluded=int(occ.sum()),
                 covered=int(cov.sum()))
+
+
+def place_brows(pos, uv, skin, eyes):
+    """눈썹을 좌우 따로 눈 중심 위 BROW_RAISE_DM 에 맞춘 뒤, 세분된 피부 삼각형 위 법선 방향 BROW_OFFSET_DM 에 붙인다.
+    눈썹 UV 는 아틀라스 눈썹 줄기 두 개 중 하나로 옮긴다 (x>0 은 위 줄기, x<0 은 아래 줄기)."""
+    pos = pos.copy()
+    for s in (1.0, -1.0):
+        m = np.sign(pos[:, 0]) == s
+        ec = eyes["pos"][np.sign(eyes["pos"][:, 0]) == s].mean(axis=0)
+        pos[m, 1] += ec[1] + BROW_RAISE_DM - pos[m, 1].mean()
+    SP, SF = skin["pos"], skin["F"]
+    SN = G.smooth_normals(SP, SF)
+    _, near = cKDTree(SP).query(pos, k=12)
+    VF = sparse.csr_matrix((np.ones(SF.size), (SF.ravel(), np.repeat(np.arange(len(SF)), 3))),
+                           shape=(len(SP), len(SF)))
+    out = np.empty_like(pos)
+    for i, p in enumerate(pos):
+        faces = np.unique(VF[near[i]].indices)
+        a, b, c = SP[SF[faces, 0]], SP[SF[faces, 1]], SP[SF[faces, 2]]
+        nf = np.cross(b - a, c - a)
+        nf /= np.linalg.norm(nf, axis=1, keepdims=True) + 1e-18
+        dist = np.sum(nf * (p - a), axis=1)
+        q = p - dist[:, None] * nf
+        v0, v1, v2 = b - a, c - a, q - a
+        d00, d01, d11 = np.sum(v0 * v0, 1), np.sum(v0 * v1, 1), np.sum(v1 * v1, 1)
+        d20, d21 = np.sum(v2 * v0, 1), np.sum(v2 * v1, 1)
+        den = d00 * d11 - d01 * d01
+        den = np.where(np.abs(den) < 1e-30, 1e-30, den)
+        v = (d11 * d20 - d01 * d21) / den
+        w = (d00 * d21 - d01 * d20) / den
+        u = 1.0 - v - w
+        inside = (u >= -1e-6) & (v >= -1e-6) & (w >= -1e-6)
+        if inside.any():
+            j = np.nonzero(inside)[0][np.argmin(np.abs(dist[inside]))]
+            bary = np.array([u[j], v[j], w[j]])
+            ids = SF[faces[j]]
+            surf = bary @ SP[ids]
+            nrm = bary @ SN[ids]
+        else:
+            surf, nrm = SP[near[i, 0]], SN[near[i, 0]]
+        out[i] = surf + BROW_OFFSET_DM * nrm / np.linalg.norm(nrm)
+    uv = uv.copy()
+    for s, (lo, hi) in BROW_STROKE_V.items():
+        m = np.sign(pos[:, 0]) == s
+        v = uv[m, 1]
+        uv[m, 1] = lo + (v - v.min()) / max(v.max() - v.min(), 1e-9) * (hi - lo)
+    return out, uv
 
 
 def finalize_parts(parts):
