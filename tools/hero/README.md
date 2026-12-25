@@ -95,8 +95,8 @@ GLB 파일은 텍스처의 색공간을 따로 저장하지 않는다. 그래서
 | teeth (이) | MakeHuman 시스템 자료 저작권자 | CC0 (머리말) | makehuman_system_assets_cc0.zip |
 | tongue (혀) | MakeHuman 시스템 자료 저작권자 | CC0 (머리말) | makehuman_system_assets_cc0.zip |
 | mpfb/data/3dobjs/base.obj (기본 메시) | MakeHuman 시스템 자료 저작권자 | CC0 (머리말) | mpfb.zip |
-| mpfb/data/targets (모양 변형 목표, .target.gz) | MakeHuman 시스템 자료 저작권자 | CC0 1.0. 파일에는 머리말이 없다. 근거는 [MakeHuman LICENSE.md 의 C항](https://github.com/makehumancommunity/makehuman/blob/master/LICENSE.md)으로, "Targets and modifiers"를 CC0 1.0으로 공개했다고 적는다. MPFB 공식 FAQ도 targets를 CC0로 본다 | mpfb.zip |
-| mpfb/data/rigs/standard (뼈대) | MakeHuman 시스템 자료 저작권자 | 확인 필요. weights.*.json에는 `"license": "CC0"`가 있지만 rig.*.json에는 라이선스 표기가 없고, MakeHuman LICENSE.md의 목록에도 rig 항목이 없다 | mpfb.zip |
+| mpfb/data/targets (모양 변형 목표, .target.gz) | MakeHuman 시스템 자료 저작권자 | CC0 1.0. 근거는 [MPFB LICENSE.md](https://raw.githubusercontent.com/makehumancommunity/mpfb2/master/LICENSE.md)의 C항 "The license for the bundled assets"에 있는 "Targets and modifiers" 항목이다. 파일 자체에는 머리말이 없다 | mpfb.zip |
+| mpfb/data/rigs/standard (뼈대) | MakeHuman 시스템 자료 저작권자 | CC0 1.0. 근거는 같은 [MPFB LICENSE.md](https://raw.githubusercontent.com/makehumancommunity/mpfb2/master/LICENSE.md) C항의 "Rigs, poses and expressions" 항목이다. weights.*.json에는 `"license": "CC0"`도 있고, rig.*.json 파일 자체에는 라이선스 표기가 없다 | mpfb.zip |
 
 - MakeHuman 시스템 자료 저작권자는 머리말에 적힌 2020년 CC0 공개 시점의 저작권자 Data Collection AB, Joel Palmius, Jonas Hauquier다.
 - `makehuman_system_assets_cc0.zip` 주소: https://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip
