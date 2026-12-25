@@ -1135,11 +1135,18 @@ mod tests {
         }
         let gait = hero_gait_of(&mut app);
         let anim = *app.world().entity(root).get::<RemoteFootAnim>().unwrap();
-        assert!((gait.phase - anim.phase).abs() < 1e-5, "phase {}", gait.phase);
+        assert!(
+            (gait.phase - anim.phase).abs() < 1e-5,
+            "phase {}",
+            gait.phase
+        );
         assert!(gait.blend > 0.99, "blend {}", gait.blend);
         assert_eq!(gait.dir, 1.0);
         let pose = hero_pose(&gait, &HeroDims::default(), 0.0);
-        assert!(pose.upper_leg_l.abs() > 0.05, "real model legs stayed still");
+        assert!(
+            pose.upper_leg_l.abs() > 0.05,
+            "real model legs stayed still"
+        );
 
         // Walking backward flips the direction the feet are planted for.
         for _ in 0..30 {
