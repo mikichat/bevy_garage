@@ -2,6 +2,17 @@
 
 주캐릭터 GLB(`assets/hero/hero.glb`)가 명세의 약속을 지키는지 숫자로 검사하는 도구다. 검사 도구 `check_hero.py`와 그 시험 `test_check_hero.py`가 들어 있다.
 
+## 모델 다시 만들기
+
+```bash
+# 1) 텍스처: target/hero/tex 에 쓴다
+python tools/hero/textures.py
+# 2) 모델: assets/hero/hero.glb 에 쓴다 (약 30초, 같은 입력이면 같은 파일)
+python tools/hero/build_hero.py
+```
+
+원본 자료는 `target/hero/packs` 에 있고 저장소에는 없다. `cargo clean` 으로 지워지면 아래 주소에서 다시 받는다.
+
 ## 사용법
 
 ```

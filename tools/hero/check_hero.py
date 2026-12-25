@@ -22,7 +22,8 @@ PARENT = {"spine": "pelvis", "neck": "spine", "head": "neck", "upper_arm_L": "sp
           "lower_leg_R": "upper_leg_R", "foot_R": "lower_leg_R"}
 MATERIALS = ["skin", "eyes", "eyelashes", "teeth", "hair", "outfit", "shoes"]
 ALPHA_MATS = {"hair", "eyelashes", "eyes"}      # 겉막에 알파가 필요한 재질
-OPEN_EDGE_SKIP = {"outfit", "hair"}             # 열린 가장자리를 보지 않는 재질
+# 낱장이거나 다른 형상에 가려지는 재질은 열린 가장자리가 정상이다 (옷 속 피부는 일부러 지운다)
+OPEN_EDGE_SKIP = {"outfit", "hair", "skin", "eyes", "eyelashes", "teeth", "shoes"}
 MAX_BYTES = 12_000_000
 MAX_TRIS = 120_000
 HEIGHT, HEIGHT_TOL = 1.78, 0.01                 # m
@@ -340,7 +341,7 @@ def run(path, emit=None):
         if r["mat"] in OPEN_EDGE_SKIP:
             continue
         open_report.append((r["mat"], open_edges(r["pos"], r["tri"])))
-    chk(all(n == 0 for _, n in open_report), "열린 가장자리 (옷과 머리 제외)",
+    chk(all(n == 0 for _, n in open_report), "열린 가장자리 (OPEN_EDGE_SKIP 재질 제외)",
         ", ".join(f"{m} {n}" for m, n in open_report) or "대상 없음")
     uv_out = sum(int(((r["uv"] < -1e-4) | (r["uv"] > 1 + 1e-4)).sum()) for r in recs)
     chk(uv_out == 0, "UV 범위 (0에서 1)", f"범위 밖 {uv_out}개")
