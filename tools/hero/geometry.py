@@ -1,9 +1,10 @@
-# H1 형상: base.obj·target·mhclo 파싱과 몸·옷 맞춤 기하 도우미
+# H1 형상: base.obj·target·mhclo 파싱과 몸·옷 맞춤, 법선·탄젠트, Loop 세분 도우미
 """H1 hero용 기하 도우미.
 
 OBJ·target(.target.gz)·mhclo 읽기, target 가중 합성, mhclo 맞춤,
-delete_verts 에 따른 몸 면 정리, 한 단계 Loop 세분을 담는다.
-좌표계는 원본 MakeHuman 그대로 (x=왼쪽, y=위, z=앞, 단위 dm)로 읽고
+delete_verts 에 따른 몸 면 정리, UV 이음매를 지키는 Loop 한 단계 세분,
+부드러운 법선과 탄젠트를 담는다.
+좌표계는 원본 MakeHuman 그대로 (x=캐릭터 왼쪽, y=위, z=앞, 단위 dm)로 읽고
 build_hero 에서 마지막에 m 로 바꾼다.
 """
 from __future__ import annotations
@@ -93,14 +94,11 @@ def load_target(path):
     return np.asarray(idx, dtype=np.int32), np.asarray(d, dtype=np.float64).reshape(-1, 3)
 
 
-def apply_target(V, target_list, weights):
-    """V (n,3) 에 (인덱스, 델타) 목록을 가중치와 함께 더한다. V 는 바꾸지 않는다."""
-    out = V.copy()
-    for (idx, d), w in zip(target_list, weights):
-        if w == 0.0:
-            continue
-        out[idx] += d * float(w)
-    return out
+def apply_target(V, idx, delta, weight):
+    """V (n,3) 에 델타*가중치를 더한다 (제자리 수정)."""
+    if weight != 0.0:
+        V[idx] += delta * float(weight)
+    return V
 
 
 @dataclass
@@ -116,6 +114,7 @@ class Mhclo:
     v_w: np.ndarray
     v_d: np.ndarray
     delete_verts: np.ndarray
+    material: str
 
 
 def parse_mhclo(path):
@@ -123,6 +122,7 @@ def parse_mhclo(path):
     lines = Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
     x_scale = y_scale = z_scale = None
     obj_file = ""
+    material = ""
     rows = []
     dele = []
     i = 0
@@ -135,6 +135,8 @@ def parse_mhclo(path):
         k = w[0]
         if k == "obj_file":
             obj_file = w[1]
+        elif k == "material":
+            material = w[1]
         elif k == "x_scale":
             x_scale = (int(w[1]), int(w[2]), float(w[3]))
         elif k == "y_scale":
@@ -194,6 +196,7 @@ def parse_mhclo(path):
         v_w=R[:, 3:6],
         v_d=R[:, 6:9],
         delete_verts=np.unique(np.asarray(dele, dtype=np.int64)),
+        material=material,
     )
 
 
@@ -211,13 +214,12 @@ def fit_mhclo(mh, V):
     """mhclo 기준정점 3개의 가중합 + 오프셋(축별 기준 길이로 스케일) = 옷 정점."""
     sc = mhclo_scale(mh, V)
     idx = mh.v_idx
-    p = (
+    return (
         V[idx[:, 0]] * mh.v_w[:, 0, None]
         + V[idx[:, 1]] * mh.v_w[:, 1, None]
         + V[idx[:, 2]] * mh.v_w[:, 2, None]
         + mh.v_d * sc[None, :]
     )
-    return p
 
 
 def transfer_mhclo(mh, W):
@@ -230,158 +232,147 @@ def transfer_mhclo(mh, W):
     )
 
 
-def compact_skin(V, VT, faces_v, faces_t, del_verts):
-    """delete_verts 에 걸린 몸 면을 빼고 안 쓰는 정점을 압축한다."""
+def cut_body(V, UV, F, FT, del_verts):
+    """delete_verts 에 걸린 면을 빼고 안 쓰는 정점을 압축한다.
+
+    돌려주는 used 는 원래 정점 중 남은 것의 불리언 마스크이다 (가중치 행을 같이 자를 때 쓴다).
+    """
     dead = np.zeros(len(V), dtype=bool)
     dv = np.asarray(del_verts, dtype=np.int64)
     dv = dv[dv < len(V)]
     dead[dv] = True
-    keepf = ~dead[faces_v].any(axis=1)
-    fv = faces_v[keepf]
-    ft = faces_t[keepf]
+    keep = ~dead[F].any(axis=1)
+    F2 = F[keep]
+    FT2 = FT[keep]
     used = np.zeros(len(V), dtype=bool)
-    used[fv.ravel()] = True
+    used[F2.ravel()] = True
     remap = np.full(len(V), -1, dtype=np.int64)
     remap[used] = np.arange(int(used.sum()))
-    V2 = V[used]
-    VT2 = VT
-    fv2 = remap[fv]
-    return V2, VT2, fv2, ft, remap, keepf
+    return V[used], UV, remap[F2], FT2, used
 
 
-def _split_by_uv(V, VT, fv, ft):
-    """(정점,UV) 쌍마다 정점을 복제해 UV 이음매를 위상 경계로 만든다."""
-    key = fv.astype(np.int64) * (len(VT) + 1) + ft.astype(np.int64)
-    uniq, inv = np.unique(key.ravel(), return_inverse=True)
-    nv = np.zeros((len(uniq), 3), dtype=np.float64)
-    nvt = np.zeros((len(uniq), 2), dtype=np.float64)
-    mapf = inv.reshape(-1, 3)
-    for c in range(3):
-        nv[mapf[:, c]] = V[fv[:, c]]
-        nvt[mapf[:, c]] = VT[ft[:, c]]
-    return nv, nvt, mapf
+def loop_subdivide(V, UV, F, FT, W=None):
+    """Loop 한 단계 세분. (정점, UV) 쌍마다 정점을 나눠 UV 이음매를 경계로 지킨다.
 
-
-def subdivide_once(V, VT, faces_v, faces_t, weights=None):
-    """한 단계 Loop 세분. UV 이음매는 (정점,UV) 쌍 분리로 지킨다.
-
-    무게 weights (n,k) 는 새 정점에서도 같은 규칙으로 보간한다.
+    입력: V (n,3) 위치, UV (k,2), F (m,3) 정점 번호, FT (m,3) UV 번호, W (n,c) 가중치(선택).
+    출력: V2, UV2, F2, W2. 출력 정점마다 UV 가 하나뿐이므로 바로 glTF 정점으로 쓸 수 있다.
     """
-    nv, nvt, f = _split_by_uv(V, VT, faces_v, faces_t)
-    n = len(nv)
-    if weights is None:
-        w = np.zeros((n, 0), dtype=np.float64)
-    else:
-        w = weights[np.zeros(0, dtype=np.int64)] if False else None
-    return nv, nvt, f
+    K = len(UV)
+    key = F.astype(np.int64) * K + FT.astype(np.int64)
+    uniq, inv = np.unique(key.reshape(-1), return_inverse=True)
+    inv = inv.reshape(-1)
+    C = len(uniq)
+    cv = uniq // K
+    ct = uniq % K
+    P = V[cv].astype(np.float64)
+    Q = UV[ct].astype(np.float64)
+    Wc = None if W is None else W[cv].astype(np.float64)
+    T = inv.reshape(-1, 3)
+    m = len(T)
 
-
-def loop_subdivide(V, VT, faces_v, faces_t, weights=None, mask=None):
-    """한 단계 Loop 세분(경계는 경계 규칙). mask 는 세분할 삼각형 부분집합."""
-    if mask is None:
-        mask = np.ones(len(faces_v), dtype=bool)
-    fv = faces_v[mask]
-    ft = faces_t[mask]
-    nv, nvt, f = _split_by_uv(V, VT, fv, ft)
-    n = len(nv)
-    if weights is not None:
-        w = weights[faces_v[mask][:, 0]].copy() if False else None
-    # 정점 쌍 → 원래 정점 인덱스 (첫 등장)
-    key = fv.astype(np.int64) * (len(VT) + 1) + ft.astype(np.int64)
-    uq = np.unique(key.ravel())
-    # weights: (n,k)
-    if weights is not None:
-        orig_v = (uq // (len(VT) + 1)).astype(np.int64)
-        w = weights[orig_v].astype(np.float64).copy()
-    else:
-        w = None
-
-    # edge set
-    E = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]], axis=0)
-    Es = np.sort(E, axis=1)
-    edge_key = Es[:, 0].astype(np.int64) * n + Es[:, 1].astype(np.int64)
-    ue, eidx = np.unique(edge_key, return_inverse=True)
+    # 반변(half-edge) 목록: 순서는 (a,b) 면 m개, (b,c) 면 m개, (c,a) 면 m개.
+    he = np.concatenate([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]], axis=0)
+    opp = np.concatenate([T[:, 2], T[:, 0], T[:, 1]])
+    lo = np.minimum(he[:, 0], he[:, 1])
+    hi = np.maximum(he[:, 0], he[:, 1])
+    ue, eidx, ecnt_he = np.unique(lo * C + hi, return_inverse=True, return_counts=True)
+    eidx = eidx.reshape(-1)
     ne = len(ue)
-    e0 = ue // n
-    e1 = ue % n
-    # edge -> triangles
-    cnt = np.bincount(eidx, minlength=ne)
-    # boundary edge: count 1, interior: count 2
-    # Loop edge new vertex
-    newp = np.zeros((ne, 3), dtype=np.float64)
-    newopp = np.full(ne, -1, dtype=np.int64)
-    # opposite vertex for interior edges
-    opp = np.zeros(len(E), dtype=np.int64)
-    tri_of = np.repeat(np.arange(len(f)), 3)
-    for k in range(3):
-        opp[k * len(f):(k + 1) * len(f)] = f[np.arange(len(f)), (k + 2) % 3] if False else f[:, 0]
-    # proper opposite: edge (f[k], f[k+1]) opposite is f[(k+2)%3]
-    for k in range(3):
-        opp[k * len(f):(k + 1) * len(f)] = f[:, (k + 2) % 3]
-    # sum opposite verts per edge
-    acc = np.zeros((ne, 3), dtype=np.float64)
-    np.add.at(acc, eidx, nv[opp])
-    b = cnt == 1
-    newp[~b] = 0.375 * (nv[e0[~b]] + nv[e1[~b]]) + 0.125 * acc[~b]
-    newp[b] = 0.5 * (nv[e0[b]] + nv[e1[b]])
-    if w is not None:
-        wacc = np.zeros((ne, w.shape[1]), dtype=np.float64)
-        np.add.at(wacc, eidx, w[opp])
-        nw = np.zeros((ne, w.shape[1]), dtype=np.float64)
-        nw[~b] = 0.375 * (w[e0[~b]] + w[e1[~b]]) + 0.125 * wacc[~b]
-        nw[b] = 0.5 * (w[e0[b]] + w[e1[b]])
-    # Loop vertex smoothing for old vertices
-    # neighbor list (from all edges)
-    nb = np.concatenate([Es[:, 0], Es[:, 1]])
-    nbr = np.concatenate([Es[:, 1], Es[:, 0]])
-    deg = np.bincount(nb, minlength=n)
-    sumn = np.zeros_like(nv)
-    np.add.at(sumn, nb, nv[nbr])
-    bnd = np.zeros(n, dtype=bool)
-    bnd[Es[b].ravel()] = True
-    # Loop interior: (1-n*beta) v + beta sum
-    beta = (1.0 / np.maximum(deg, 1)) * (5.0 / 8.0 - (3.0 / 8.0 + 0.25 * np.cos(2 * np.pi / np.maximum(deg, 1))) ** 2)
-    beta = np.where(deg == 0, 0.0, beta)
-    vv = nv.copy()
-    interior = (~bnd) & (deg > 0)
-    vv[interior] = (1.0 - deg[interior] * beta[interior])[:, None] * nv[interior] + beta[interior][:, None] * sumn[interior]
-    # boundary vertex: (2/3)v + (1/3) boundary neighbor avg (simple)
-    bnb = np.zeros((n, 2), dtype=np.int64)
-    bcount = np.zeros(n, dtype=np.int64)
-    for a, c in zip(Es[b, 0], Es[b, 1]):
-        bnb[a, bcount[a]] = c
-        bcount[a] += 1
-        bnb[c, bcount[c]] = a
-        bcount[c] += 1
-    for i in np.nonzero(bnd & (bcount == 2))[0]:
-        vv[i] = (2.0 / 3.0) * nv[i] + (1.0 / 6.0) * (nv[bnb[i, 0]] + nv[bnb[i, 1]])
-    if w is not None:
-        ww2 = w.copy()
-        wsum = np.zeros_like(w)
-        np.add.at(wsum, nb, w[nbr])
-        # weights: just average neighbour for interior, keep boundary
-        ww2[interior] = 0.5 * w[interior] + 0.5 * wsum[interior] / np.maximum(deg[interior], 1)[:, None]
-    # New vertex array: old (smoothed) + edge verts
-    NV = np.concatenate([vv, newp], axis=0)
-    NVT = np.concatenate([nvt, np.zeros((ne, 2), dtype=np.float64)], axis=0)
-    # uv for edge new vertices: midpoint of the two uv (same edge has same uv in split topology)
-    NVT[n + np.arange(ne)] = 0.5 * (nvt[e0] + nvt[e1])
-    # faces: 4 per old face; need edge index for (a,b) pairs
-    ekey_all = np.sort(np.stack([f[:, 0], f[:, 1]], 1), 1)
-    def eid(a, b):
-        k = np.minimum(a, b).astype(np.int64) * n + np.maximum(a, b).astype(np.int64)
-        return np.searchsorted(ue, k)
-    m01 = eid(f[:, 0], f[:, 1]) + n
-    m12 = eid(f[:, 1], f[:, 2]) + n
-    m20 = eid(f[:, 2], f[:, 0]) + n
-    NF = np.concatenate([
-        np.stack([f[:, 0], m01, m20], 1),
-        np.stack([m01, f[:, 1], m12], 1),
-        np.stack([m20, m12, f[:, 2]], 1),
-        np.stack([m01, m12, m20], 1),
+    E0 = ue // C
+    E1 = ue % C
+    ecnt = np.bincount(eidx, minlength=ne)
+    interior = ecnt == 2
+    bnd_e = ecnt == 1
+
+    # 간선 점: 내부 3/8(a+b)+1/8(c+d), 경계 1/2(a+b)
+    osum = np.zeros((ne, 3))
+    np.add.at(osum, eidx, P[opp])
+    EP = 0.5 * (P[E0] + P[E1])
+    EP[interior] = 0.375 * (P[E0[interior]] + P[E1[interior]]) + 0.125 * osum[interior]
+    EQ = 0.5 * (Q[E0] + Q[E1])
+    EW = None if Wc is None else 0.5 * (Wc[E0] + Wc[E1])
+
+    # 기존 정점 위치 갱신 (Loop 내부 β, 경계 3/4·1/8)
+    nsum = np.zeros((C, 3))
+    np.add.at(nsum, E0, P[E1])
+    np.add.at(nsum, E1, P[E0])
+    val = np.bincount(np.concatenate([E0, E1]), minlength=C).astype(np.float64)
+    beta = np.where(val == 3, 3.0 / 16.0, 3.0 / (8.0 * np.maximum(val, 1.0)))
+    NP = (1.0 - val * beta)[:, None] * P + beta[:, None] * nsum
+    bsum = np.zeros((C, 3))
+    bcnt = np.zeros(C, dtype=np.int64)
+    np.add.at(bsum, E0[bnd_e], P[E1[bnd_e]])
+    np.add.at(bsum, E1[bnd_e], P[E0[bnd_e]])
+    np.add.at(bcnt, E0[bnd_e], 1)
+    np.add.at(bcnt, E1[bnd_e], 1)
+    isb = bcnt > 0
+    ok2 = isb & (bcnt == 2)
+    NP[ok2] = 0.75 * P[ok2] + 0.125 * bsum[ok2]
+    NP[isb & ~ok2] = P[isb & ~ok2]
+
+    # 새 면: 삼각형 하나를 네 개로
+    eab = C + eidx[:m]
+    ebc = C + eidx[m:2 * m]
+    eca = C + eidx[2 * m:]
+    a, b, c = T[:, 0], T[:, 1], T[:, 2]
+    F2 = np.concatenate([
+        np.stack([a, eab, eca], 1),
+        np.stack([eab, b, ebc], 1),
+        np.stack([eca, ebc, c], 1),
+        np.stack([eab, ebc, eca], 1),
     ], axis=0)
-    if w is not None:
-        NW = np.concatenate([ww2, nw], axis=0)
-    else:
-        NW = None
-    return NV, NVT, NF, NW
+    V2 = np.concatenate([NP, EP], axis=0)
+    UV2 = np.concatenate([Q, EQ], axis=0)
+    W2 = None if Wc is None else np.concatenate([Wc, EW], axis=0)
+    return V2, UV2, F2, W2
+
+
+def smooth_normals(V, F):
+    """같은 위치의 정점끼리 면 법선을 넓이 가중으로 모아 부드러운 법선을 만든다 (UV 이음매 무시)."""
+    fn = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    key = np.round(V * 1e5).astype(np.int64)
+    _, wid = np.unique(key, axis=0, return_inverse=True)
+    wid = wid.reshape(-1)
+    acc = np.zeros((wid.max() + 1, 3))
+    for c in range(3):
+        np.add.at(acc, wid[F[:, c]], fn)
+    N = acc[wid]
+    ln = np.linalg.norm(N, axis=1, keepdims=True)
+    ln[ln == 0] = 1.0
+    return N / ln
+
+
+def tangents(V, UV, F, N):
+    """UV 기울기로 탄젠트를 만든다. w 는 손잡이 부호(±1). UV 는 glTF 방식(v 뒤집힘) 입력."""
+    p0, p1, p2 = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    t0, t1, t2 = UV[F[:, 0]], UV[F[:, 1]], UV[F[:, 2]]
+    e1 = p1 - p0
+    e2 = p2 - p0
+    d1 = t1 - t0
+    d2 = t2 - t0
+    det = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
+    det[np.abs(det) < 1e-12] = 1e-12
+    r = 1.0 / det
+    T = (e1 * d2[:, 1, None] - e2 * d1[:, 1, None]) * r[:, None]
+    B = (e2 * d1[:, 0, None] - e1 * d2[:, 0, None]) * r[:, None]
+    tacc = np.zeros_like(V)
+    bacc = np.zeros_like(V)
+    for c in range(3):
+        np.add.at(tacc, F[:, c], T)
+        np.add.at(bacc, F[:, c], B)
+    t = tacc - N * np.sum(N * tacc, axis=1, keepdims=True)
+    ln = np.linalg.norm(t, axis=1, keepdims=True)
+    ln[ln == 0] = 1.0
+    t = t / ln
+    w = np.where(np.sum(np.cross(N, t) * bacc, axis=1) < 0, -1.0, 1.0)
+    return np.concatenate([t, w[:, None]], axis=1)
+
+
+def corner_mesh(V, UV, F, FT, W=None):
+    """(정점, UV) 쌍마다 정점을 하나씩 만든다 (세분 없이 glTF 정점 형식으로 바꿀 때)."""
+    K = len(UV)
+    key = F.astype(np.int64) * K + FT.astype(np.int64)
+    uniq, inv = np.unique(key.reshape(-1), return_inverse=True)
+    cv = uniq // K
+    ct = uniq % K
+    return V[cv], UV[ct], inv.reshape(-1, 3).astype(np.int64), (None if W is None else W[cv])

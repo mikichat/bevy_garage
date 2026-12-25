@@ -1,0 +1,509 @@
+# 주캐릭터 형상·골격·GLB를 MakeHuman CC0 자료로 한 번에 만드는 빌드 스크립트
+"""주캐릭터(가상 인물, 20대 후반 한국인 남성) GLB 를 만든다.
+
+실행: C:/Users/cmy/bevy_garage/target/npc_3d/venv/Scripts/python.exe tools/hero/build_hero.py
+      옵션 --hair short02|short04 (기본 short02), --out 경로 (기본 assets/hero/hero.glb)
+
+형상 값은 아래 표 하나에 모은다. 같은 입력이면 같은 GLB 가 나온다 (sha256 으로 확인).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(REPO / "tools" / "npc_3d"))
+
+import geometry as G  # noqa: E402
+import rig as RG  # noqa: E402
+import glb_writer as GW  # noqa: E402
+from scipy.spatial import cKDTree  # noqa: E402
+
+PACKS = Path("C:/Users/cmy/bevy_garage/target/hero/packs")
+DATA = PACKS / "mpfb" / "data"
+ASSETS = PACKS / "makehuman_system_assets"
+TEX_DIR = Path("C:/Users/cmy/bevy_garage/target/hero/tex")
+DEFAULT_OUT = REPO / "assets" / "hero" / "hero.glb"
+
+# ---- 형상 값 표 (이 블록만 고친다) ----
+MACRO = {
+    "race_asian": 1.0,    # 아시아계 가중 (asian-male-young)
+    "gender": 1.0,        # 1.0 = 남성
+    "age": 0.5,           # 0.5 = 젊음 (25살 기준). 이 빌드는 0.5 만 지원
+    "muscle": 0.6,        # 0.5 평균, 1.0 최대 근육. 0.6 = 근육 약간
+    "weight": 0.5,        # 0.5 평균 체중
+    "height": 0.6,        # 0.5 기본, 1.0 최대 키
+    "proportions": 0.7,   # 0.5 기본, 1.0 이상적 비율
+}
+FACE_TARGETS = {          # 얼굴 세부 값 (작게 섞어 평균 얼굴을 벗어난다)
+    "head-oval": 0.2,
+    "head-scale-depth-incr": 0.1,
+    "nose-hump-decr": 0.2,
+    "nose-nostrils-width-decr": 0.1,
+    "nose-compression-compress": 0.1,
+    "l-cheek-bones-incr": 0.15,
+    "r-cheek-bones-incr": 0.1,
+    "chin-prominent-decr": 0.15,
+    "chin-width-decr": 0.1,
+    "mouth-lowerlip-volume-decr": 0.1,
+    "mouth-scale-horiz-decr": 0.05,
+    "l-eye-epicanthus-in": 0.15,
+    "r-eye-epicanthus-in": 0.1,
+}
+ASYM_TARGETS = {          # 좌우를 조금 다르게 (완전 대칭 방지)
+    "asym-cheek-1-l": 0.2,
+    "asym-cheek-1-r": 0.05,
+    "asym-eye-1-l": 0.15,
+    "asym-eye-1-r": 0.05,
+}
+TARGET_HEIGHT_M = 1.78    # 신발 포함 키
+ARM_OUT_DEG = 15.0        # bind 자세에서 팔을 몸 바깥으로 벌린 각
+ELBOW_BEND_DEG = -10.0    # 팔꿈치 굽힘 (음수 = 앞쪽)
+FINGER_CURL_DEG = 25.0    # 손가락 굽힘 (마디 배율 1, 1.6, 1.2)
+CLEAR_TOL_DM = 0.02       # 옷이 몸을 뚫었다고 볼 깊이 (dm, 0.2 mm)
+CLEAR_MARGIN_DM = 0.03    # 뚫림 보정 뒤 남기는 여유 (dm, 0.3 mm)
+FIX_PASSES = 20           # 뚫림 보정 반복 횟수 (자세 4개를 번갈아 확인)
+TEX_MAX = 1024            # 원본 자료 텍스처를 쓸 때 최대 변
+TEX_MAX_MAP = 1024        # H2 법선·ORM 을 넣을 때 최대 변 (GLB 12 MB 상한)
+HAIR_VARIANT = "short02"  # 머리 모델 이름 (--hair 와 같게 맞춘다)
+MOTION_POSES = ["stand", "walk", "run", "jump_arms"]
+MATERIAL_ORDER = ["skin", "eyes", "eyelashes", "teeth", "hair", "outfit", "shoes"]
+ALPHA_MATERIALS = {"hair", "eyelashes", "eyes"}
+ROUGHNESS = {"skin": 0.55, "eyes": 0.15, "eyelashes": 0.5, "teeth": 0.4,
+             "hair": 0.5, "outfit": 0.75, "shoes": 0.6}
+
+
+def find_target_files():
+    """target 이름 -> 파일 경로 색인."""
+    idx = {}
+    for p in sorted((DATA / "targets").rglob("*.target.gz")):
+        idx.setdefault(p.name[: -len(".target.gz")], p)
+    return idx
+
+
+def macro_target_list(m):
+    """MakeHuman 조합 식으로 (타깃 이름, 가중치) 목록을 만든다. 남성·젊음 조합만 쓴다."""
+    assert m["age"] == 0.5, "젊음(0.5) 이외 나이는 이 빌드에서 지원하지 않는다"
+    g = float(m["gender"])
+    tm = (m["muscle"] - 0.5) / 0.5      # 0 = averagemuscle, 1 = maxmuscle
+    tw = (m["weight"] - 0.5) / 0.5      # 0 = averageweight, 1 = maxweight
+    th = (m["height"] - 0.5) / 0.5      # 0 = 기본 키, 1 = maxheight
+    tp = (m["proportions"] - 0.5) / 0.5  # 0 = 기본 비율, 1 = idealproportions
+    assert 0.0 <= min(tm, tw, th, tp) and max(tm, tw, th, tp) <= 1.0, "매크로 값은 0.5~1.0"
+    out = [("asian-male-young", float(m["race_asian"]) * g)]
+    for mk, mw in (("averagemuscle", 1 - tm), ("maxmuscle", tm)):
+        for wk, ww in (("averageweight", 1 - tw), ("maxweight", tw)):
+            out.append((f"universal-male-young-{mk}-{wk}", g * mw * ww))
+            out.append((f"male-young-{mk}-{wk}-maxheight", mw * ww * th))
+            out.append((f"male-young-{mk}-{wk}-idealproportions", mw * ww * tp))
+    return [(n, w) for n, w in out if w != 0.0]
+
+
+def build_body_shape(base, tindex):
+    """기본 몸(dm)에 매크로·얼굴·좌우 차이 타깃을 더한다."""
+    V = base.v.copy()
+    cache = {}
+    macro = macro_target_list(MACRO)
+    for name, w in macro + list(FACE_TARGETS.items()) + list(ASYM_TARGETS.items()):
+        if name not in tindex:
+            raise KeyError(f"타깃 없음: {name}")
+        if name not in cache:
+            cache[name] = G.load_target(tindex[name])
+        idx, d = cache[name]
+        G.apply_target(V, idx, d, w)
+    return V, macro
+
+
+def dense_from_top4(idx, w, nj):
+    """상위 4 가중치 (n,4) 를 (n,nj) 밀집 행렬로 펼친다 (GLB 에 들어가는 값 그대로)."""
+    out = np.zeros((len(idx), nj))
+    rows = np.repeat(np.arange(len(idx)), idx.shape[1])
+    np.add.at(out, (rows, idx.ravel()), w.ravel())
+    return out
+
+
+def body_samples(P, BF):
+    """몸 표면 샘플: 면마다 꼭짓점·변 중점·무게중심과 면 법선 (몸 메시 감김 방향 = 바깥). 점-면 거리를 근사한다.
+
+    몸 메시는 닫힌 다양체이고 감김 방향이 일관되므로 면 법선을 그대로 쓴다.
+    팔 뿌리처럼 몸 안에 겹친 내부 면은 가까운 샘플로 잡힐 수 있다 (남은 문제는 보고서에 적는다).
+    """
+    A, B, C = P[BF[:, 0]], P[BF[:, 1]], P[BF[:, 2]]
+    fn = np.cross(B - A, C - A)
+    fn = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-18)
+    pts = [A, B, C, (A + B) * 0.5, (B + C) * 0.5, (C + A) * 0.5, (A + B + C) / 3.0]
+    return np.concatenate(pts), np.tile(fn, (7, 1))
+
+
+def penetration(clo_pts, S, Sn):
+    """옷 정점마다 가장 가까운 몸 표면 샘플 기준 법선 방향 깊이 d (음수 = 몸 안쪽)와 샘플 번호."""
+    tree = cKDTree(S)
+    _, k = tree.query(clo_pts, k=1)
+    d = np.sum((clo_pts - S[k]) * Sn[k], axis=1)
+    return d, k
+
+
+def penetration_map(kinds, parts, base_V, W16_base, BF, J16):
+    """자세마다 옷 정점의 최소 깊이를 구한다. 돌려주는 값은 (정점별 최소 깊이, 자세별 뚫린 정점 수)."""
+    worst = {p["name"]: np.zeros(len(p["pos"])) for p in parts}
+    counts = {k: {} for k in kinds}
+    for kind in kinds:
+        L = RG.motion_locals16(kind)
+        body = RG.lbs_pose(base_V, W16_base, L, J16)
+        S, Sn = body_samples(body, BF)
+        for p in parts:
+            cp = RG.lbs_pose(p["pos"], p["W"], L, J16)
+            d, _ = penetration(cp, S, Sn)
+            worst[p["name"]] = np.minimum(worst[p["name"]], d)
+            counts[kind][p["name"]] = (int((d < -CLEAR_TOL_DM).sum()), round(float(d.min()), 4))
+    return worst, counts
+
+
+def final_clearance(final, res):
+    """세분·상위 4 가중치까지 끝난 GLB 기준 옷 뚫림 (dm, 자세별 뚫린 정점 수와 최소 깊이)."""
+    base_V, W16_base, BF, J16 = res["Vbind_all"], res["W16_base"], res["BF"], res["J16"]
+    out = {}
+    for kind in MOTION_POSES:
+        L = RG.motion_locals16(kind)
+        body = RG.lbs_pose(base_V, W16_base, L, J16)
+        S, Sn = body_samples(body, BF)
+        out[kind] = {}
+        for mat in ("outfit", "shoes", "hair"):
+            m = final[mat]
+            cp = RG.lbs_pose(m["pos"], dense_from_top4(m["joints"], m["weights"], 16), L, J16)
+            d, _ = penetration(cp, S, Sn)
+            out[kind][mat] = (int((d < -CLEAR_TOL_DM).sum()), round(float(d.min()), 4))
+    return out
+
+
+def fix_clearance(parts, base_V, W16_base, BF, J16):
+    """옷이 몸을 뚫으면 bind 자세에서 몸 표면 법선 방향으로 밀어낸다 (최대 FIX_PASSES 회). 보정 전 기록을 돌려준다."""
+    S0, Sn0 = body_samples(base_V, BF)
+    _, before = penetration_map(MOTION_POSES, parts, base_V, W16_base, BF, J16)
+    for _ in range(FIX_PASSES):
+        worst, counts = penetration_map(MOTION_POSES, parts, base_V, W16_base, BF, J16)
+        if sum(v[0] for k in counts.values() for v in k.values()) == 0:
+            break
+        for p in parts:
+            w = worst[p["name"]]
+            bad = w < -CLEAR_TOL_DM
+            if not bad.any():
+                continue
+            _, k = penetration(p["pos"], S0, Sn0)
+            push = np.where(bad, -w + CLEAR_MARGIN_DM, 0.0)
+            p["pos"] = p["pos"] + Sn0[k] * push[:, None]
+    return before
+
+
+def clothes_definitions(hair):
+    """맞출 mhclo 목록. mat 은 glTF 재질, sub 은 한 단계 세분 여부."""
+    A = ASSETS
+    return [
+        dict(name="outfit", mat="outfit", mh=A / "clothes/male_casualsuit05/male_casualsuit05.mhclo", sub=True),
+        dict(name="shoes", mat="shoes", mh=A / "clothes/shoes05/shoes05.mhclo", sub=False),
+        dict(name="hair", mat="hair", mh=A / f"hair/{hair}/{hair}.mhclo", sub=True),
+        dict(name="eyes", mat="eyes", mh=A / "eyes/high-poly/high-poly.mhclo", sub=False),
+        dict(name="teeth", mat="teeth", mh=A / "teeth/teeth_base/teeth_base.mhclo", sub=False),
+        dict(name="eyelashes", mat="eyelashes", mh=A / "eyelashes/eyelashes01/eyelashes01.mhclo", sub=False),
+        dict(name="eyebrow", mat="eyelashes", mh=A / "eyebrows/eyebrow001/eyebrow001.mhclo", sub=False),
+    ]
+
+
+def top4_dense(W):
+    """가중치를 GLB 와 같이 정점당 상위 4개·합 1 로 맞춘 밀집 행렬 (n,16)."""
+    idx, w = RG.top4(W)
+    return dense_from_top4(idx, w, W.shape[1])
+
+
+def build_model(hair):
+    """형상·골격·옷 맞춤·세분·뚫림 보정을 거쳐 부분 메시 목록을 돌려준다 (단위 dm, 아직 m 로 바꾸지 않음)."""
+    tindex = find_target_files()
+    base = G.parse_obj(DATA / "3dobjs" / "base.obj")
+    sel = base.fg == base.group_names.index("body")
+    BF, BFT = base.fv[sel], base.ft[sel]
+    V, macro = build_body_shape(base, tindex)
+
+    srig = RG.load_std_rig(DATA / "rigs/standard/rig.default.json",
+                           DATA / "rigs/standard/weights.default.json", base, V)
+    locals_bind = RG.bind_locals(srig, ARM_OUT_DEG, ELBOW_BEND_DEG, FINGER_CURL_DEG)
+    Rb, Pb = RG.fk(srig, locals_bind)
+    J16 = np.stack([Pb[srig.index[RG.JOINT_SRC_BONE[j]]] for j in RG.JOINTS])
+    W_full = srig.W
+    W16_raw, unmapped = RG.joint_weights(W_full, srig)
+    W16_base = top4_dense(W16_raw)
+    Vbind_all = RG.dqs_pose(V, W_full, srig, Rb, Pb)
+
+    clo = []
+    for d in clothes_definitions(hair):
+        mh = G.parse_mhclo(d["mh"])
+        o = G.parse_obj(mh.obj_file)
+        assert (o.ft >= 0).all(), f"UV 없는 면: {d['name']}"
+        rest = G.fit_mhclo(mh, V)
+        Wc = G.transfer_mhclo(mh, W_full)
+        bind = RG.dqs_pose(rest, Wc, srig, Rb, Pb)
+        W16c, _ = RG.joint_weights(Wc, srig)
+        clo.append(dict(d, pos=bind, UV=o.vt, F=o.fv, FT=o.ft, W=top4_dense(W16c),
+                        delete=mh.delete_verts))
+
+    del_all = np.unique(np.concatenate([c["delete"] for c in clo if c["name"] in ("outfit", "shoes")]))
+    Vb, UVb, Fb, FTb, used = G.cut_body(Vbind_all, base.vt, BF, BFT, del_all)
+    body = dict(name="skin", mat="skin", sub=True, pos=Vb, UV=UVb, F=Fb, FT=FTb, W=W16_base[used])
+
+    # 세분(머리·손·옷) 또는 glTF 정점 형식 변환. 뚫림 보정은 세분된 최종 표면에서 한다.
+    parts = []
+    for p in [body] + clo:
+        if p["sub"]:
+            Vf, UVf, Ff, Wf = G.loop_subdivide(p["pos"], p["UV"], p["F"], p["FT"], p["W"])
+        else:
+            Vf, UVf, Ff, Wf = G.corner_mesh(p["pos"], p["UV"], p["F"], p["FT"], p["W"])
+        parts.append(dict(name=p["name"], mat=p["mat"], pos=Vf, UV=UVf, F=Ff, W=top4_dense(Wf)))
+
+    # 몸 법선은 모든 면으로 구한다 (body 그룹 밖에만 쓰이는 정점은 법선이 0 이 되기 때문)
+    fit_parts = [p for p in parts if p["name"] in ("outfit", "shoes", "hair")]
+    clip_before = fix_clearance(fit_parts, Vbind_all, W16_base, BF, J16)
+    _, clip_after = penetration_map(MOTION_POSES, fit_parts, Vbind_all, W16_base, BF, J16)
+    return dict(V=V, macro=macro, srig=srig, J16=J16, parts=parts, fit_parts=fit_parts,
+                clip_before=clip_before, clip_after=clip_after, unmapped=unmapped,
+                W16_base=W16_base, BF=BF, Vbind_all=Vbind_all)
+
+
+def finalize_parts(parts):
+    """부분 메시마다 법선·탄젠트를 만들고 재질별로 합친다 (단위 dm)."""
+    by_mat = {m: [] for m in MATERIAL_ORDER}
+    for p in parts:
+        N = G.smooth_normals(p["pos"], p["F"])
+        UVg = np.stack([p["UV"][:, 0], 1.0 - p["UV"][:, 1]], axis=1)
+        T = G.tangents(p["pos"], UVg, p["F"], N)
+        by_mat[p["mat"]].append((p["pos"], N, T, UVg, p["F"], p["W"]))
+    out = {}
+    for mat in MATERIAL_ORDER:
+        chunks = by_mat[mat]
+        if not chunks:
+            continue
+        pos, nrm, tan, uv, fs, ws = [], [], [], [], [], []
+        off = 0
+        for P, N, T, UVg, F, W in chunks:
+            pos.append(P); nrm.append(N); tan.append(T); uv.append(UVg); fs.append(F + off); ws.append(W)
+            off += len(P)
+        W = np.concatenate(ws)
+        idx, w4 = RG.top4(W)
+        out[mat] = dict(pos=np.concatenate(pos), nrm=np.concatenate(nrm), tan=np.concatenate(tan),
+                        uv=np.concatenate(uv), idx=np.concatenate(fs), joints=idx, weights=w4, W=W)
+    return out
+
+
+def to_meters(final, J16):
+    """dm -> m 로 바꾸고, 발바닥 가운데를 원점으로, 신발 포함 키를 TARGET_HEIGHT_M 로 맞춘다."""
+    allp = np.concatenate([m["pos"] for m in final.values()]) * 0.1
+    ymin, ymax = allp[:, 1].min(), allp[:, 1].max()
+    k = TARGET_HEIGHT_M / (ymax - ymin)
+    feet = (J16[RG.JOINT_INDEX["foot_L"]] + J16[RG.JOINT_INDEX["foot_R"]]) * 0.5 * 0.1
+    origin = np.array([feet[0], ymin, feet[2]])
+    for m in final.values():
+        m["pos"] = (m["pos"] * 0.1 - origin) * k
+    Jm = (J16 * 0.1 - origin) * k
+    return Jm, k, origin
+
+
+def texture_sources(hair):
+    """재질별 원본 자료 (diffuse, normal, ao, 알파 필요 여부)."""
+    A = ASSETS
+    return {
+        "skin": (A / "skins/young_asian_male/young_lightskinned_male_diffuse3.png", None, None, False),
+        "eyes": (A / "eyes/materials/brown_eye.png", None, None, True),
+        "eyelashes": (A / "eyelashes/eyelashes01/eyelashes01.png", None, None, True),
+        "teeth": (A / "teeth/teeth_base/teeth.png", None, None, False),
+        "hair": (A / f"hair/{hair}/{hair}_diffuse.png",
+                 A / f"hair/{hair}/{hair}_normal.png" if (A / f"hair/{hair}/{hair}_normal.png").exists() else None,
+                 None, True),
+        "outfit": (A / "clothes/male_casualsuit05/male_casualsuit05_diffuse.png",
+                   A / "clothes/male_casualsuit05/male_casualsuit05_normal.png",
+                   A / "clothes/male_casualsuit05/male_casualsuit05_ao.png", False),
+        "shoes": (A / "clothes/shoes05/shoes05_diffuse.png", None, None, False),
+    }
+
+
+def _encode(im):
+    buf = io.BytesIO()
+    if im.mode == "RGBA":
+        im.save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
+    im.convert("RGB").save(buf, format="JPEG", quality=90)
+    return buf.getvalue(), "image/jpeg"
+
+
+def material_images(mat, src):
+    """재질 텍스처 세 장. H2 결과(tex 폴더)가 있으면 그것, 없으면 원본 자료로 만든다."""
+    diffuse, normal, ao, alpha_wanted = src
+    out, note = {}, {}
+    prefix = mat
+    if mat == "hair" and HAIR_VARIANT == "short04" and any(TEX_DIR.glob("hair04_base.*")):
+        prefix = "hair04"  # short04 전용 H2 결과가 있으면 그것을 쓴다
+    for kind in ("base", "normal", "orm"):
+        for ext in ("png", "jpg"):
+            p = TEX_DIR / f"{prefix}_{kind}.{ext}"
+            if p.exists():
+                data = p.read_bytes()
+                mime = "image/png" if ext == "png" else "image/jpeg"
+                if kind != "base" and Image.open(io.BytesIO(data)).size[0] > TEX_MAX_MAP:
+                    # 법선·ORM 은 1024 로 줄여 GLB 12 MB 상한을 지킨다 (base 는 그대로 둔다)
+                    im = Image.open(io.BytesIO(data)).convert("RGB")
+                    im = im.resize((TEX_MAX_MAP, TEX_MAX_MAP), Image.LANCZOS)
+                    data, mime = _encode(im)
+                out[kind] = (data, mime)
+                note[kind] = "H2"
+                break
+    if "base" in out:
+        im = Image.open(io.BytesIO(out["base"][0]))
+        has_alpha = "A" in im.mode or "transparency" in im.info
+        size = im.size
+    else:
+        im = Image.open(diffuse)
+        has_alpha = "A" in im.mode or "transparency" in im.info
+        im = im.convert("RGBA" if (alpha_wanted and has_alpha) else "RGB")
+        im.thumbnail((TEX_MAX, TEX_MAX), Image.LANCZOS)
+        out["base"] = _encode(im)
+        note["base"] = "원본"
+        size = im.size
+    if "normal" not in out:
+        if normal is not None:
+            nim = Image.open(normal).convert("RGB").resize(size, Image.LANCZOS)
+            note["normal"] = "원본"
+        else:
+            nim = Image.new("RGB", size, (128, 128, 255))
+            note["normal"] = "평평"
+        out["normal"] = _encode(nim)
+    if "orm" not in out:
+        if ao is not None:
+            a = Image.open(ao).convert("L").resize(size, Image.LANCZOS)
+            note["orm"] = "원본"
+        else:
+            a = Image.new("L", size, 255)
+            note["orm"] = "기본"
+        g = Image.new("L", size, int(round(ROUGHNESS[mat] * 255)))
+        b = Image.new("L", size, 0)
+        out["orm"] = _encode(Image.merge("RGB", (a, g, b)))
+    return out, bool(has_alpha and mat in ALPHA_MATERIALS), note
+
+
+def write_glb(final, Jm, textures, out_path):
+    """GLB 를 쓴다. 재질 7개 프리미티브, 뼈 16개, inverseBindMatrices, 탄젠트."""
+    gb = GW.GlbBuilder()
+    samp = gb.add_sampler()
+
+    def tex(data_mime, name):
+        data, mime = data_mime
+        return gb.add_texture(gb.add_image(data, mime, name), samp)
+
+    for mi, mat in enumerate(MATERIAL_ORDER):
+        tx = textures[mat]
+        tb = tex(tx["base"], f"{mat}_base")
+        tn = tex(tx["normal"], f"{mat}_normal")
+        to = tex(tx["orm"], f"{mat}_orm")
+        m = {
+            "name": mat,
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": tb},
+                "metallicRoughnessTexture": {"index": to},
+                "metallicFactor": 1.0,
+                "roughnessFactor": 1.0,
+            },
+            "normalTexture": {"index": tn},
+            "occlusionTexture": {"index": to},
+            "doubleSided": False,
+        }
+        if tx["alpha"]:
+            m["alphaMode"] = "MASK"
+            m["alphaCutoff"] = 0.5
+        gb.add_material(m)
+
+    joint_nodes = []
+    for j, name in enumerate(RG.JOINTS):
+        par = RG.JOINT_PARENT.get(name)
+        t = Jm[j] - (Jm[RG.JOINT_INDEX[par]] if par else 0.0)
+        joint_nodes.append(gb.add_node({"name": name, "translation": [float(x) for x in t]}))
+    for j, name in enumerate(RG.JOINTS):
+        par = RG.JOINT_PARENT.get(name)
+        if par:
+            gb.gltf["nodes"][RG.JOINT_INDEX[par]].setdefault("children", []).append(joint_nodes[j])
+    M = np.tile(np.eye(4), (16, 1, 1))
+    M[:, :3, 3] = -Jm
+    ibm = np.transpose(M, (0, 2, 1)).reshape(16, 16).astype(np.float32)
+    ibm_acc = gb.add_accessor(ibm, "MAT4")
+    gb.gltf["skins"] = [{"joints": joint_nodes, "inverseBindMatrices": ibm_acc, "skeleton": joint_nodes[0]}]
+
+    prims = []
+    for mi, mat in enumerate(MATERIAL_ORDER):
+        if mat not in final:
+            continue
+        m = final[mat]
+        prim = GW.make_primitive(gb, m["pos"], m["nrm"], m["uv"], m["idx"], material=mi,
+                                 joints=m["joints"], weights=m["weights"])
+        prim["attributes"]["TANGENT"] = gb.add_accessor(m["tan"].astype(np.float32), "VEC4", target=34962)
+        prims.append(prim)
+    mesh_i = gb.add_mesh(prims, "hero")
+    mesh_node = gb.add_node({"name": "hero", "mesh": mesh_i, "skin": 0})
+    gb.gltf["scenes"][0]["nodes"] = [joint_nodes[0], mesh_node]
+    data = gb.build()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(data)
+    return data
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--hair", choices=["short02", "short04"], default="short02")
+    ap.add_argument("--out", default=str(DEFAULT_OUT))
+    args = ap.parse_args()
+
+    global HAIR_VARIANT
+    HAIR_VARIANT = args.hair
+    res = build_model(args.hair)
+    final = finalize_parts(res["parts"])
+    clip_final = final_clearance(final, res)
+    Jm, k, origin = to_meters(final, res["J16"])
+    srcs = texture_sources(args.hair)
+    textures, notes = {}, {}
+    for mat in MATERIAL_ORDER:
+        images, alpha, note = material_images(mat, srcs[mat])
+        textures[mat] = dict(base=images["base"], normal=images["normal"], orm=images["orm"], alpha=alpha)
+        notes[mat] = note
+    data = write_glb(final, Jm, textures, Path(args.out))
+
+    # 보고: 관절, 재질, 크기, 삼각형, 뚫림, 텍스처 출처
+    print("관절 16:", " ".join(RG.JOINTS))
+    print(f"매크로 타깃 {len(res['macro'])}개: " + ", ".join(f"{n}={w:.3f}" for n, w in res["macro"]))
+    print(f"미대응 표준 뼈 {len(res['unmapped'])}개 (버림): {' '.join(res['unmapped'][:12])}")
+    tot_tris = 0
+    for mat in MATERIAL_ORDER:
+        if mat not in final:
+            continue
+        m = final[mat]
+        tris = len(m["idx"])
+        tot_tris += tris
+        print(f"재질 {mat:9s} 정점 {len(m['pos']):6d} 삼각형 {tris:6d} 텍스처 {notes[mat]} 알파 {textures[mat]['alpha']}")
+    allp = np.concatenate([m["pos"] for m in final.values()])
+    print(f"삼각형 합계 {tot_tris} (상한 120000)")
+    print(f"키 {allp[:, 1].max() - allp[:, 1].min():.4f} m, bbox min {np.round(allp.min(0), 4).tolist()} max {np.round(allp.max(0), 4).tolist()}")
+    print(f"발 원점 x,z 보정 {np.round(origin, 4).tolist()}, 축척 {k:.5f}")
+    wsum = np.abs(np.concatenate([m["weights"] for m in final.values()]).sum(1) - 1.0).max()
+    print(f"가중치 합 오차 최대 {wsum:.2e}, 정점당 최대 4개")
+    for title, src in (("옷 뚫림 보정 전 (세분 전)", res["clip_before"]), ("옷 뚫림 보정 후 (세분 전)", res["clip_after"]),
+                       ("옷 뚫림 최종 (세분·상위4 가중치 후, GLB 기준)", clip_final)):
+        print(f"{title} (자세: {{재질: (뚫린 정점 수, 최소 깊이 dm)}}):")
+        for kind, v in src.items():
+            print(" ", kind, v)
+    print("GLB 바이트", len(data), "MB", round(len(data) / 1e6, 2), "sha256", hashlib.sha256(data).hexdigest())
+    print("출력", args.out)
+
+
+if __name__ == "__main__":
+    main()
