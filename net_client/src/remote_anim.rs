@@ -612,11 +612,12 @@ pub(crate) fn animate_remote_feet_system(
     for (root, transform, mut anim) in &mut roots {
         anim.observe(transform.translation, dt);
         // The real-model figure is a child of the root and follows the same walk state.
-        let (phase, blend, run_blend) = anim.gait();
+        // 주캐릭터의 걸음 위상은 이동 거리로 세므로 진폭과 공중 상태만 옮긴다.
+        let (_, blend, run_blend) = anim.gait();
         if let Ok(kids) = children.get(root) {
             for child in kids.iter() {
                 if let Ok(mut gait) = hero_gaits.get_mut(child) {
-                    gait.set_gait(phase, blend, run_blend, 0.0);
+                    gait.set_blend(blend, run_blend, 0.0);
                     gait.observe_motion(transform.translation, transform.rotation);
                     break;
                 }
@@ -641,9 +642,9 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::time::TimeUpdateStrategy;
-    use bevy_garage_world::hero::{hero_pose, HeroDims};
+    use bevy_garage_world::hero::{hero_pose, HeroDims, HERO_STRIDE_WALK};
     use bevy_garage_world::spawn_foot_character_visual;
-    use std::f32::consts::FRAC_PI_2;
+    use std::f32::consts::{FRAC_PI_2, TAU};
     use std::time::Duration;
 
     const DT: f32 = 1.0 / 60.0;
@@ -1134,10 +1135,11 @@ mod tests {
             app.update();
         }
         let gait = hero_gait_of(&mut app);
-        let anim = *app.world().entity(root).get::<RemoteFootAnim>().unwrap();
+        // 주캐릭터 위상은 이동 거리 z를 주캐릭터 보폭으로 나눈 만큼 돈다.
+        let expected = (z * TAU / HERO_STRIDE_WALK).rem_euclid(TAU);
         assert!(
-            (gait.phase - anim.phase).abs() < 1e-5,
-            "phase {}",
+            (gait.phase - expected).abs() < 1e-4,
+            "phase {} want {expected}",
             gait.phase
         );
         assert!(gait.blend > 0.99, "blend {}", gait.blend);
