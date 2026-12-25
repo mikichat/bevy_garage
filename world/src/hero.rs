@@ -17,9 +17,18 @@ const ROCKER_RADIUS: f32 = 0.20;
 /// 디딜 때 발 각도(뒤꿈치 먼저, 발끝이 들림)와 뗄 때 각도(발끝으로 밈). 양수는 발끝이 내려감 (rad).
 const HEEL_STRIKE_PITCH: f32 = -0.15;
 const TOE_OFF_PITCH: f32 = 0.15;
-/// 보폭 (m). 한 바퀴 동안 몸이 가는 거리. 사람 보폭보다 짧게 잡아 다리가 덜 벌어진다. 4 m/s를 지키려면 발이 그만큼 빨리 돈다.
-pub const HERO_STRIDE_WALK: f32 = 1.1;
-pub const HERO_STRIDE_RUN: f32 = 1.9;
+/// 걷기 한 주기 (m). 두 걸음이다. 4 m/s에서 초당 약 3.1걸음이다.
+pub const HERO_STRIDE_WALK: f32 = 2.6;
+/// 뛰기 한 주기 (m). 두 걸음이다. 8 m/s에서 초당 약 3.8걸음이다.
+pub const HERO_STRIDE_RUN: f32 = 4.2;
+/// 발이 땅에 닿는 비율 (한 주기 대비). 걷기와 뛰기.
+const DUTY_WALK: f32 = 0.38;
+const DUTY_RUN: f32 = 0.28;
+/// 디딤 가운데에서 무릎이 굽는 각 (rad). 디딤 시작과 끝에는 곧게 편다.
+const KNEE_STANCE_WALK: f32 = 0.70;
+const KNEE_STANCE_RUN: f32 = 0.87;
+/// 두 발이 모두 뜬 동안 몸이 올라가는 높이 (m).
+const FLIGHT_RISE: f32 = 0.035;
 /// 흔드는 발의 들림 (m). 걸을 때와 뛸 때.
 const LIFT_WALK: f32 = 0.14;
 const LIFT_RUN: f32 = 0.22;
@@ -53,6 +62,9 @@ const AIR_ELBOW: f32 = -0.3;
 /// 한 프레임에 이 이상 움직이면 순간이동으로 보고 걸음 위상에 넣지 않는다 (m).
 const MAX_STEP_PER_FRAME: f32 = 1.0;
 
+/// 주캐릭터 관절이 준비된 뒤에도 도형을 남기는 시간 (s). GLB의 알파 재질(머리카락, 눈썹, 눈)은 처음 그릴 때 준비 시간이 걸려, 그동안 빠져 보인다.
+const HERO_SHAPE_HOLD_SECS: f32 = 1.0;
+
 /// 주캐릭터 GLB 핸들. 시작할 때 한 번 읽어 둔다. 이 자원이 없으면 도형 모델만 쓴다.
 #[derive(Resource, Clone)]
 pub struct HeroAssets {
@@ -72,9 +84,36 @@ impl HeroAssets {
     }
 }
 
-/// 보폭 (m). 뛰기 정도에 따라 걷기와 뛰기 사이를 잇는다.
-fn stride_for(run_blend: f32) -> f32 {
-    HERO_STRIDE_WALK + (HERO_STRIDE_RUN - HERO_STRIDE_WALK) * run_blend.clamp(0., 1.)
+/// 주기 값. 걸음 종류(걷기, 뛰기)와 `run_blend`로 정한다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cycle {
+    /// 한 주기 동안 몸이 가는 거리 (m).
+    stride: f32,
+    /// 한 발이 땅에 닿는 비율 (주기 대비).
+    duty: f32,
+    /// 디딤 가운데 무릎 굽힘 (rad).
+    knee: f32,
+    /// 흔드는 발의 들림 (m).
+    lift: f32,
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// 0에서 1로 부드럽게 오가는 값 (q=0 → 0, q=1 → 1).
+fn ease(q: f32) -> f32 {
+    0.5 - 0.5 * (PI * q).cos()
+}
+
+fn cycle_for(run_blend: f32) -> Cycle {
+    let run = run_blend.clamp(0., 1.);
+    Cycle {
+        stride: lerp(HERO_STRIDE_WALK, HERO_STRIDE_RUN, run),
+        duty: lerp(DUTY_WALK, DUTY_RUN, run),
+        knee: lerp(KNEE_STANCE_WALK, KNEE_STANCE_RUN, run),
+        lift: lerp(LIFT_WALK, LIFT_RUN, run),
+    }
 }
 
 /// 주캐릭터 자세 입력. 걸음 위상은 이동 거리에서 직접 세고, 진폭과 공중 상태는 `FootAnimation` 또는 `RemoteFootAnim`에서 옮긴다.
@@ -135,7 +174,7 @@ impl HeroGait {
         if along.abs() > 1e-5 {
             self.dir = along.signum();
         }
-        self.phase = (self.phase + moved * TAU / stride_for(self.run_blend)).rem_euclid(TAU);
+        self.phase = (self.phase + moved * TAU / cycle_for(self.run_blend).stride).rem_euclid(TAU);
     }
 }
 
@@ -175,7 +214,7 @@ fn sole_fwd(d: &HeroDims, pitch: f32) -> f32 {
     (d.rocker - d.ankle_height) * pitch.sin()
 }
 
-/// 발목에서 바닥까지 아래 거리 (m). 발 각도 `pitch`에서.
+/// 발목 높이 (바닥 기준, m). 발 각도 `pitch`에서.
 fn sole_drop(d: &HeroDims, pitch: f32) -> f32 {
     d.rocker - (d.rocker - d.ankle_height) * pitch.cos()
 }
@@ -196,7 +235,47 @@ fn leg_ik(x: f32, depth: f32, d: &HeroDims) -> (f32, f32) {
     (-(line + between), knee)
 }
 
-/// 한 다리의 걸음 상태. 값은 blend를 적용한 뒤의 것이다.
+/// 디딤 중 발목의 앞뒤 위치 (골반 기준, 걸음 방향 적용 전), 발 각도, 발목 깊이.
+/// `p`는 디딤 시작부터의 위상(0..2πD)이다. 발바닥 접촉점은 땅에 고정된다.
+/// 몸이 `stride`만큼 가는 동안 발목은 같은 거리만큼 뒤로 간다.
+fn stance_ankle(p: f32, cycle: &Cycle, blend: f32, d: &HeroDims) -> (f32, f32, f32) {
+    let u = (p / (TAU * cycle.duty)).clamp(0., 1.);
+    let pitch = lerp(HEEL_STRIKE_PITCH, TOE_OFF_PITCH, u) * blend;
+    let half = 0.5 * cycle.stride * cycle.duty;
+    let x = blend * (half - cycle.stride * p / TAU) - sole_fwd(d, pitch);
+    let knee = cycle.knee * blend * (PI * u).sin();
+    let reach = (d.thigh * d.thigh + d.shin * d.shin + 2. * d.thigh * d.shin * knee.cos()).sqrt();
+    let depth = (reach * reach - x * x).max(0.).sqrt();
+    (x, pitch, depth)
+}
+
+/// 디딤 중 골반 높이 (바닥 기준, m). 디딘 발이 땅에 닿도록 맞춘다.
+fn stance_height(p: f32, cycle: &Cycle, blend: f32, d: &HeroDims) -> f32 {
+    let (_, pitch, depth) = stance_ankle(p, cycle, blend, d);
+    depth + sole_drop(d, pitch)
+}
+
+/// 흔드는 발의 발목 위치, 발 각도, 깊이. `q`는 흔들기 진행(0..1)이다.
+/// 들림은 가운데에서 가장 높고, 발목이 닿을 수 없는 곳이면 닿는 만큼만 내려간다.
+fn swing_ankle(q: f32, cycle: &Cycle, blend: f32, pelvis: f32, d: &HeroDims) -> (f32, f32, f32) {
+    let half = 0.5 * cycle.stride * cycle.duty;
+    let back = -blend * half - sole_fwd(d, TOE_OFF_PITCH * blend);
+    let front = blend * half - sole_fwd(d, HEEL_STRIKE_PITCH * blend);
+    let e = ease(q);
+    let x = back + (front - back) * e;
+    let pitch = lerp(TOE_OFF_PITCH, HEEL_STRIKE_PITCH, e) * blend;
+    let lift = cycle.lift * blend * (PI * q).sin();
+    let target = pelvis - sole_drop(d, pitch) - lift;
+    let limit = d.thigh + d.shin;
+    let depth = if (x * x + target * target).sqrt() > limit {
+        (limit * limit - x * x).max(0.).sqrt()
+    } else {
+        target
+    };
+    (x, pitch, depth)
+}
+
+/// 한 다리의 걸음 상태. 값은 걸음 방향과 blend를 적용한 뒤의 것이다.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LegStep {
     /// 발목의 앞뒤 위치 (골반 기준, m, 양수는 앞).
@@ -207,74 +286,68 @@ struct LegStep {
     knee: f32,
     /// 발 각도 (rad, 발끝이 내려가면 양수).
     pitch: f32,
+    /// 발바닥 높이 (땅 기준, m). 디딘 발은 0이다.
+    sole: f32,
+    /// 디딤 중이면 true.
+    stance: bool,
 }
 
-/// 다리 한쪽의 걸음 상태. `p`는 이 다리의 위상이다. 0..PI는 디딤이고 PI..TAU는 흔들기다.
-/// 디딤 동안 발바닥의 접촉점은 땅에 고정된다. 몸이 `stride / 2`만큼 나아가면 발목은 같은 거리만큼 뒤로 간다.
-fn leg_step(p: f32, stride: f32, dir: f32, run_blend: f32, blend: f32, d: &HeroDims) -> LegStep {
-    let p = p.rem_euclid(TAU);
-    let quarter = stride * 0.25;
-    let heel = sole_fwd(d, HEEL_STRIKE_PITCH);
-    let toe = sole_fwd(d, TOE_OFF_PITCH);
-    let mid = 0.5 * (heel + toe);
-    let (ankle_fwd, pitch, lift) = if p < PI {
-        let u = p / PI;
-        let pitch = HEEL_STRIKE_PITCH + (TOE_OFF_PITCH - HEEL_STRIKE_PITCH) * u;
-        let ankle_fwd = dir * (quarter - stride * p / TAU) + mid - sole_fwd(d, pitch);
-        (ankle_fwd, pitch, 0.)
+/// 다리 한쪽의 걸음 상태. `p`는 이 다리의 위상(0..TAU)이다. 0..2πD는 디딤이고 나머지는 흔들기다.
+fn leg_step(p: f32, pelvis: f32, cycle: &Cycle, dir: f32, blend: f32, d: &HeroDims) -> LegStep {
+    let span = TAU * cycle.duty;
+    let (x, pitch, depth, stance) = if p < span {
+        let (x, pitch, depth) = stance_ankle(p, cycle, blend, d);
+        (x, pitch, depth, true)
     } else {
-        let q = (p - PI) / PI;
-        let back = dir * (quarter - stride * 0.5) + mid - toe;
-        let front = dir * quarter + mid - heel;
-        let ease = 0.5 - 0.5 * (PI * q).cos();
-        let lift_amp = LIFT_WALK + (LIFT_RUN - LIFT_WALK) * run_blend;
-        (
-            back + (front - back) * ease,
-            TOE_OFF_PITCH + (HEEL_STRIKE_PITCH - TOE_OFF_PITCH) * ease,
-            lift_amp * (PI * q).sin(),
-        )
+        let (x, pitch, depth) = swing_ankle((p - span) / (TAU - span), cycle, blend, pelvis, d);
+        (x, pitch, depth, false)
     };
-    let ankle_fwd = ankle_fwd * blend;
-    let pitch = pitch * blend;
-    let lift = lift * blend;
-    // 발목을 땅에서 들린 만큼 위로 올린다. 디딤 중에는 들림이 0이라 다리가 곧게 편다.
-    let reach = d.thigh + d.shin;
-    let depth = (reach * reach - ankle_fwd * ankle_fwd).max(0.).sqrt() - lift;
-    let (hip, knee) = leg_ik(ankle_fwd, depth, d);
+    let (hip, knee) = leg_ik(dir * x, depth, d);
     LegStep {
-        ankle_fwd,
+        ankle_fwd: dir * x,
         hip,
         knee,
         pitch,
+        sole: pelvis - depth - sole_drop(d, pitch),
+        stance,
     }
 }
 
-/// 다리 한쪽이 바닥에 닿을 때 엉덩이 관절의 높이 (m). 허벅지, 정강이, 바닥 아래 거리의 합이다.
-fn leg_support(step: &LegStep, d: &HeroDims) -> f32 {
-    d.thigh * step.hip.cos() + d.shin * (step.hip + step.knee).cos() + sole_drop(d, step.pitch)
+/// 골반 높이 (바닥 기준, m). 디딘 발이 있으면 그 발에 맞추고, 두 발이 모두 뜨면 살짝 올라간다.
+fn pelvis_height(p: f32, cycle: &Cycle, blend: f32, d: &HeroDims) -> f32 {
+    let span = TAU * cycle.duty;
+    if p < span {
+        return stance_height(p, cycle, blend, d);
+    }
+    if (PI..PI + span).contains(&p) {
+        return stance_height(p - PI, cycle, blend, d);
+    }
+    let end = stance_height(span, cycle, blend, d);
+    let (start, len) = if p < PI {
+        (span, PI - span)
+    } else {
+        (PI + span, PI - span)
+    };
+    end + FLIGHT_RISE * blend * (PI * ((p - start) / len)).sin()
 }
 
-/// 두 다리의 걸음 상태와, 가장 낮은 발이 땅에 닿도록 하는 골반 높이 변화.
+/// 두 다리의 걸음 상태와 골반 높이 (바닥 기준, m).
 #[derive(Clone, Copy, Debug)]
 struct GaitLegs {
     left: LegStep,
     right: LegStep,
-    /// 골반 높이 변화 (m, 음수는 내려감).
-    ground_dy: f32,
+    pelvis: f32,
 }
 
 fn gait_legs(gait: &HeroGait, d: &HeroDims) -> GaitLegs {
     let blend = gait.blend.clamp(0., 1.);
-    let run = gait.run_blend.clamp(0., 1.);
-    let stride = stride_for(run);
-    let left = leg_step(gait.phase, stride, gait.dir, run, blend, d);
-    let right = leg_step(gait.phase + PI, stride, gait.dir, run, blend, d);
-    // 두 발 중 더 낮은 쪽이 땅에 닿아야 하므로, 지지 높이의 큰 값으로 골반을 정한다.
-    let support = leg_support(&left, d).max(leg_support(&right, d));
+    let cycle = cycle_for(gait.run_blend);
+    let p = gait.phase.rem_euclid(TAU);
+    let pelvis = pelvis_height(p, &cycle, blend, d);
     GaitLegs {
-        left,
-        right,
-        ground_dy: support - d.hip_height,
+        left: leg_step(p, pelvis, &cycle, gait.dir, blend, d),
+        right: leg_step((p + PI).rem_euclid(TAU), pelvis, &cycle, gait.dir, blend, d),
+        pelvis,
     }
 }
 
@@ -305,17 +378,18 @@ pub fn hero_pose(gait: &HeroGait, d: &HeroDims, time: f32) -> HeroPose {
     let air = gait.air_blend.clamp(0., 1.);
     let legs = gait_legs(gait, d);
     let (left, right) = (legs.left, legs.right);
-    let quarter = stride_for(run) * 0.25;
     // 공중에서는 골반이 떨어져도 된다. 땅 기준 높이를 공중 비율만큼 푼다.
-    let pelvis_dy = legs.ground_dy * (1. - air);
+    let pelvis_dy = (legs.pelvis - d.hip_height) * (1. - air);
     let mix = |walk: f32, air_value: f32| walk + (air_value - walk) * air;
 
     let arm_amp = ARM_SWING_WALK + (ARM_SWING_RUN - ARM_SWING_WALK) * run;
     let elbow =
         -(ELBOW_IDLE + (ELBOW_WALK - ELBOW_IDLE) * blend + (ELBOW_RUN - ELBOW_WALK) * run * blend);
-    // 팔은 같은 쪽 다리와 반대로 흔든다. 양수 X 회전이 팔을 뒤로 민다.
-    let arm_l = arm_amp * left.ankle_fwd / quarter;
-    let arm_r = arm_amp * right.ankle_fwd / quarter;
+    // 팔은 같은 쪽 다리와 반대로 흔든다. 같은 쪽 발목이 앞에 있으면 팔은 뒤로 간다(양수 X 회전).
+    let cycle = cycle_for(gait.run_blend);
+    let half = 0.5 * cycle.stride * cycle.duty;
+    let arm_l = arm_amp * (left.ankle_fwd / half).clamp(-1., 1.);
+    let arm_r = arm_amp * (right.ankle_fwd / half).clamp(-1., 1.);
 
     let swing = gait.phase.sin() * blend * (1. - air);
     let idle = (1. - blend) * (1. - air);
@@ -457,6 +531,8 @@ pub struct HeroRig {
     /// 준비되면 숨길 도형 묶음 (`FootRig::visual_root`).
     shape_root: Entity,
     joints: Option<HeroJoints>,
+    /// 관절이 준비된 뒤 흐른 시간 (s). 도형은 `HERO_SHAPE_HOLD_SECS`가 지나야 숨는다.
+    ready_secs: f32,
 }
 
 impl HeroRig {
@@ -483,6 +559,8 @@ pub struct HeroMaterialTuning {
     pub skin_roughness: f32,
     /// 피부 반사 (0..1).
     pub skin_reflectance: f32,
+    /// 재킷 기본색 배율. GLB 재킷은 금속 1이라 그늘에서 거의 검게 묻힌다. 1보다 크게 해서 밝힌다.
+    pub outfit_brightness: f32,
 }
 
 pub const HERO_MATERIAL_TUNING: HeroMaterialTuning = HeroMaterialTuning {
@@ -493,6 +571,7 @@ pub const HERO_MATERIAL_TUNING: HeroMaterialTuning = HeroMaterialTuning {
     eyelash_alpha: AlphaMode::Mask(0.5),
     skin_roughness: 0.55,
     skin_reflectance: 0.35,
+    outfit_brightness: 2.5,
 };
 
 /// 재질 이름에 맞춰 조정한다. 거칠기 텍스처는 떼고 수치만 쓴다. 텍스처 G 채널이 거칠기를 0.45 근처로 눌러 광택이 남기 때문이다.
@@ -506,6 +585,12 @@ fn tune_material(tuning: &HeroMaterialTuning, name: &str, material: &mut Standar
             material.anisotropy_strength = tuning.hair_anisotropy;
         }
         "eyelashes" => material.alpha_mode = tuning.eyelash_alpha,
+        "outfit" => {
+            let c = LinearRgba::from(material.base_color);
+            let k = tuning.outfit_brightness;
+            material.base_color =
+                LinearRgba::new(c.red * k, c.green * k, c.blue * k, c.alpha).into();
+        }
         "skin" => {
             material.metallic_roughness_texture = None;
             material.perceptual_roughness = tuning.skin_roughness;
@@ -614,6 +699,7 @@ fn attach_hero_models(
         commands.entity(entity).insert((
             HeroRig {
                 shape_root: rig.visual_root,
+                ready_secs: 0.,
                 joints: None,
             },
             HeroGait::new(transform.translation),
@@ -629,21 +715,27 @@ fn sync_local_hero_gait(mut feet: Query<(&FootAnimation, &Transform, &mut HeroGa
     }
 }
 
-/// 관절이 준비된 주캐릭터에 자세를 쓰고 도형을 숨긴다. 준비되지 않으면 도형이 그대로 보인다.
+/// 관절이 준비된 주캐릭터에 자세를 쓰고, 잠시 뒤 도형을 숨긴다. 준비되지 않으면 도형이 그대로 보인다.
 fn drive_hero_models(
     time: Res<Time>,
-    heroes: Query<(&HeroRig, &HeroGait)>,
+    mut heroes: Query<(&mut HeroRig, &HeroGait)>,
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
 ) {
     let t = time.elapsed_secs();
-    for (rig, gait) in &heroes {
+    let dt = time.delta_secs();
+    for (mut rig, gait) in &mut heroes {
         let Some(joints) = rig.joints else {
             continue;
         };
+        rig.ready_secs += dt;
         let pose = hero_pose(gait, &joints.dims, t);
         joints.write_pose(&mut transforms, &pose);
-        set_visible(&mut visibility, rig.shape_root, false);
+        set_visible(
+            &mut visibility,
+            rig.shape_root,
+            rig.ready_secs < HERO_SHAPE_HOLD_SECS,
+        );
     }
 }
 
@@ -670,27 +762,36 @@ mod tests {
     use crate::player::spawn_foot_character_visual;
     use bevy::ecs::system::RunSystemOnce;
 
-    /// 시험용 보행 속도 (m/s)와 프레임 간격 (s).
-    const TEST_SPEED: f32 = 4.0;
+    /// 시험용 보행 속도와 달리기 속도 (m/s)와 프레임 간격 (s).
+    const TEST_WALK_SPEED: f32 = 4.0;
+    const TEST_RUN_SPEED: f32 = 8.0;
     const TEST_DT: f32 = 1.0 / 120.0;
-    /// 디딤 중 접촉점의 허용 미끄러짐 (m/s).
+    /// 디딘 발의 허용 미끄러짐 (m/s).
     const SLIP_LIMIT: f32 = 0.01;
 
-    fn walking(phase: f32) -> HeroGait {
+    fn gait_at(phase: f32, run_blend: f32) -> HeroGait {
         let mut gait = HeroGait::new(Vec3::ZERO);
-        gait.set_gait(phase, 1., 0., 0.);
+        gait.set_gait(phase, 1., run_blend, 0.);
         gait
-    }
-
-    /// 발바닥 높이 (땅 기준). 엉덩이 관절 높이에서 지지 거리를 뺀다.
-    fn sole_height(leg: &LegStep, dy: f32, d: &HeroDims) -> f32 {
-        (d.hip_height + dy) - leg_support(leg, d)
     }
 
     /// 어깨에서 손까지 아래 거리 (m). 위팔과 아래팔은 GLB에서 0.26 m씩이다.
     fn hand_drop(upper: f32, lower: f32) -> f32 {
         const ARM: f32 = 0.26;
         ARM * upper.cos() + ARM * (upper + lower).cos()
+    }
+
+    /// 한 주기 동안 두 다리의 엉덩이 각 극값 (앞으로 기운 최대, 뒤로 기운 최대, 도).
+    fn hip_extremes(run_blend: f32, d: &HeroDims) -> (f32, f32) {
+        let (mut forward, mut backward) = (0_f32, 0_f32);
+        for step in 0..720 {
+            let legs = gait_legs(&gait_at(step as f32 * TAU / 720., run_blend), d);
+            for leg in [legs.left, legs.right] {
+                forward = forward.max(-leg.hip);
+                backward = backward.max(leg.hip);
+            }
+        }
+        (forward.to_degrees(), backward.to_degrees())
     }
 
     #[test]
@@ -718,74 +819,191 @@ mod tests {
     }
 
     #[test]
-    fn planted_sole_never_sinks_and_one_sole_touches() {
+    fn planted_sole_stays_on_the_ground_and_swing_sole_never_sinks() {
         let d = HeroDims::default();
         for run in [0., 1.] {
             for step in 0..720 {
-                let mut gait = walking(step as f32 * TAU / 720.);
-                gait.run_blend = run;
-                let legs = gait_legs(&gait, &d);
-                let hl = sole_height(&legs.left, legs.ground_dy, &d);
-                let hr = sole_height(&legs.right, legs.ground_dy, &d);
-                assert!(
-                    hl >= -1e-5 && hr >= -1e-5,
-                    "sinks: {hl} {hr} at step {step}"
-                );
-                assert!(hl.min(hr) <= 1e-5, "both feet float at step {step}");
+                let legs = gait_legs(&gait_at(step as f32 * TAU / 720., run), &d);
+                for leg in [legs.left, legs.right] {
+                    if leg.stance {
+                        assert!(
+                            leg.sole.abs() < 1e-5,
+                            "stance sole floats {} at {step}",
+                            leg.sole
+                        );
+                    } else {
+                        assert!(leg.sole > -1e-5, "swing foot sinks {} at {step}", leg.sole);
+                    }
+                }
             }
-        }
-    }
-
-    #[test]
-    fn stance_foot_stays_on_ground() {
-        let d = HeroDims::default();
-        // 두 발이 함께 닿는 양 끝 구간은 발바닥 높이 차만큼 떠도 된다.
-        for step in 1..99 {
-            let u = step as f32 / 100.;
-            let legs = gait_legs(&walking(u * PI), &d);
-            let h = sole_height(&legs.left, legs.ground_dy, &d);
-            let limit = if (0.15..=0.85).contains(&u) {
-                0.015
-            } else {
-                0.025
-            };
-            assert!(h.abs() < limit, "stance sole floats {h} at u {u}");
         }
     }
 
     #[test]
     fn stance_contact_point_does_not_slide() {
+        // 몸은 일정 속도로 가고, 위상은 이동 거리에 따라 돈다. 디딘 접촉점은 땅에서 움직이지 않아야 한다.
         let d = HeroDims::default();
-        let stride = HERO_STRIDE_WALK;
-        // 몸은 일정 속도로 가고, 위상은 이동 거리에 따라 늘어난다.
-        let contact = |t: f32, phase_offset: f32| {
-            let travelled = TEST_SPEED * t;
-            let phase = (travelled * TAU / stride + phase_offset).rem_euclid(TAU);
-            let leg = leg_step(phase, stride, 1., 0., 1., &d);
-            (phase, travelled + leg.ankle_fwd + sole_fwd(&d, leg.pitch))
-        };
-        for phase_offset in [0., PI] {
-            let mut worst: f32 = 0.;
-            for i in 0..600 {
-                let t0 = i as f32 * TEST_DT;
-                let (p0, c0) = contact(t0, phase_offset);
-                let (p1, c1) = contact(t0 + TEST_DT, phase_offset);
-                if p0 < PI && p1 < PI && p1 > p0 {
-                    worst = worst.max(((c1 - c0) / TEST_DT).abs());
+        for (speed, run) in [(TEST_WALK_SPEED, 0.), (TEST_RUN_SPEED, 1.)] {
+            let stride = cycle_for(run).stride;
+            let contact = |t: f32, right: bool| -> (bool, f32) {
+                let travelled = speed * t;
+                let legs = gait_legs(&gait_at(travelled * TAU / stride, run), &d);
+                let leg = if right { legs.right } else { legs.left };
+                (
+                    leg.stance,
+                    travelled + leg.ankle_fwd + sole_fwd(&d, leg.pitch),
+                )
+            };
+            for right in [false, true] {
+                let mut worst: f32 = 0.;
+                for i in 0..600 {
+                    let t0 = i as f32 * TEST_DT;
+                    let (s0, c0) = contact(t0, right);
+                    let (s1, c1) = contact(t0 + TEST_DT, right);
+                    if s0 && s1 {
+                        worst = worst.max(((c1 - c0) / TEST_DT).abs());
+                    }
+                }
+                assert!(
+                    worst < SLIP_LIMIT,
+                    "slip {worst} m/s at {speed} m/s, right {right}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stance_and_flight_follow_the_duty_factor() {
+        // 걷기는 디딤 0.38, 뛰기는 0.28이다. 디딤이 겹치지 않고 두 발이 모두 뜬 구간이 남아야 한다.
+        let d = HeroDims::default();
+        for (run, duty) in [(0., DUTY_WALK), (1., DUTY_RUN)] {
+            let n = 720;
+            let (mut stance, mut airborne) = (0_usize, 0_usize);
+            for step in 0..n {
+                let legs = gait_legs(&gait_at(step as f32 * TAU / n as f32, run), &d);
+                assert!(
+                    !(legs.left.stance && legs.right.stance),
+                    "double support at {step}"
+                );
+                stance += usize::from(legs.left.stance);
+                airborne += usize::from(!legs.left.stance && !legs.right.stance);
+            }
+            let stance = stance as f32 / n as f32;
+            let airborne = airborne as f32 / n as f32;
+            assert!(
+                (stance - duty).abs() < 0.01,
+                "stance share {stance} want {duty}"
+            );
+            assert!(
+                (airborne - (1. - 2. * duty)).abs() < 0.01,
+                "airborne share {airborne} want {}",
+                1. - 2. * duty
+            );
+        }
+    }
+
+    #[test]
+    fn body_rises_three_to_four_centimetres_in_flight() {
+        let d = HeroDims::default();
+        let cycle = cycle_for(0.);
+        let span = TAU * cycle.duty;
+        let start = pelvis_height(span, &cycle, 1., &d);
+        let middle = pelvis_height(0.5 * (span + PI), &cycle, 1., &d);
+        let rise = middle - start;
+        assert!((0.03..=0.04).contains(&rise), "flight rise {rise} m");
+    }
+
+    #[test]
+    fn step_rate_fits_jog_and_run_at_their_speeds() {
+        // 한 주기에 두 걸음이다. 4 m/s는 초당 약 3.1걸음, 8 m/s는 약 3.8걸음이다.
+        for (speed, stride) in [
+            (TEST_WALK_SPEED, HERO_STRIDE_WALK),
+            (TEST_RUN_SPEED, HERO_STRIDE_RUN),
+        ] {
+            let steps = 2. * speed / stride;
+            assert!(
+                (2.8..=4.2).contains(&steps),
+                "{steps} steps/s at {speed} m/s"
+            );
+        }
+    }
+
+    #[test]
+    fn run_kick_back_knee_bends_past_a_right_angle() {
+        let d = HeroDims::default();
+        let mut most = 0_f32;
+        for step in 0..720 {
+            let legs = gait_legs(&gait_at(step as f32 * TAU / 720., 1.), &d);
+            for leg in [legs.left, legs.right] {
+                if !leg.stance {
+                    most = most.max(leg.knee);
                 }
             }
+        }
+        assert!(
+            most > PI / 2.,
+            "swing knee bends only {} degrees",
+            most.to_degrees()
+        );
+    }
+
+    #[test]
+    fn swing_foot_lifts_clear_of_the_ground() {
+        // 흔드는 발의 가운데에서 발바닥이 땅에서 들린 높이를 본다.
+        let d = HeroDims::default();
+        for (run, min) in [(0., 0.10), (1., 0.15)] {
+            let cycle = cycle_for(run);
+            let p = TAU * cycle.duty + 0.5 * (TAU - TAU * cycle.duty);
+            let legs = gait_legs(&gait_at(p, run), &d);
+            assert!(!legs.left.stance);
             assert!(
-                worst < SLIP_LIMIT,
-                "slip {worst} m/s with offset {phase_offset}"
+                legs.left.sole > min,
+                "run {run}: swing foot only {} m up",
+                legs.left.sole
             );
+        }
+    }
+
+    #[test]
+    fn walk_leg_spread_stays_near_the_stance_geometry() {
+        // 디딤 끝에서 다리가 곧게 뻗으면 엉덩이 각은 약 35도다. 앞뒤 합의 하한은 약 70도다.
+        let (forward, backward) = hip_extremes(0., &HeroDims::default());
+        let spread = forward + backward;
+        assert!(
+            spread < 105.,
+            "legs spread {spread} degrees (forward {forward}, backward {backward})"
+        );
+    }
+
+    #[test]
+    fn arms_swing_opposite_their_own_leg() {
+        let d = HeroDims::default();
+        for step in 1..720 {
+            let phase = step as f32 / 720. * TAU;
+            let gait = gait_at(phase, 0.);
+            let legs = gait_legs(&gait, &d);
+            let pose = hero_pose(&gait, &d, 0.);
+            if legs.left.ankle_fwd.abs() > 0.15 {
+                assert!(
+                    pose.upper_arm_l * legs.left.ankle_fwd >= 0.,
+                    "left at {phase}"
+                );
+            }
+            if legs.right.ankle_fwd.abs() > 0.15 {
+                assert!(
+                    pose.upper_arm_r * legs.right.ankle_fwd >= 0.,
+                    "right at {phase}"
+                );
+            }
         }
     }
 
     #[test]
     fn heel_lands_first_then_toe_pushes() {
         let d = HeroDims::default();
-        let early = leg_step(0.02 * PI, HERO_STRIDE_WALK, 1., 0., 1., &d);
-        let late = leg_step(0.98 * PI, HERO_STRIDE_WALK, 1., 0., 1., &d);
+        let span = TAU * DUTY_WALK;
+        let early = gait_legs(&gait_at(0.02 * span, 0.), &d).left;
+        let late = gait_legs(&gait_at(0.98 * span, 0.), &d).left;
         assert!(early.pitch < 0., "heel should be lower at contact");
         assert!(late.pitch > 0., "toe should push at toe-off");
     }
@@ -807,60 +1025,11 @@ mod tests {
     }
 
     #[test]
-    fn swing_foot_lifts_clear_of_the_ground() {
-        let d = HeroDims::default();
-        // 왼발이 흔들 때(위상 1.5 PI) 땅에서 들린 높이. 디딘 발이 땅에 닿아 있으니 차이로 잰다.
-        let legs = gait_legs(&walking(1.5 * PI), &d);
-        let clearance = sole_height(&legs.left, legs.ground_dy, &d);
-        assert!(clearance > 0.10, "swing foot only {clearance} m up");
-    }
-
-    #[test]
-    fn leg_spread_stays_near_human_walk() {
-        // 앞으로 가장 많이 나간 다리 각과 뒤로 가장 많이 간 다리 각의 합 (걷기, 한 바퀴).
-        let d = HeroDims::default();
-        let (mut forward, mut backward) = (0_f32, 0_f32);
-        for step in 0..720 {
-            let legs = gait_legs(&walking(step as f32 * TAU / 720.), &d);
-            for leg in [legs.left, legs.right] {
-                forward = forward.max(-leg.hip);
-                backward = backward.max(leg.hip);
-            }
-        }
-        let spread = forward.to_degrees() + backward.to_degrees();
-        // 보폭 1.1 m에서 약 61.5도다. 이전 보폭 1.35 m의 약 70도보다 줄었고, 65도를 넘으면 다시 벌어진 것이다.
-        assert!(spread < 65., "legs spread {spread} degrees");
-    }
-
-    #[test]
-    fn arms_swing_opposite_their_own_leg() {
-        let d = HeroDims::default();
-        for step in 1..99 {
-            let phase = step as f32 / 100. * TAU;
-            let gait = walking(phase);
-            let legs = gait_legs(&gait, &d);
-            let pose = hero_pose(&gait, &d, 0.);
-            if legs.left.knee.abs() < 1e-3 && legs.left.ankle_fwd.abs() > 0.05 {
-                assert!(pose.upper_arm_l * pose.upper_leg_l <= 0., "left at {phase}");
-            }
-            if legs.right.knee.abs() < 1e-3 && legs.right.ankle_fwd.abs() > 0.05 {
-                assert!(
-                    pose.upper_arm_r * pose.upper_leg_r <= 0.,
-                    "right at {phase}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn running_hands_stay_below_the_chest() {
         // 뛸 때 손은 어깨에서 0.2 m 이상 아래에 머문다. 가슴 위로 올라오지 않는다는 뜻이다.
         let d = HeroDims::default();
-        let mut gait = walking(0.);
-        gait.run_blend = 1.;
         for step in 0..720 {
-            gait.phase = step as f32 * TAU / 720.;
-            let pose = hero_pose(&gait, &d, 0.);
+            let pose = hero_pose(&gait_at(step as f32 * TAU / 720., 1.), &d, 0.);
             for (upper, lower) in [
                 (pose.upper_arm_l, pose.lower_arm_l),
                 (pose.upper_arm_r, pose.lower_arm_r),
@@ -874,10 +1043,8 @@ mod tests {
     #[test]
     fn running_leans_forward_and_bends_elbows_more() {
         let d = HeroDims::default();
-        let walk = hero_pose(&walking(0.), &d, 0.);
-        let mut run_gait = walking(0.);
-        run_gait.run_blend = 1.;
-        let run = hero_pose(&run_gait, &d, 0.);
+        let walk = hero_pose(&gait_at(0., 0.), &d, 0.);
+        let run = hero_pose(&gait_at(0., 1.), &d, 0.);
         assert!((run.spine * Vec3::Y).z > (walk.spine * Vec3::Y).z + 0.1);
         assert!(run.lower_arm_l < walk.lower_arm_l - 0.3);
         assert!(run.lower_arm_r < walk.lower_arm_r - 0.3);
@@ -886,7 +1053,7 @@ mod tests {
     #[test]
     fn pelvis_turns_against_upper_body() {
         let d = HeroDims::default();
-        let pose = hero_pose(&walking(PI / 2.), &d, 0.);
+        let pose = hero_pose(&gait_at(PI / 2., 0.), &d, 0.);
         let pelvis_turn = (pose.pelvis * Vec3::Z).x;
         let spine_turn = (pose.spine * Vec3::Z).x;
         assert!(pelvis_turn.abs() > 0.01);
@@ -899,9 +1066,7 @@ mod tests {
     #[test]
     fn head_cancels_most_of_the_spine_motion() {
         let d = HeroDims::default();
-        let mut gait = walking(PI / 2.);
-        gait.run_blend = 1.;
-        let pose = hero_pose(&gait, &d, 0.);
+        let pose = hero_pose(&gait_at(PI / 2., 1.), &d, 0.);
         let spine_angle = pose.spine.angle_between(Quat::IDENTITY);
         let head_angle = (pose.spine * pose.head).angle_between(Quat::IDENTITY);
         assert!(spine_angle > 0.05);
@@ -914,7 +1079,7 @@ mod tests {
     #[test]
     fn air_pose_tucks_legs_and_raises_arms() {
         let d = HeroDims::default();
-        let mut gait = walking(1.);
+        let mut gait = gait_at(1., 0.);
         gait.air_blend = 1.;
         let pose = hero_pose(&gait, &d, 0.);
         assert!((pose.upper_leg_l - AIR_HIP).abs() < 1e-6);
@@ -1047,6 +1212,17 @@ mod tests {
             .get_mut::<HeroGait>(visual)
             .expect("gait")
             .set_gait(0.5, 1., 0., 0.);
+        world.run_system_once(drive_hero_models).expect("drive");
+        // 관절이 준비된 뒤 잠시는 도형이 남고, 시간이 지나면 숨는다.
+        assert_eq!(shape_visibility(&world, visual), Visibility::Inherited);
+        world
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.5));
+        world.run_system_once(drive_hero_models).expect("drive");
+        assert_eq!(shape_visibility(&world, visual), Visibility::Inherited);
+        world
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.6));
         world.run_system_once(drive_hero_models).expect("drive");
         assert_eq!(shape_visibility(&world, visual), Visibility::Hidden);
         let thigh = world.get::<Transform>(map["upper_leg_L"].entity).unwrap();

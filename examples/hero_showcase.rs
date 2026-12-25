@@ -34,7 +34,7 @@ const OUT_DIR: &str = "target/hero/shots";
 /// Capsule center height. The feet sit 0.9 m below it.
 const HERO_CENTER: Vec3 = Vec3::new(0., 0.9, 0.);
 /// Pause after the model becomes ready, before the first shot.
-const SETTLE_SECS: f32 = 0.5;
+const SETTLE_SECS: f32 = 1.5;
 /// Pause after a pose and camera change, so the next frame shows the new state.
 const SHOT_GAP_SECS: f32 = 0.3;
 /// Pause after the last shot, so its file is written before the app exits.
@@ -261,6 +261,10 @@ fn showcase_system(
         if rigs.iter().any(|rig| rig.is_ready()) {
             run.ready = true;
             run.wait = SETTLE_SECS;
+            // 첫 장면의 카메라를 미리 둬서, 머리의 알파 재질이 준비되는 동안 머리가 화면에 있게 한다.
+            if let Ok(mut tf) = camera.single_mut() {
+                *tf = run.shots[0].camera;
+            }
         } else {
             run.model_wait += dt;
             if run.model_wait > LOAD_TIMEOUT_SECS {
