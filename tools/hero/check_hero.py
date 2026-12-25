@@ -167,16 +167,24 @@ def surface_samples(pos, nrm, tri, h):
 def pokes(p, n, tree):
     """피부 정점마다 법선 앞뒤로 옷 점을 찾는다. 안쪽에만 옷이 있으면 옷 밖으로 나온 것이다.
     돌려주는 값은 (나온 정점 여부, 옷 표면까지의 깊이)이다."""
+    hit_all = np.zeros(len(p), dtype=bool)
+    depth_all = np.zeros(len(p))
+    # 옷 점이 RAY + 2 SAMPLE보다 먼 피부 정점은 법선 위 어디에서도 옷에 맞지 않는다. 그 정점은 건너뛴다.
+    d0, _ = tree.query(p, k=1, workers=-1)
+    near = np.where(d0 <= RAY + 2 * SAMPLE)[0]
+    if len(near) == 0:
+        return hit_all, depth_all
     t = np.arange(-RAY, RAY + SAMPLE / 2, SAMPLE)
-    q = p[:, None, :] + t[None, :, None] * n[:, None, :]
-    dist, _ = tree.query(q.reshape(-1, 3), k=1)
-    hit = (dist <= 1.5 * SAMPLE).reshape(len(p), len(t))        # 점 격자의 최대 빗나감은 간격의 0.71배
+    q = p[near][:, None, :] + t[None, :, None] * n[near][:, None, :]
+    dist, _ = tree.query(q.reshape(-1, 3), k=1, workers=-1)
+    hit = (dist <= 1.5 * SAMPLE).reshape(len(near), len(t))     # 점 격자의 최대 빗나감은 간격의 0.71배
     outside_cloth = hit[:, t >= 0].any(1)
     inner = hit & (t < 0)
     has_inner = inner.any(1)
     depth = np.where(inner, -t, np.inf).min(1)                  # 가장 가까운 안쪽 옷까지 거리
-    depth = np.where(has_inner, depth, 0.0)
-    return (~outside_cloth) & has_inner, depth
+    hit_all[near] = (~outside_cloth) & has_inner
+    depth_all[near] = np.where(has_inner, depth, 0.0)
+    return hit_all, depth_all
 
 
 def open_edges(pos, tri):
@@ -190,7 +198,7 @@ def open_edges(pos, tri):
     return int((cnt == 1).sum())
 
 
-def check_textures(g, res):
+def check_textures(g, chk):
     """재질마다 base, normal, orm 텍스처가 제 역할로 쓰이는지 본다."""
     mats = {m.get("name"): m for m in g.j.get("materials", [])}
     for name in MATERIALS:
@@ -202,14 +210,14 @@ def check_textures(g, res):
         roles = {"base": src(pbr.get("baseColorTexture")), "normal": src(m.get("normalTexture")),
                  "orm_occ": src(m.get("occlusionTexture")), "orm_mr": src(pbr.get("metallicRoughnessTexture"))}
         if None in roles.values():
-            res.append((False, f"텍스처 연결 ({name})", f"빠진 역할 {[k for k, v in roles.items() if v is None]}"))
+            chk(False, f"텍스처 연결 ({name})", f"빠진 역할 {[k for k, v in roles.items() if v is None]}")
             continue
         ok_pack = roles["orm_occ"] == roles["orm_mr"] and len({roles["base"], roles["normal"], roles["orm_occ"]}) == 3
         imgs = {}
         for role in ("base", "normal", "orm_occ"):
             raw = g.image_bytes(roles[role])
             if raw is None:
-                res.append((False, f"텍스처 임베드 ({name} {role})", "외부 파일이나 빈 이미지"))
+                chk(False, f"텍스처 임베드 ({name} {role})", "외부 파일이나 빈 이미지")
                 break
             im = Image.open(io.BytesIO(raw))
             im.load()
@@ -227,18 +235,23 @@ def check_textures(g, res):
         big = max(max(s) for s in sizes.values()) > MAX_TEX
         bad_fmt = [r for r, f in formats.items() if f not in ("PNG", "JPEG")]
         ok = ok_pack and same and not big and alpha_ok and normal_b >= 0.5 and not bad_fmt
-        res.append((ok, f"텍스처 쓰임 ({name})",
-                    f"크기 {sizes['base'][0]}x{sizes['base'][1]} (세 장 같음 {same}), 한도 {MAX_TEX}, "
-                    f"따로 쓰임 {ok_pack}, 알파 최소 {alpha_min} 모드 {mode}, 노멀 B 평균 {normal_b:.2f}, 형식 {formats['base']}"))
+        dims = ", ".join(f"{r} {w}x{h}" for r, (w, h) in sizes.items())
+        chk(ok, f"텍스처 쓰임 ({name})",
+            f"크기 {dims} (세 장 같음 {same}), 한도 {MAX_TEX}, "
+            f"따로 쓰임 {ok_pack}, 알파 최소 {alpha_min} 모드 {mode}, 노멀 B 평균 {normal_b:.2f}, 형식 {formats['base']}")
 
 
-def run(path):
-    """검사를 돌려 (통과 여부, 항목 이름, 자세한 내용) 목록과 자세 결과 목록을 돌려준다."""
+def run(path, emit=None):
+    """검사를 돌려 (통과 여부, 항목 이름, 자세한 내용) 목록과 자세 결과 목록을 돌려준다.
+    emit을 주면 항목과 자세가 끝날 때마다 그 줄을 바로 넘긴다."""
+    t0 = time.time()
     g = Glb(path)
     res = []
 
     def chk(ok, label, detail):
         res.append((bool(ok), label, detail))
+        if emit:
+            emit(f"[{'통과' if ok else '실패'}] {label}: {detail} ({time.time() - t0:.1f} s)")
 
     chk(g.size <= MAX_BYTES, "파일 크기", f"{g.size / 1e6:.2f} MB (한도 {MAX_BYTES / 1e6:.0f} MB)")
     skins = g.j.get("skins", [])
@@ -387,13 +400,16 @@ def run(path):
             poke, depth = 0, 0.0
             if len(out_tri) and skin_m.any():
                 sp, _ = surface_samples(p2, n2, out_tri, SAMPLE)
-                hit, depth_in = pokes(p2[skin_m], n2[skin_m], cKDTree(sp))
+                hit, depth_in = pokes(p2[skin_m], n2[skin_m], cKDTree(sp, balanced_tree=False, compact_nodes=False))
                 poke = int(hit.sum())
                 depth = float(depth_in[hit].max()) if poke else 0.0
             posed = np.linalg.norm(p2[edges[:, 0]] - p2[edges[:, 1]], axis=1)
             stretch = int(((rest > 1e-6) & (posed >= STRETCH * rest)).sum())
             poses.append({"자세": pname, "옷 밖 피부 정점": poke, "최대 깊이 m": round(depth, 4), "늘어난 모서리": stretch})
-    check_textures(g, res)
+            if emit:
+                emit(f"[자세] {pname}: 옷 밖 피부 정점 {poke}개, 최대 깊이 {round(depth, 4)} m, "
+                     f"늘어난 모서리 {stretch}개 ({time.time() - t0:.1f} s)")
+    check_textures(g, chk)
     return res, poses
 
 
@@ -403,13 +419,9 @@ def main(argv):
         return 2
     sys.stdout.reconfigure(encoding="utf-8")
     t0 = time.time()
-    res, poses = run(argv[1])
-    for ok, label, detail in res:
-        print(f"[{'통과' if ok else '실패'}] {label}: {detail}")
-    for p in poses:
-        print(f"[자세] {p['자세']}: 옷 밖 피부 정점 {p['옷 밖 피부 정점']}개, 최대 깊이 {p['최대 깊이 m']} m, 늘어난 모서리 {p['늘어난 모서리']}개")
+    res, _ = run(argv[1], emit=lambda line: print(line, flush=True))
     fails = [label for ok, label, _ in res if not ok]
-    print(f"결과: 실패 {len(fails)}개 / 검사 {len(res)}개, 걸린 시간 {time.time() - t0:.1f} s")
+    print(f"결과: 실패 {len(fails)}개 / 검사 {len(res)}개, 걸린 시간 {time.time() - t0:.1f} s", flush=True)
     return 1 if fails else 0
 
 
