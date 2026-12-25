@@ -11,14 +11,20 @@ ISCC="$(cygpath -u "${LOCALAPPDATA:?LOCALAPPDATA is not set}")/Programs/Inno Set
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -n 1)"
 
+# 주캐릭터 모델은 설치 파일에 꼭 들어가므로 빌드를 시작하기 전에 있는지 확인한다.
+HERO_GLB="$REPO/assets/hero/hero.glb"
+[ -f "$HERO_GLB" ] || { echo "주캐릭터 모델이 없다 ($HERO_GLB). H3 산출물을 이 경로에 두고 다시 실행하라." >&2; exit 1; }
+
 # Assets the game loads at runtime (car, track, src/font.rs, world/src/npc_models.rs).
 # npc/*.glb is copied as a whole: 16 person models and 12 car models, all in use.
+# hero/hero.glb is the main character (tools/hero, checked by tools/hero/check_hero.py).
 # Not shipped: assets/assets (self link), npc/README.md, car-race.glb, wheelRacing.glb,
 # track-polyline.obj, track-positions.ron (track-convert only), joystick/ (feature off).
 ASSETS=(
   race_car.glb
   race_wheel.glb
   overheadLights.glb
+  hero/hero.glb
   ground_material_ext.wesl
   asphalt_material_ext.wesl
   fonts/FiraMono-Medium.ttf
@@ -54,7 +60,7 @@ MSYS_NO_PATHCONV=1 cargo build --release -p bevy_garage_app \
 
 echo "== 2/5 파일 모으기: $STAGE"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/assets/npc" "$STAGE/assets/fonts"
+mkdir -p "$STAGE/assets/npc" "$STAGE/assets/fonts" "$STAGE/assets/hero"
 cp "$REPO/target/release/BevyGarage.exe" "$STAGE/"
 for file in "${ASSETS[@]}"; do
   cp "assets/$file" "$STAGE/assets/$file"
