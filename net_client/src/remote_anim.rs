@@ -1144,11 +1144,17 @@ mod tests {
         );
         assert!(gait.blend > 0.99, "blend {}", gait.blend);
         assert_eq!(gait.dir, 1.0);
-        let pose = hero_pose(&gait, &HeroDims::default(), 0.0);
-        assert!(
-            pose.upper_leg_l.abs() > 0.05,
-            "real model legs stayed still"
-        );
+        // 한 순간의 위상에서는 다리가 거의 곧을 수 있으므로 한 주기를 나눠 본다.
+        let swing = (0..8)
+            .map(|i| {
+                let mut cycle_gait = gait;
+                cycle_gait.phase = i as f32 * TAU / 8.;
+                hero_pose(&cycle_gait, &HeroDims::default(), 0.0)
+                    .upper_leg_l
+                    .abs()
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(swing > 0.3, "real model legs stayed still, swing {swing}");
 
         // Walking backward flips the direction the feet are planted for.
         for _ in 0..30 {
