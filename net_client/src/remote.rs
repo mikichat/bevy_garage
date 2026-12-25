@@ -257,8 +257,8 @@ fn attach_remote_visual(
             if let (Some(mesh_assets), Some(material_assets)) =
                 (meshes.as_deref_mut(), materials.as_deref_mut())
             {
-                // The gait system only animates Player-marked characters, so the
-                // remote figure stays in the rest pose.
+                // The remote walk state (`RemoteFootAnim`) drives both the primitive limbs
+                // and the real model (`HeroGait`) on this visual.
                 let visual = spawn_foot_character_visual(
                     commands,
                     mesh_assets,
