@@ -1,9 +1,9 @@
 // 주캐릭터 GLB를 게임과 같은 조명에서 정면·옆·뒤·얼굴·손·걷기·뛰기·점프 장면으로 찍어 PNG로 저장하는 예제
 //! Hero showcase: shoots the real on-foot character and saves the frames under `target/hero/shots/`.
 //!
-//! The run goes through the same `HeroPlugin` and lighting as the game. It takes 15 shots: full body from
-//! the front, three-quarter, side, and back; a face and a hand close-up; four walk steps; four run steps;
-//! and the jump pose. It exits by itself and fits well under a minute at 60 fps.
+//! The run goes through the same `HeroPlugin`, camera, and lighting as the game. It takes 16 shots: full body
+//! from the front, three-quarter, side, back, and the game's on-foot back view; a face and a hand close-up;
+//! four walk steps; four run steps; and the jump pose. It exits by itself and fits well under a minute at 60 fps.
 //!
 //!     cargo run --example hero_showcase
 //!     cargo run --example hero_showcase -- C:/path/to/hero.glb
@@ -13,18 +13,21 @@
 
 use bevy::{
     asset::AssetPlugin,
-    core_pipeline::tonemapping::Tonemapping,
     prelude::*,
     render::view::screenshot::{save_to_disk, Screenshot},
     window::{PresentMode, Window, WindowPlugin, WindowResolution},
 };
 use bevy_garage::fps_limit::{FpsLimitPlugin, TEST_FPS};
+use bevy_garage_camera::camera_start_system;
 use bevy_garage_light::light_start_system;
 use bevy_garage_world::{
     hero::{HeroAssets, HeroGait, HeroPlugin, HeroRig, HERO_SCENE},
     spawn_foot_character_visual,
 };
-use std::{f32::consts::FRAC_PI_2, path::Path};
+use std::{
+    f32::consts::{FRAC_PI_2, FRAC_PI_4},
+    path::Path,
+};
 
 /// Folder the PNG files go to. Created at start.
 const OUT_DIR: &str = "target/hero/shots";
@@ -38,6 +41,16 @@ const SHOT_GAP_SECS: f32 = 0.3;
 const FINAL_GAP_SECS: f32 = 1.0;
 /// Longest wait for the model before the run gives up with exit status 1.
 const LOAD_TIMEOUT_SECS: f32 = 30.;
+/// Vertical field of view of the game camera (its default).
+const CAMERA_FOV: f32 = FRAC_PI_4;
+/// Model height (m): the top of the GLB mesh.
+const HERO_HEIGHT: f32 = 1.78;
+/// Share of the frame height that the full body fills.
+const FULL_BODY_SHARE: f32 = 0.8;
+/// Frame height (m) that makes the full body fill `FULL_BODY_SHARE`.
+const FULL_BODY_VISIBLE: f32 = HERO_HEIGHT / FULL_BODY_SHARE;
+/// Scale of the game's on-foot chase camera offsets (`FOOT_CAMERA_SCALE` in src/lib.rs).
+const FOOT_CAMERA_SCALE: f32 = 0.45;
 
 /// One frame: a camera and the gait values that hold the pose still.
 struct Shot {
@@ -53,14 +66,31 @@ fn look(eye: Vec3, target: Vec3) -> Transform {
     Transform::from_translation(eye).looking_at(target, Vec3::Y)
 }
 
-/// The 15 shots in order. Walk and run steps are a quarter cycle apart.
+/// Camera that looks at `center` from the `dir` side, with `visible` meters of height in the frame.
+fn frame(center: Vec3, dir: Vec3, visible: f32) -> Transform {
+    let distance = visible / (2. * (CAMERA_FOV / 2.).tan());
+    look(center + dir.normalize() * distance, center)
+}
+
+/// The 16 shots in order. Walk and run steps are a quarter cycle apart.
 fn shots() -> Vec<Shot> {
-    let front = look(Vec3::new(0., 0.95, 3.0), Vec3::new(0., 0.9, 0.));
-    let three_quarter = look(Vec3::new(2.1, 1.0, 2.5), Vec3::new(0., 0.9, 0.));
-    let side = look(Vec3::new(3.0, 0.95, 0.), Vec3::new(0., 0.9, 0.));
-    let back = look(Vec3::new(0., 0.95, -3.0), Vec3::new(0., 0.9, 0.));
-    let face = look(Vec3::new(0., 1.6, 1.1), Vec3::new(0., 1.6, 0.));
-    let hand = look(Vec3::new(1.0, 0.85, 0.8), Vec3::new(0.35, 0.8, 0.));
+    let front = frame(HERO_CENTER, Vec3::Z, FULL_BODY_VISIBLE);
+    let three_quarter = frame(HERO_CENTER, Vec3::new(1., 0., 1.), FULL_BODY_VISIBLE);
+    let side = frame(HERO_CENTER, Vec3::X, FULL_BODY_VISIBLE);
+    let back = frame(HERO_CENTER, Vec3::NEG_Z, FULL_BODY_VISIBLE);
+    // The game's on-foot chase camera: behind the character, looking ahead and down.
+    let back_game = look(
+        HERO_CENTER + Vec3::new(0., 7., -11.) * FOOT_CAMERA_SCALE,
+        HERO_CENTER + Vec3::new(0., -0.5, 10.) * FOOT_CAMERA_SCALE,
+    );
+    // Head from the top (1.78 m) to the neck (1.51 m) fills the frame.
+    let face = frame(Vec3::new(0., 1.645, -0.04), Vec3::Z, 0.30);
+    // One hand, hanging at the side, fills the frame.
+    let hand = frame(
+        Vec3::new(0.24, 0.81, -0.05),
+        Vec3::new(0.62, 0.16, 0.77),
+        0.25,
+    );
     let still = |name: &str, camera| Shot {
         name: name.to_string(),
         camera,
@@ -74,6 +104,7 @@ fn shots() -> Vec<Shot> {
         still("three_quarter", three_quarter),
         still("side", side),
         still("back", back),
+        still("back_game", back_game),
         still("face_close", face),
         still("hand_close", hand),
     ];
@@ -99,7 +130,7 @@ fn shots() -> Vec<Shot> {
     }
     out.push(Shot {
         name: "jump".to_string(),
-        camera: look(Vec3::new(2.6, 1.3, 1.2), Vec3::new(0., 1.0, 0.)),
+        camera: three_quarter,
         phase: 0.,
         blend: 0.,
         run_blend: 0.,
@@ -178,7 +209,10 @@ fn main() -> AppExit {
         })
         .insert_resource(ScenePath(scene))
         .add_systems(PreStartup, insert_hero_assets)
-        .add_systems(Startup, (light_start_system, setup_scene))
+        .add_systems(
+            Startup,
+            (light_start_system, camera_start_system, setup_scene),
+        )
         .add_systems(Update, showcase_system)
         .run()
 }
@@ -188,34 +222,21 @@ fn insert_hero_assets(mut commands: Commands, server: Res<AssetServer>, path: Re
     commands.insert_resource(HeroAssets::from_path(&server, &path.0));
 }
 
-/// Game-like floor, sky, camera, and the on-foot character. Lights come from `light_start_system`.
+/// Floor in the game's ground color, and the on-foot character. Sky, camera, and lights come from the game's start systems.
 fn setup_scene(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    commands.insert_resource(ClearColor(Color::srgb(0.53, 0.81, 0.92)));
     commands.spawn((
         Name::new("hero-showcase-floor"),
         Mesh3d(meshes.add(Cuboid::new(40., 0.2, 40.))),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Srgba::hex("6d747c").unwrap().into(),
-            perceptual_roughness: 0.93,
+            base_color: Srgba::hex("61784f").unwrap().into(),
+            perceptual_roughness: 0.95,
             ..default()
         })),
         Transform::from_xyz(0., -0.1, 0.),
-    ));
-    commands.spawn((
-        Name::new("hero-camera"),
-        Camera3d::default(),
-        Projection::Perspective(PerspectiveProjection {
-            fov: 0.8,
-            near: 0.01,
-            far: 500.,
-            ..default()
-        }),
-        Tonemapping::TonyMcMapface,
-        Transform::from_xyz(0., 1.5, 10.).looking_at(Vec3::new(0., 1., 0.), Vec3::Y),
     ));
     spawn_foot_character_visual(
         &mut commands,
@@ -295,11 +316,11 @@ mod tests {
     #[test]
     fn shot_names_are_unique_and_the_run_fits_a_minute() {
         let list = shots();
-        assert_eq!(list.len(), 15);
+        assert_eq!(list.len(), 16);
         let mut names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
         let shot_time = (list.len() - 1) as f32 * SHOT_GAP_SECS;
         let total = SETTLE_SECS + shot_time + FINAL_GAP_SECS;
         assert!(total < 60., "run takes {total} s");
