@@ -24,3 +24,5 @@ screenshot.png
 /world_check_boundary_*.png
 /vehicle_showcase_*.png
 /chase_cam_shot*.png
+
+__pycache__
