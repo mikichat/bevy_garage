@@ -460,8 +460,8 @@ def shade(P, Nn, photos, L, W, H, cap=False):
     if not cap:
         rfade = np.clip((-z - (L / 2 - 0.7)) / 0.5, 0, 1)
         wr = wr * (1 - rfade)
-    wf = np.where(side_only, wf + ws * fade, wf)
-    ws = np.where(side_only, ws * (1 - fade), ws)
+    wf = wf + ws * fade
+    ws = ws * (1 - fade)
 
     rgb_f, msk_f = photos["front"][0], photos["front"][1]
     rows_f, cols_f = photo_px("front", P, photos, W, H)
