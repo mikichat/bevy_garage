@@ -213,8 +213,8 @@ def build() -> list:
     nout8 = np.clip(np.round(nout), 0, 255).astype(np.uint8)
 
     C.save_jpg(C.TEX / "skin_base.jpg", base8, quality=90, subsampling=2)
-    C.save_jpg(C.TEX / "skin_normal.jpg", nout8, quality=82, subsampling=0)
-    C.save_jpg(C.TEX / "skin_orm.jpg", orm8, quality=88, subsampling=2)
+    C.save_jpg(C.TEX / "skin_normal.jpg", nout8, quality=80, subsampling=0)
+    C.save_jpg(C.TEX / "skin_orm.jpg", orm8, quality=90, subsampling=0)
 
     # ---- 8) 비교 그림 ----
     orig8 = np.round(diff * 255.0).astype(np.uint8)

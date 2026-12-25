@@ -292,8 +292,8 @@ def build() -> list:
     nout8 = np.clip(np.round(nout), 0, 255).astype(np.uint8)
 
     C.save_jpg(C.TEX / "outfit_base.jpg", base8, quality=90, subsampling=2)
-    C.save_jpg(C.TEX / "outfit_normal.jpg", nout8, quality=92, subsampling=0)
-    C.save_jpg(C.TEX / "outfit_orm.jpg", orm8, quality=88, subsampling=2)
+    C.save_jpg(C.TEX / "outfit_normal.jpg", nout8, quality=88, subsampling=0)
+    C.save_jpg(C.TEX / "outfit_orm.jpg", orm8, quality=90, subsampling=0)
 
     # masks: combined picture plus a write_preview page
     mcol = np.zeros((H, W, 3), dtype=np.uint8)

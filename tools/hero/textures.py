@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tex_common as C  # noqa: E402
 
 
-BUILD_ORDER = ["outfit", "skin", "hair", "shoes", "eyes", "eyelashes", "eyebrows", "teeth"]
+BUILD_ORDER = ["outfit", "skin", "hair", "shoes", "face"]
 
 
 def _orm_report() -> dict:

@@ -105,7 +105,7 @@ def build() -> list:
 
     C.save_jpg(C.TEX / "shoes_base.jpg", base8, quality=90, subsampling=2)
     C.save_jpg(C.TEX / "shoes_normal.jpg", nout8, quality=90, subsampling=0)
-    C.save_jpg(C.TEX / "shoes_orm.jpg", orm8, quality=88, subsampling=2)
+    C.save_jpg(C.TEX / "shoes_orm.jpg", orm8, quality=90, subsampling=0)
 
     # 비교 그림
     o8 = np.round(d * 255.0).astype(np.uint8)

@@ -65,7 +65,7 @@ def _one(prefix: str, diff_path, norm_path) -> None:
         C.TEX / f"{prefix}_base.png", "PNG", optimize=True
     )
     C.save_jpg(C.TEX / f"{prefix}_normal.jpg", nout8, quality=92, subsampling=0)
-    C.save_jpg(C.TEX / f"{prefix}_orm.jpg", orm8, quality=90, subsampling=2)
+    C.save_jpg(C.TEX / f"{prefix}_orm.jpg", orm8, quality=90, subsampling=0)
 
     # 비교 그림: 전체 두 장 + 100% 조각 두 개 + 보조 채널
     o_rgba = np.round(rgba * 255.0).astype(np.uint8)
