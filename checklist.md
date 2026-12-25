@@ -233,4 +233,4 @@
 - [x] H2 피부·가죽·청바지·머리·눈 텍스처: `tools/hero/textures.py` (Codex, people-detail)
 - [x] H3 게임에 붙이기, 걷기·뛰기·점프 자세, 원격 플레이어, 촬영 예제 (Codex, mp-server)
 - [x] H4 모델 검사 도구, 설치 파일과 출처 표기 (Haiku, mp-client)
-- [ ] 병합, 가까이서 화면 확인, 60fps 성능 확인, 전체 시험
+- [x] 병합, 가까이서 화면 확인, 60fps 성능 확인, 전체 시험
