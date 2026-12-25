@@ -70,15 +70,14 @@ ARM_OUT_DEG = 7.0         # bind 자세에서 위팔을 몸 바깥으로 벌린 
 ANKLE_X_DM = 1.0          # 두 발목 중심 사이 거리의 절반 (dm). 발 중심 간격 약 0.2 m
 FINGER_CURL_DEG = 25.0    # 손가락 굽힘 (마디 배율 1, 1.6, 1.2)
 CLEAR_TOL_DM = 0.02       # 옷이 몸을 뚫었다고 볼 깊이 (dm, 0.2 mm)
-CLEAR_MARGIN_DM = 0.03    # 뚫림 보정 뒤 남기는 여유 (dm, 0.3 mm)
-CLEAR_CAP_DM = 0.15       # 뚫림 보정으로 한 정점이 옮겨질 수 있는 최대 거리 (dm, 1.5 cm)
-FIX_PASSES = 20           # 뚫림 보정 반복 횟수 (자세 4개를 번갈아 확인)
 TEX_SIZE = 1024           # 기본 텍스처 한 변 (재질 안의 base·normal·orm 은 같은 크기, GLB 12 MB 상한)
 TEX_SIZES = {"skin": 2048, "outfit": 2048}  # 피부·옷은 2048 (검사 규칙상 세 장 모두 같은 크기)
 NORMAL_STRENGTH = 0.5     # 법선 맵의 XY 세기 배율 (1 = 원본)
-SLEEVE_EASE_DM = 0.22     # 팔 옆 소매의 몸 법선 방향 여유 (dm, 2.2 cm)
-ARMPIT_LATERAL_DM = 0.2   # 겨드랑이 띠의 옷을 옆으로 넓히는 양 (dm, 2 cm)
-SPIKE_DMAX_DM = 0.25      # 어깨 띠에서 옷이 몸 표면에서 떨어질 최대 거리 (dm), 넘으면 눌러 내린다
+SHOULDER_DOUT_DM = 0.12        # 어깨 띠에서 몸 표면보다 이만큼 이상 솟은 옷 면을 조각 후보로 본다 (dm)
+SHOULDER_PIECE_MAX_FACES = 40  # 후보 조각 중 면이 이 수 이하인 것(견장 끈·플랩·단추·소매 옆 돌출)을 뺀다
+WRIST_KEEP_DM = 0.3           # 소매 끝 안쪽으로 남기는 손목 피부 (dm, 3 cm)
+NECK_BAND = (1.2, 6.2, 7.6)   # 목 띠 (|x| 한계, y 아래, y 위): 옷이 덮어도 피부를 남긴다
+STRIP_NEAR_DM = 0.3          # 뚫림 검사는 남은 피부 띠에서 이 거리 안의 옷 정점만 센다 (dm, 3 cm)
 SHOULDER_SMOOTH = 12      # 어깨 띠 가중치를 이웃과 섞는 횟수
 BROW_RAISE_DM = 0.2       # 눈 중심에서 눈썹 무게중심까지 높이 (dm, 약 2 cm)
 BROW_OFFSET_DM = 0.012    # 눈썹을 피부 법선 방향으로 띄우는 양 (dm, 약 1.2 mm)
@@ -204,15 +203,17 @@ def penetration_map(kinds, parts, base_V, W16_base, BF, J16):
         S, Sn = body_samples(body, BF)
         for p in parts:
             cp = RG.lbs_pose(p["pos"], p["W"], L, J16)
-            d, _ = penetration(cp, S, Sn)
-            worst[p["name"]] = np.minimum(worst[p["name"]], d)
-            counts[kind][p["name"]] = (int((d < -CLEAR_TOL_DM).sum()), round(float(d.min()), 4))
+            d, k = penetration(cp, S, Sn)
+            near = np.linalg.norm(cp - S[k], axis=1) < STRIP_NEAR_DM
+            worst[p["name"]] = np.minimum(worst[p["name"]], np.where(near, d, 0.0))
+            bad = (d < -CLEAR_TOL_DM) & near
+            counts[kind][p["name"]] = (int(bad.sum()), round(float(d[near].min()) if near.any() else 0.0, 4))
     return worst, counts
 
 
 def final_clearance(final, res):
     """세분·상위 4 가중치까지 끝난 GLB 기준 옷 뚫림 (dm, 자세별 뚫린 정점 수와 최소 깊이)."""
-    base_V, W16_base, BF, J16 = res["Vbind_all"], res["W16_base"], res["BF"], res["J16"]
+    base_V, W16_base, BF, J16 = res["Vcut"], res["Wcut"], res["Fcut"], res["J16"]
     out = {}
     for kind in MOTION_POSES:
         L = RG.motion_locals16(kind)
@@ -222,39 +223,10 @@ def final_clearance(final, res):
         for mat in ("outfit", "shoes", "hair"):
             m = final[mat]
             cp = RG.lbs_pose(m["pos"], dense_from_top4(m["joints"], m["weights"], 16), L, J16)
-            d, _ = penetration(cp, S, Sn)
-            out[kind][mat] = (int((d < -CLEAR_TOL_DM).sum()), round(float(d.min()), 4))
+            d, k = penetration(cp, S, Sn)
+            near = np.linalg.norm(cp - S[k], axis=1) < STRIP_NEAR_DM
+            out[kind][mat] = (int(((d < -CLEAR_TOL_DM) & near).sum()), round(float(d[near].min()) if near.any() else 0.0, 4))
     return out
-
-
-def fix_clearance(parts, base_V, W16_base, BF, J16):
-    """옷이 몸을 뚫으면 bind 자세에서 몸 표면 샘플 법선 방향으로 밀어낸다 (최대 FIX_PASSES 회).
-
-    정점마다 누적 이동량을 CLEAR_CAP_DM 으로 제한해 돌기가 커지지 않게 한다.
-    돌려주는 값은 보정 전 자세별 뚫린 정점 수와 최소 깊이.
-    """
-    S0, Sn0 = body_samples(base_V, BF)
-    pos0 = {p["name"]: p["pos"].copy() for p in parts}
-    disp = {p["name"]: np.zeros_like(p["pos"]) for p in parts}
-    _, before = penetration_map(MOTION_POSES, parts, base_V, W16_base, BF, J16)
-    for _ in range(FIX_PASSES):
-        worst, counts = penetration_map(MOTION_POSES, parts, base_V, W16_base, BF, J16)
-        if sum(v[0] for k in counts.values() for v in k.values()) == 0:
-            break
-        for p in parts:
-            name = p["name"]
-            w = worst[name]
-            bad = w < -CLEAR_TOL_DM
-            if not bad.any():
-                continue
-            _, k = penetration(p["pos"], S0, Sn0)
-            push = np.where(bad, -w + CLEAR_MARGIN_DM, 0.0)
-            d = disp[name] + Sn0[k] * push[:, None]
-            n = np.linalg.norm(d, axis=1, keepdims=True)
-            d = d * np.minimum(1.0, CLEAR_CAP_DM / np.maximum(n, 1e-12))
-            disp[name] = d
-            p["pos"] = pos0[name] + d
-    return before
 
 
 def clothes_definitions(hair):
@@ -290,6 +262,69 @@ def smooth_band_weights(W16, V, BF, band, iters=SHOULDER_SMOOTH):
         avg = (A @ W) / deg[:, None]
         W[band] = 0.5 * W[band] + 0.5 * avg[band]
     return W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
+
+
+def keep_faces(pos, UV, F, FT, W, keep):
+    """keep 인 면만 남기고, 더 쓰이지 않는 정점과 UV 를 뺀다. 면 색인은 새 번호로 다시 매긴다."""
+    uv_ids, FT2 = np.unique(FT[keep], return_inverse=True)
+    v_ids, F2 = np.unique(F[keep], return_inverse=True)
+    return pos[v_ids], UV[uv_ids], F2.reshape(-1, 3), FT2.reshape(-1, 3), W[v_ids]
+
+
+def shoulder_small_pieces(rest, F, S, Sn):
+    """어깨 띠(|x|>1.0, y>5.8)에서 몸 표면보다 SHOULDER_DOUT_DM 넘게 솟은 면을 잇고, 면 수가 SHOULDER_PIECE_MAX_FACES 이하인 조각을 고른다.
+    돌려주는 값은 (버릴 면 마스크, 조각 목록 [(면 수, 무게중심 [x, y, z])])."""
+    _, k = penetration(rest, S, Sn)
+    dout = np.sum((rest - S[k]) * Sn[k], axis=1)
+    band = (np.abs(rest[:, 0]) > 1.0) & (rest[:, 1] > 5.8)
+    sel = np.all(band[F], axis=1) & (np.max(dout[F], axis=1) > SHOULDER_DOUT_DM)
+    ids = np.nonzero(sel)[0]
+    par = {}
+
+    def root(a):
+        while par.setdefault(a, a) != a:
+            a = par[a]
+        return a
+
+    for fi in ids:
+        a, b, c = F[fi]
+        for u, v in ((a, b), (b, c)):
+            ru, rv = root(u), root(v)
+            if ru != rv:
+                par[ru] = rv
+    pieces = {}
+    for fi in ids:
+        pieces.setdefault(root(F[fi][0]), []).append(fi)
+    drop = np.zeros(len(F), dtype=bool)
+    info = []
+    for fs in pieces.values():
+        if len(fs) <= SHOULDER_PIECE_MAX_FACES:
+            drop[fs] = True
+            info.append((len(fs), np.round(rest[np.unique(F[fs])].mean(axis=0), 2).tolist()))
+    return drop, info
+
+
+def push_strip_skin(Vb, Fs, clothes_pos, margin=0.01, cap=0.15, passes=5):
+    """남은 피부 띠(목·손목) 면 Fs 가 옷 점을 파고들면 옷은 그대로 두고, 뚫린 샘플의 면 꼭짓점을 몸 안쪽(-법선)으로 민다.
+    뚫림 검사와 같은 샘플(penetration·body_samples)을 쓴다. 최대 passes 회, 정점당 누적 이동은 cap 이내."""
+    V2 = Vb.copy()
+    tot = np.zeros(len(Vb))
+    nF = len(Fs)
+    for _ in range(passes):
+        S, Sn = body_samples(V2, Fs)
+        d, k = penetration(clothes_pos, S, Sn)
+        near = np.linalg.norm(clothes_pos - S[k], axis=1) < STRIP_NEAR_DM
+        bad = near & (d < -CLEAR_TOL_DM)
+        if not bad.any():
+            break
+        f = k[bad] % nF
+        push = np.zeros(len(Vb))
+        np.maximum.at(push, Fs[f].ravel(), np.repeat(-d[bad] + margin, 3))
+        N = G.smooth_normals(V2, Fs)
+        step = np.minimum(push, cap - tot)
+        V2 -= N * step[:, None]
+        tot += step
+    return V2
 
 
 def covered_body(Vb_all, nrm_b, outfit_pos, cand):
@@ -329,8 +364,9 @@ def build_model(hair):
     W16_base = top4_dense(smooth_band_weights(W16_raw, Vbind_all, BF, band_w))
     occ = occluded_faces(Vbind_all, BF)
     BFr = BF[~occ]
-    S0, Sn0 = body_samples(Vbind_all, BFr)
 
+    S_rest, Sn_rest = body_samples(V, BF)
+    removed = []
     clo = []
     for d in clothes_definitions(hair):
         mh = G.parse_mhclo(d["mh"])
@@ -344,32 +380,39 @@ def build_model(hair):
             uv[:, 0] *= 0.5                      # 속눈썹은 아틀라스 왼쪽 절반
         elif d["name"] == "eyebrow":
             uv[:, 0] = 0.5 + 0.5 * uv[:, 0]      # 눈썹은 아틀라스 오른쪽 절반
+        F_o, FT_o = o.fv, o.ft
         if d["name"] == "outfit":
-            # 어깨·위팔 띠의 솟은 조각(견장 끈 등)은 몸 표면에서 SPIKE_DMAX_DM 을 넘지 못하게 눌러 내린다
-            _, k = penetration(bind, S0, Sn0)
-            dout = np.sum((bind - S0[k]) * Sn0[k], axis=1)
-            band = (np.abs(bind[:, 0]) > 1.2) & (bind[:, 1] > 4.5) & (bind[:, 1] < 7.0)
-            over = band & (dout > SPIKE_DMAX_DM)
-            bind[over] -= Sn0[k][over] * (dout[over] - SPIKE_DMAX_DM)[:, None]
-            # 팔을 몸 옆으로 내리면 소매가 옆구리를 파고든다. 팔·어깨 띠 옷에 몸 법선 방향 여유를 준다
-            _, k2 = penetration(bind, S0, Sn0)
-            wx = np.clip((np.abs(bind[:, 0]) - 1.4) / 0.3, 0.0, 1.0)
-            wy = ((bind[:, 1] > 1.5) & (bind[:, 1] < 6.4)).astype(np.float64)
-            bind += Sn0[k2] * (SLEEVE_EASE_DM * wx * wy)[:, None]
-            # 겨드랑이 틈: 팔이 몸에 가까워 생기는 좁은 틈을 옆으로 넓힌다 (몸 쪽 면이 아니라 바깥 방향)
-            ax = np.abs(bind[:, 0])
-            arm_pit = (ax > 1.6) & (ax < 2.4) & (bind[:, 1] > 3.8) & (bind[:, 1] < 5.8)
-            bind[arm_pit, 0] += np.sign(bind[arm_pit, 0]) * ARMPIT_LATERAL_DM
-        clo.append(dict(d, pos=bind, UV=uv, F=o.fv, FT=o.ft, W=Wc, delete=mh.delete_verts))
+            # 어깨 위의 작은 조각(견장 끈·플랩·단추·소매 옆 돌출)은 면째 뺀다. 번호 대신 면 수와 무게중심을 기록한다
+            drop, pieces = shoulder_small_pieces(rest, o.fv, S_rest, Sn_rest)
+            removed += pieces
+            bind, uv, F_o, FT_o, Wc = keep_faces(bind, uv, o.fv, o.ft, Wc, ~drop)
+        clo.append(dict(d, pos=bind, UV=uv, F=F_o, FT=FT_o, W=Wc, delete=mh.delete_verts))
 
-    # 소매 안 피부: 옷이 덮은 몸 정점은 지운다 (손목 쪽 피부가 소매 끝으로 나오지 않게)
+    # 몸 피부: 옷(겉옷·신발)이 덮은 정점은 전부 지운다. 남기는 곳은 목 띠와 소매 끝 안쪽 WRIST_KEEP_DM 이내 손목 피부다
     outfit_pos = next(c["pos"] for c in clo if c["name"] == "outfit")
+    shoes_pos = next(c["pos"] for c in clo if c["name"] == "shoes")
     nrm_b = G.smooth_normals(Vbind_all, BF)
-    cand = (np.abs(Vbind_all[:, 0]) > 1.6) & (Vbind_all[:, 1] > 2.0) & (Vbind_all[:, 1] < 6.6)
-    cov = covered_body(Vbind_all, nrm_b, outfit_pos, cand)
+    cov = covered_body(Vbind_all, nrm_b, np.vstack([outfit_pos, shoes_pos]), np.ones(len(Vbind_all), dtype=bool))
+    xa, ya = np.abs(Vbind_all[:, 0]), Vbind_all[:, 1]
+    cuff = {}
+    for s_ in (1.0, -1.0):
+        sl = (np.sign(outfit_pos[:, 0]) == s_) & (np.abs(outfit_pos[:, 0]) > 2.4) & (outfit_pos[:, 1] < 3.0)
+        cuff[s_] = outfit_pos[sl, 1].min()
+    cuff_v = np.where(Vbind_all[:, 0] > 0, cuff[1.0], cuff[-1.0])
+    wrist = (xa > 2.0) & (ya > cuff_v - 0.5) & (ya <= cuff_v + WRIST_KEEP_DM)
+    neck = (xa < NECK_BAND[0]) & (ya > NECK_BAND[1]) & (ya < NECK_BAND[2])
+    del_cov = cov & ~wrist & ~neck
     del_all = np.unique(np.concatenate([c["delete"] for c in clo if c["name"] in ("outfit", "shoes")]
-                                       + [np.nonzero(cov)[0]]))
+                                       + [np.nonzero(del_cov)[0]]))
     Vb, UVb, Fb, FTb, used = G.cut_body(Vbind_all, base.vt, BF, BFT, del_all)
+    # 남은 피부 기준 뚫림 검사용 참조: 삭제된 면과 가려진 면을 뺀 몸 면을 새 번호로 바꾼다
+    remap = np.full(len(Vbind_all), -1, dtype=np.int64)
+    remap[np.nonzero(used)[0]] = np.arange(int(used.sum()))
+    keep_ref = ~np.isin(BFr, del_all).any(axis=1)
+    Fref = remap[BFr[keep_ref]]
+    strip = (neck | wrist)[used]
+    Fstrip = Fref[np.all(strip[Fref], axis=1)]
+    Vb = push_strip_skin(Vb, Fstrip, outfit_pos)
     body = dict(name="skin", mat="skin", sub=True, pos=Vb, UV=UVb, F=Fb, FT=FTb, W=W16_base[used])
 
     # 세분(머리·손·옷) 또는 glTF 정점 형식 변환. 뚫림 보정은 세분된 최종 표면에서 한다.
@@ -388,12 +431,11 @@ def build_model(hair):
         if p["name"] == "eyebrow":
             p["pos"], p["UV"] = place_brows(p["pos"], p["UV"], skin_p, eyes_p)
     fit_parts = [p for p in parts if p["name"] in ("outfit", "shoes", "hair")]
-    clip_before = fix_clearance(fit_parts, Vbind_all, W16_base, BFr, J16)
-    _, clip_after = penetration_map(MOTION_POSES, fit_parts, Vbind_all, W16_base, BFr, J16)
+    _, clip = penetration_map(MOTION_POSES, fit_parts, Vb, W16_base[used], Fstrip, J16)
     return dict(V=V, macro=macro, srig=srig, J16=J16, parts=parts, fit_parts=fit_parts,
-                clip_before=clip_before, clip_after=clip_after, unmapped=unmapped,
-                W16_base=W16_base, BF=BFr, Vbind_all=Vbind_all, occluded=int(occ.sum()),
-                covered=int(cov.sum()))
+                clip=clip, unmapped=unmapped, removed=removed,
+                Vcut=Vb, Wcut=W16_base[used], Fcut=Fstrip, occluded=int(occ.sum()),
+                covered=int(del_cov.sum()))
 
 
 def place_brows(pos, uv, skin, eyes):
@@ -703,7 +745,7 @@ def main():
     print(f"발 원점 x,z 보정 {np.round(origin, 4).tolist()}, 축척 {k:.5f}")
     wsum = np.abs(np.concatenate([m["weights"] for m in final.values()]).sum(1) - 1.0).max()
     print(f"가중치 합 오차 최대 {wsum:.2e}, 정점당 최대 4개")
-    for title, src in (("옷 뚫림 보정 전 (세분 전)", res["clip_before"]), ("옷 뚫림 보정 후 (세분 전)", res["clip_after"]),
+    for title, src in (("옷 뚫림 (세분 전, 남은 피부 기준)", res["clip"]),
                        ("옷 뚫림 최종 (세분·상위4 가중치 후, GLB 기준)", clip_final)):
         print(f"{title} (자세: {{재질: (뚫린 정점 수, 최소 깊이 dm)}}):")
         for kind, v in src.items():
