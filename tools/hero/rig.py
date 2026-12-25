@@ -289,51 +289,79 @@ def _rot_axis(axis, ang):
     return np.eye(3) + np.sin(ang) * K + (1 - np.cos(ang)) * (K @ K)
 
 
-def bind_locals(rig, arm_out_deg, elbow_deg, curl_deg, ankle_x_dm):
-    """bind 자세의 로컬 회전 (B,3,3). 팔은 몸 옆으로 내리고, 손바닥은 허벅지 쪽, 엄지는 앞으로 둔다.
+def bind_locals(rig, arm_out_deg, curl_deg, ankle_x_dm):
+    """bind 자세의 로컬 회전 (B,3,3). 팔은 몸 옆으로 내리고, 손바닥은 몸 안쪽(-sgn X)을 본다.
 
-    arm_out_deg: 수직 아래에서 바깥으로 벌린 각. elbow_deg: 팔꿈치 굽힘(음수 = 앞). curl_deg: 손가락 굽힘.
-    ankle_x_dm: 발목 중심에서 좌우 발목까지 거리 (dm). 다리는 이 거리가 되도록 안쪽으로 모은다.
+    팔 3단계: (1) 위팔은 어깨→팔꿈치 방향을 몸 바깥 arm_out_deg 로 맞추고, 롤은 rest 팔 평면 법선이 월드 X 에 가깝게 고른다.
+    (2) 아래팔은 팔꿈치→손목 방향을 바로 sgn·sin3°, 앞 0.12 로 정한다. (3) 손은 손목 방향을 아래팔에 맞추고,
+    손바닥 법선(손목·검지뿌리·새끼뿌리 외적, 좌우 부호 보정)을 몸 안쪽으로 돌린다. 이 롤은 아래팔01·02·손목에 3등분한다.
+    curl_deg: 손가락 굽힘. ankle_x_dm: 발목 중심에서 좌우 발목까지 거리 (dm). 다리는 이 거리가 되도록 안쪽으로 모은다.
     """
     B = len(rig.names)
     L = np.tile(np.eye(3), (B, 1, 1))
     idx = rig.index
-    Z = np.array([0.0, 0.0, 1.0])
-
-    def rot_x(a):
-        c, s_ = np.cos(a), np.sin(a)
-        return np.array([[1, 0, 0], [0, c, -s_], [0, s_, c]])
+    H = rig.heads
+    X = np.array([1.0, 0.0, 0.0])
 
     def rot_z(a):
         c, s_ = np.cos(a), np.sin(a)
         return np.array([[c, -s_, 0], [s_, c, 0], [0, 0, 1]])
 
-    ex = rot_x(np.deg2rad(elbow_deg))
+    def unit(v):
+        return v / np.linalg.norm(v)
+
     for side, sgn in (("L", 1.0), ("R", -1.0)):
-        up = idx[f"upperarm01.{side}"]
-        lo = idx[f"lowerarm01.{side}"]
+        u1 = idx[f"upperarm01.{side}"]
+        l1 = idx[f"lowerarm01.{side}"]
+        l2 = idx[f"lowerarm02.{side}"]
         wr = idx[f"wrist.{side}"]
-        d0 = rig.heads[wr] - rig.heads[up]
-        d0 = d0 / np.linalg.norm(d0)
-        a = np.deg2rad(arm_out_deg)
-        d1 = np.array([sgn * np.sin(a), -np.cos(a), 0.0])
-        R0 = _align(d0, d1)
-        # 손바닥 롤: 엄지 방향(팔꿈치 굽힘 뒤)이 앞(+Z)을 가장 많이 보도록 팔 축 둘레 회전각을 고른다
-        t_thumb = rig.heads[idx[f"finger1-2.{side}"]] - rig.heads[idx[f"finger1-1.{side}"]]
-        best, best_score = 0.0, -np.inf
+        mid = idx[f"finger3-1.{side}"]
+        ix = idx[f"finger2-1.{side}"]
+        pk = idx[f"finger5-1.{side}"]
+        a_up = np.deg2rad(arm_out_deg)
+        a_fo = np.deg2rad(3.0)
+        d_up = unit(np.array([sgn * np.sin(a_up), -np.cos(a_up), -0.03]))
+        d_fo = unit(np.array([sgn * np.sin(a_fo), -np.cos(a_fo), 0.12]))
+
+        # (1) 위팔: 어깨→팔꿈치 (rest) 를 d_up 으로 돌리고, 팔 평면 법선이 X 에 가깝도록 d_up 둘레 롤을 고른다
+        u_rest = H[l1] - H[u1]
+        f_rest = H[wr] - H[l1]
+        n_rest = unit(np.cross(u_rest, f_rest))
+        R0 = _align(u_rest, d_up)
+        best, best_s = 0, -np.inf
         for deg in range(-180, 180):
-            Rc = _rot_axis(d1, np.deg2rad(deg)) @ R0
-            score = float((ex @ Rc @ t_thumb) @ Z)
-            if score > best_score + 1e-12:
-                best, best_score = deg, score
-        Rup = _rot_axis(d1, np.deg2rad(best)) @ R0
-        L[up] = Rup
-        L[lo] = Rup.T @ ex @ Rup  # 팔꿈치: 월드 X 축 굽힘을 위팔 프레임으로
+            s = float((_rot_axis(d_up, np.deg2rad(deg)) @ R0 @ n_rest) @ X)
+            if s > best_s + 1e-12:
+                best, best_s = deg, s
+        Ru = _rot_axis(d_up, np.deg2rad(best)) @ R0
+        L[u1] = Ru  # upperarm02 는 단위 회전: 팔꿈치는 d_up 방향으로 고정된다
+
+        # (2) 아래팔: 팔꿈치→손목 방향을 d_fo 로 직접 정한다
+        W_fo = _align(f_rest, d_fo)
+
+        # (3) 손: 손목→중지 뿌리 방향을 d_fo 에 맞추고, 손바닥 법선이 몸 안쪽을 보도록 d_fo 둘레로 돌린다
+        W_hand = _align(H[mid] - H[wr], d_fo)
+        palm0 = np.cross(H[ix] - H[wr], H[pk] - H[wr])
+        target = np.array([-sgn, 0.0, 0.0])
+        best, best_s = 0, -np.inf
+        for deg in range(-180, 180):
+            palm = unit(-sgn * (_rot_axis(d_fo, np.deg2rad(deg)) @ W_hand @ palm0))
+            s = float(palm @ target)
+            if s > best_s + 1e-12:
+                best, best_s = deg, s
+        psi = np.deg2rad(best)
+        W_l1 = _rot_axis(d_fo, psi / 3) @ W_fo
+        W_l2 = _rot_axis(d_fo, 2 * psi / 3) @ W_fo
+        W_wr = _rot_axis(d_fo, psi) @ W_hand
+        L[l1] = Ru.T @ W_l1
+        L[l2] = W_l1.T @ W_l2
+        L[wr] = W_l2.T @ W_wr
+
         for name, i in idx.items():
             if not name.startswith("finger") or not name.endswith(f".{side}"):
                 continue
-            mid = name.split("-")[-1][0]
-            mult = {"1": 1.0, "2": 1.6, "3": 1.2}.get(mid, 1.0)
+            mid_no = name.split("-")[-1][0]
+            mult = {"1": 1.0, "2": 1.6, "3": 1.2}.get(mid_no, 1.0)
             L[i] = rot_z(-sgn * np.deg2rad(curl_deg) * mult)
 
     # 다리 모으기: 좌우 발목 중심 거리를 ankle_x_dm 로 맞춘다 (이분법)

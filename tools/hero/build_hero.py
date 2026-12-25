@@ -66,9 +66,8 @@ ASYM_TARGETS = {          # 좌우를 조금 다르게 (완전 대칭 방지)
     "asym-eye-1-r": 0.05,
 }
 TARGET_HEIGHT_M = 1.78    # 신발 포함 키
-ARM_OUT_DEG = 6.5         # bind 자세에서 팔을 몸 바깥으로 벌린 각 (수직에서, 5~8도)
+ARM_OUT_DEG = 7.0         # bind 자세에서 위팔을 몸 바깥으로 벌린 각 (수직에서, 5~8도)
 ANKLE_X_DM = 1.0          # 두 발목 중심 사이 거리의 절반 (dm). 발 중심 간격 약 0.2 m
-ELBOW_BEND_DEG = -10.0    # 팔꿈치 굽힘 (음수 = 앞쪽)
 FINGER_CURL_DEG = 25.0    # 손가락 굽힘 (마디 배율 1, 1.6, 1.2)
 CLEAR_TOL_DM = 0.02       # 옷이 몸을 뚫었다고 볼 깊이 (dm, 0.2 mm)
 CLEAR_MARGIN_DM = 0.03    # 뚫림 보정 뒤 남기는 여유 (dm, 0.3 mm)
@@ -313,7 +312,7 @@ def build_model(hair):
 
     srig = RG.load_std_rig(DATA / "rigs/standard/rig.default.json",
                            DATA / "rigs/standard/weights.default.json", base, V)
-    locals_bind = RG.bind_locals(srig, ARM_OUT_DEG, ELBOW_BEND_DEG, FINGER_CURL_DEG, ANKLE_X_DM)
+    locals_bind = RG.bind_locals(srig, ARM_OUT_DEG, FINGER_CURL_DEG, ANKLE_X_DM)
     Rb, Pb = RG.fk(srig, locals_bind)
     J16 = np.stack([Pb[srig.index[RG.JOINT_SRC_BONE[j]]] for j in RG.JOINTS])
     W_full = srig.W
