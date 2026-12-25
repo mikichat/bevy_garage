@@ -29,8 +29,8 @@ HEIGHT, HEIGHT_TOL = 1.78, 0.01                 # m
 ORIGIN_TOL = (0.03, 0.05)                       # 발 가운데의 x, z 허용 오차 (m)
 MAX_TEX = 2048
 WELD = 1e-6                                     # 열린 가장자리를 세기 위해 정점을 합치는 격자 (m)
-COVER = 0.05                                    # 옷 정점에서 이 거리 안의 피부 정점만 옷에 덮인 것으로 본다 (m)
-POKE_EPS = 0.002                                # 옷 바깥쪽으로 이만큼 넘어야 나온 것으로 센다 (m)
+RAY = 0.03                                      # 피부 정점에서 법선 앞뒤로 옷을 찾는 거리 (m)
+SAMPLE = 0.002                                  # 옷 표면을 찍는 간격 (m). 법선 위의 옷 점을 이 거리 안에서 맞은 것으로 본다
 STRETCH = 2.5                                   # 기본 길이의 이 배 이상이면 늘어난 모서리
 # 자세: 관절 이름 -> X축 회전 각도 (rad). +가 무릎 뒤쪽, 팔꿈치 앞쪽은 -가 NPC 규약이다.
 POSES = {
@@ -144,9 +144,44 @@ def skin_verts(pos, nrm, jn, wt, mats):
     return p2, n2
 
 
+def surface_samples(pos, nrm, tri, h):
+    """옷 삼각형 위에 h 간격의 점을 찍는다. 점마다 법선을 보간해 돌려준다."""
+    a, b, c = pos[tri[:, 0]], pos[tri[:, 1]], pos[tri[:, 2]]
+    edge = np.max(np.stack([np.linalg.norm(a - b, axis=1), np.linalg.norm(b - c, axis=1),
+                            np.linalg.norm(c - a, axis=1)]), axis=0)
+    k = np.clip(np.ceil(edge / h).astype(int), 1, 256)          # 간격이 h를 넘지 않게 나눈다
+    pts, nms = [], []
+    for kv in np.unique(k):
+        sel = tri[k == kv]
+        i, j = np.meshgrid(np.arange(kv + 1), np.arange(kv + 1), indexing="ij")
+        m = (i + j) <= kv
+        u, v = i[m] / kv, j[m] / kv
+        w = np.stack([1 - u - v, u, v], 1)                          # (L,3) 무게중심 좌표
+        pts.append(np.einsum("lc,scd->sld", w, pos[sel]).reshape(-1, 3))
+        nms.append(np.einsum("lc,scd->sld", w, nrm[sel]).reshape(-1, 3))
+    sn = np.concatenate(nms)
+    sn /= np.linalg.norm(sn, axis=1, keepdims=True) + 1e-12
+    return np.concatenate(pts), sn
+
+
+def pokes(p, n, tree):
+    """피부 정점마다 법선 앞뒤로 옷 점을 찾는다. 안쪽에만 옷이 있으면 옷 밖으로 나온 것이다.
+    돌려주는 값은 (나온 정점 여부, 옷 표면까지의 깊이)이다."""
+    t = np.arange(-RAY, RAY + SAMPLE / 2, SAMPLE)
+    q = p[:, None, :] + t[None, :, None] * n[:, None, :]
+    dist, _ = tree.query(q.reshape(-1, 3), k=1)
+    hit = (dist <= 1.5 * SAMPLE).reshape(len(p), len(t))        # 점 격자의 최대 빗나감은 간격의 0.71배
+    outside_cloth = hit[:, t >= 0].any(1)
+    inner = hit & (t < 0)
+    has_inner = inner.any(1)
+    depth = np.where(inner, -t, np.inf).min(1)                  # 가장 가까운 안쪽 옷까지 거리
+    depth = np.where(has_inner, depth, 0.0)
+    return (~outside_cloth) & has_inner, depth
+
+
 def open_edges(pos, tri):
     """정점을 격자에 맞춰 합친 뒤 한 면에만 쓰인 모서리 수를 센다."""
-    key = np.round(pos / WELD).astype(np.int64)
+    key = np.round(np.nan_to_num(pos) / WELD).astype(np.int64)  # NaN은 NaN 검사에서 따로 잡는다
     _, inv = np.unique(key, axis=0, return_inverse=True)
     t = inv.reshape(-1)[tri]
     e = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
@@ -326,7 +361,7 @@ def run(path):
     chk(side_ok, "좌우 (+X가 왼쪽)와 위 (+Y)", "팔과 다리의 x 부호와 머리 높이를 봤다")
 
     allpos = None
-    if idx_bad == 0:
+    if idx_bad == 0 and nan == 0:
         allpos = P
         allnrm = np.concatenate([r["nrm"] for r in recs])
         alljn = np.concatenate([r["jn"] for r in recs])
@@ -334,6 +369,8 @@ def run(path):
         allmat = np.concatenate([np.full(len(r["pos"]), str(r["mat"])) for r in recs])
         offs = np.cumsum([0] + [len(r["pos"]) for r in recs])[:-1]
         alltri = np.concatenate([r["tri"] + o for r, o in zip(recs, offs)])
+        tri_mat = np.concatenate([np.full(len(r["tri"]), str(r["mat"])) for r in recs])
+        out_tri = alltri[np.isin(tri_mat, ["outfit", "shoes"])]     # 옷으로 보는 재질은 outfit과 shoes다
         edges = np.unique(np.sort(np.concatenate([alltri[:, [0, 1]], alltri[:, [1, 2]], alltri[:, [2, 0]]]), axis=1), axis=0)
         mats_bind = np.einsum("jab,jbc->jac", np.stack([G[n] for n in jnodes]), ibm)
         p_bind, _ = skin_verts(allpos, allnrm, alljn, allwt, mats_bind)
@@ -342,19 +379,17 @@ def run(path):
     poses = []
     if allpos is not None:
         rest = np.linalg.norm(allpos[edges[:, 0]] - allpos[edges[:, 1]], axis=1)
-        skin_m, out_m = allmat == "skin", allmat == "outfit"
+        skin_m = allmat == "skin"
         for pname, pose in POSES.items():
             Gp = g.globals_for(pose)
             mats = np.einsum("jab,jbc->jac", np.stack([Gp[n] for n in jnodes]), ibm)
             p2, n2 = skin_verts(allpos, allnrm, alljn, allwt, mats)
             poke, depth = 0, 0.0
-            if out_m.any() and skin_m.any():
-                outp = p2[out_m]
-                dist, k = cKDTree(outp).query(p2[skin_m])
-                d = np.einsum("ij,ij->i", p2[skin_m] - outp[k], n2[out_m][k])
-                hit = (dist <= COVER) & (d > POKE_EPS)
+            if len(out_tri) and skin_m.any():
+                sp, _ = surface_samples(p2, n2, out_tri, SAMPLE)
+                hit, depth_in = pokes(p2[skin_m], n2[skin_m], cKDTree(sp))
                 poke = int(hit.sum())
-                depth = float(d[hit].max()) if poke else 0.0
+                depth = float(depth_in[hit].max()) if poke else 0.0
             posed = np.linalg.norm(p2[edges[:, 0]] - p2[edges[:, 1]], axis=1)
             stretch = int(((rest > 1e-6) & (posed >= STRETCH * rest)).sum())
             poses.append({"자세": pname, "옷 밖 피부 정점": poke, "최대 깊이 m": round(depth, 4), "늘어난 모서리": stretch})

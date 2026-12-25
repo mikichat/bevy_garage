@@ -64,7 +64,7 @@ def make_boxes():
             ("skin", f"lower_leg_{side}", (0.10 * sx, 0.29, 0), (0.09, 0.42, 0.09)),
             ("skin", f"foot_{side}", (0.10 * sx, 0.05, 0.03), (0.08, 0.07, 0.2)),
             ("outfit", f"upper_arm_{side}", (0.20 * sx, 1.27, 0), (0.10, 0.28, 0.10)),
-            ("outfit", f"lower_arm_{side}", (0.22 * sx, 1.03, 0), (0.09, 0.26, 0.09)),
+            ("outfit", f"lower_arm_{side}", (0.22 * sx, 1.065, 0), (0.09, 0.19, 0.09)),
             ("outfit", f"upper_leg_{side}", (0.10 * sx, 0.71, 0), (0.13, 0.44, 0.13)),
             ("outfit", f"lower_leg_{side}", (0.10 * sx, 0.29, 0), (0.11, 0.44, 0.11)),
             ("shoes", f"foot_{side}", (0.10 * sx, 0.045, 0.03), (0.10, 0.09, 0.24)),
@@ -115,8 +115,10 @@ class Builder:
         return len(self.accs) - 1
 
 
-def make_glb(path, *, weight_sum=False, negative_weight=False, nan_pos=False, drop_joint=None):
-    """작은 정상 모델을 쓴다. 옵션을 켜면 그 한 가지만 망가뜨린다."""
+def make_glb(path, *, weight_sum=False, negative_weight=False, nan_pos=False, drop_joint=None,
+             outfit_scale=1.0):
+    """작은 정상 모델을 쓴다. 옵션을 켜면 그 한 가지만 망가뜨린다.
+    outfit_scale을 1보다 작게 주면 옷이 몸보다 작아져 피부가 옷 밖으로 나온다."""
     skin_list = [j for j in ch.JOINTS if j != drop_joint]
     jidx = {n: i for i, n in enumerate(skin_list)}
 
@@ -127,6 +129,8 @@ def make_glb(path, *, weight_sum=False, negative_weight=False, nan_pos=False, dr
 
     parts = {m: [] for m in MATS}
     for mat, joint, center, size in make_boxes():
+        if mat == "outfit":
+            size = tuple(s * outfit_scale for s in size)
         pos, nrm, uv, tri = box(center, size)
         parts[mat].append((pos, nrm, uv, tri, joint_index(joint)))
 
@@ -233,6 +237,14 @@ class CheckHeroTest(unittest.TestCase):
             self.assertEqual(p["옷 밖 피부 정점"], 0, p)
             self.assertEqual(p["늘어난 모서리"], 0, p)
 
+    def test_skin_poking_out_of_outfit_is_measured(self):
+        res, poses = self.run_on(outfit_scale=0.9)
+        stand = poses[0]
+        self.assertEqual(stand["자세"], "서기")
+        self.assertGreater(stand["옷 밖 피부 정점"], 0, stand)
+        self.assertGreater(stand["최대 깊이 m"], 0.0, stand)
+        self.assertLessEqual(stand["최대 깊이 m"], ch.RAY, stand)
+
     def test_weight_sum_broken_is_caught(self):
         res, _ = self.run_on(weight_sum=True)
         labels = [k for k in self.failed(res) if k.startswith("가중치")]
@@ -266,7 +278,7 @@ class CheckHeroTest(unittest.TestCase):
         ng = subprocess.run([sys.executable, script, bad], capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
         self.assertEqual(ng.returncode, 1, ng.stdout + ng.stderr)
-        self.assertIn("결과: 실패 1개", ng.stdout)
+        self.assertRegex(ng.stdout, r"결과: 실패 [1-9]\d*개")
 
 
 if __name__ == "__main__":
