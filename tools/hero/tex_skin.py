@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 import tex_common as C
 
@@ -10,10 +11,15 @@ import tex_common as C
 NAME = "skin"
 SKIN_DIR = C.ASSETS / "skins" / "young_asian_male"
 F_DIFF = SKIN_DIR / "young_lightskinned_male_diffuse3.png"
+BASE_OBJ = C.HERO / "packs" / "mpfb" / "data" / "3dobjs" / "base.obj"
+HAIR_OBJ = C.ASSETS / "hair" / "short02" / "short02.obj"
+BLEED_PX = 16
 
 SEED = 20261225
 # 얼굴 UV 는 원본에서 90도 돌아가 있다. 이 상자만 세로로 세워서 쓴다.
 FX0, FY0, FX1, FY1 = 1280, 350, 2048, 1560
+# base 머리 정점에서 머리카락 메시까지의 거리가 이보다 작으면 두피가 덮인 것으로 본다 (base 단위)
+SCALP_DIST = 0.5
 
 
 def _ellipse(xx, yy, cx, cy, rx, ry, feather=0.2):
@@ -25,6 +31,50 @@ def _up_to_full(mask_u):
     out = np.zeros((2048, 2048), dtype=np.float32)
     out[FY0:FY1, FX0:FX1] = np.rot90(mask_u, 1)
     return out
+
+
+def _read_mesh(obj_path):
+    V, VT, F = [], [], []
+    with open(obj_path, "r", errors="ignore") as f:
+        for line in f:
+            if line.startswith("v "):
+                a = line.split()
+                V.append((float(a[1]), float(a[2]), float(a[3])))
+            elif line.startswith("vt "):
+                a = line.split()
+                VT.append((float(a[1]), float(a[2])))
+            elif line.startswith("f "):
+                ids = []
+                for tok in line.split()[1:]:
+                    p = tok.split("/")
+                    ids.append((int(p[0]) - 1, int(p[1]) - 1 if len(p) > 1 and p[1] else -1))
+                if len(ids) >= 3 and all(t >= 0 for _, t in ids):
+                    F.append(ids)
+    return np.asarray(V, dtype=np.float32), np.asarray(VT, dtype=np.float32), F
+
+
+def _scalp_mask(H, W):
+    """머리카락 메시가 덮는 base 머리 면을 스킨 UV에 구운 부드러운 마스크."""
+    V, vts, F = _read_mesh(BASE_OBJ)
+    hair_v, _, _ = _read_mesh(HAIR_OBJ)
+    d, _ = cKDTree(hair_v).query(V)
+    cov = d < SCALP_DIST
+    polys = []
+    for f in F:
+        if all(cov[v] for v, _ in f):
+            uv = vts[[t for _, t in f]]
+            pts = np.stack([uv[:, 0] * W, (1.0 - uv[:, 1]) * H], axis=1)
+            polys.append(np.round(pts).astype(np.int32))
+    m = np.zeros((H, W), dtype=np.uint8)
+    cv2.fillPoly(m, polys, 1)
+    # 머리 섬 밖에 흩어진 작은 조각(다른 UV 섬에 닿은 면)은 버린다
+    n, lbl, st, _ = cv2.connectedComponentsWithStats(m, 8)
+    keep = np.zeros(n, dtype=bool)
+    keep[1:] = st[1:, cv2.CC_STAT_AREA] >= 2000
+    m = keep[lbl].astype(np.float32)
+    print("skin: scalp faces", len(polys), "of", len(F), "islands kept", int(keep.sum()))
+    # 머리카락 끝처럼 옅어지도록 경계를 넓게 흐린다
+    return np.clip(C.blur(m, 10.0), 0.0, 1.0)
 
 
 def build() -> list:
@@ -52,6 +102,7 @@ def build() -> list:
     m_cheek_r = _ellipse(xx, yy, 640, 520, 95, 82)
     m_lips = _ellipse(xx, yy, 500, 588, 62, 42)
     m_chin = _ellipse(xx, yy, 500, 682, 125, 78)
+    m_eyes = np.maximum(_ellipse(xx, yy, 428, 432, 74, 44), _ellipse(xx, yy, 585, 432, 74, 44))
     m_face_geo = _ellipse(xx, yy, 505, 520, 300, 290)
     # 밝은 피부만: 눈·눈썹·머리카락은 뺀다
     m_skin = C.smoothstep(0.45, 0.58, ul)
@@ -61,17 +112,20 @@ def build() -> list:
     m_nose = m_nose * m_face
     m_lips = m_lips * m_face
     m_chin = m_chin * m_face
+    m_eyes = m_eyes * m_face
 
-    # ---- 2) 두피: 머리카락이 덮은 어두운 영역을 찾아 짙게 칠한다 ----
-    # (밝기 문턱만 쓰면 모발이 섞인 중간 밝기에서 거의 발동하지 않는다)
-    lb = C.blur(ul, 12.0)
-    m_scalp = 1.0 - C.smoothstep(0.50, 0.60, lb)
-    eye_l = _ellipse(xx, yy, 428, 432, 46, 22)
-    eye_r = _ellipse(xx, yy, 585, 432, 46, 22)
-    lips_geo = _ellipse(xx, yy, 500, 588, 70, 50)
-    m_scalp = np.clip(m_scalp * (1.0 - lips_geo) * (1.0 - np.maximum(eye_l, eye_r)), 0.0, 1.0).astype(np.float32)
+    # ---- 2) 두피: 머리카락 메시가 덮는 면만 짙게 칠한다 ----
+    scalp = _scalp_mask(H, W)
+    # 노란 얼룩: 턱·볼의 색차(크로마)를 낮은 주파수로 고르게 하고, 초록을 조금 빼 노란 기를 줄인다
+    L = C.luma(base)
+    chroma = base - L[..., None]
+    chroma_s = np.stack([C.blur(chroma[..., c], 14.0) for c in range(3)], axis=-1)
+    mf = _up_to_full(m_face)[..., None]
+    chroma = chroma * (1.0 - 0.35 * mf) + chroma_s * (0.35 * mf)
+    chroma[..., 1] -= 0.02 * mf[..., 0]
+    base = np.clip(L[..., None] + chroma, 0.0, 1.0)
     scalp_tint = np.array([0.16, 0.11, 0.075], dtype=np.float32)
-    u = u * (1.0 - 0.78 * m_scalp[..., None]) + scalp_tint[None, None, :] * (0.30 * m_scalp[..., None])
+    base = base * (1.0 - 0.78 * scalp[..., None]) + scalp_tint[None, None, :] * (0.30 * scalp[..., None])
 
     # ---- 3) 면도 자국: 턱·윗입술에 아주 옅은 짧은 점자국 ----
     rng = np.random.default_rng(SEED + 31)
@@ -80,41 +134,34 @@ def build() -> list:
     stub = np.clip(stub / (stub.max() + 1e-6) * 1.8, 0.0, 1.0)
     m_stub_zone = np.clip(m_chin + 0.7 * _ellipse(xx, yy, 500, 540, 58, 20) + 0.4 * m_cheek_l + 0.4 * m_cheek_r, 0, 1)
     stub_w = stub * m_stub_zone * m_face
-    u = u * (1.0 - 0.055 * stub_w[..., None])
-
-    base[FY0:FY1, FX0:FX1] = np.rot90(u, 1)
+    stub_full = _up_to_full(stub_w)
+    base = base * (1.0 - 0.055 * stub_full[..., None])
 
     # ---- 4) 노멀용 높이맵 ----
-    # pore field: 작은 움푹 들어간 모공 (Worley)
-    pd = C.worley(1024, 1024, SEED + 1, 62000)
-    pd = cv2.resize(pd, (W, H), interpolation=cv2.INTER_CUBIC)
-    pden = np.percentile(pd, 92.0)
-    pore = np.clip(1.0 - pd / (pden + 1e-6), 0.0, 1.0) ** 1.7
-    pore = C.blur(pore, 0.5)
+    # 모공: 불규칙한 작은 알갱이 (무작위 점을 흐려서 만든다. 격자 무늬 없음)
+    rng_p = np.random.default_rng(SEED + 11)
+    dots = (rng_p.random((H, W)) < 0.010).astype(np.float32) * rng_p.random((H, W)).astype(np.float32)
+    pore = C.blur(dots, 1.0)
+    pore = np.clip(pore / (np.percentile(pore, 99.5) + 1e-9), 0.0, 1.0)
 
     # 얼굴 전역의 미세 거칠기 (등방)
     iso = C.spectral_noise(H, W, SEED + 4, 0.19, 0.09)
 
-    # 방향성 잔주름: 이마는 가로, 볼은 사선, 입술은 세로, 손등은 손등 결 방향
+    # 잔주름은 이마, 눈가, 입술, 손마디에서만 아주 약하게 (방향성 빗금 없음)
     w_forehead = _up_to_full(m_forehead)
-    w_cheeks = _up_to_full(m_cheeks)
-    w_nose = _up_to_full(m_nose)
+    w_eyes = _up_to_full(m_eyes)
     w_lips = _up_to_full(m_lips)
     w_face = _up_to_full(m_face)
-    w_chin = _up_to_full(m_chin)
+    wr_forehead = C.spectral_noise(H, W, SEED + 5, 0.050, 0.030, angle_deg=0.0, anisotropy=2.0)
+    wr_eyes = C.spectral_noise(H, W, SEED + 6, 0.090, 0.040, angle_deg=0.0, anisotropy=1.0)
+    wr_lips = C.spectral_noise(H, W, SEED + 7, 0.070, 0.030, angle_deg=90.0, anisotropy=2.5)
 
-    wr_forehead = C.spectral_noise(H, W, SEED + 5, 0.035, 0.020, angle_deg=0.0, anisotropy=24.0)
-    wr_cheek = C.spectral_noise(H, W, SEED + 6, 0.070, 0.040, angle_deg=52.0, anisotropy=9.0)
-    wr_lips = C.spectral_noise(H, W, SEED + 7, 0.060, 0.035, angle_deg=90.0, anisotropy=14.0)
-    wr_nose = C.spectral_noise(H, W, SEED + 8, 0.080, 0.040, angle_deg=78.0, anisotropy=8.0)
-
-    # 손등 영역: 원본 좌표 아래쪽 (대략 x 20..420, y 1640..2048) 및 다른 손 (x 860..1200, y 1600..2048)
+    # 손마디: 손 상자 안의 피부만, 가장자리를 넓게 흐려 사각형 경계를 없앤다
     hw = np.zeros((H, W), dtype=np.float32)
     hw[1640:2048, 20:430] = 1.0
     hw[1600:2048, 840:1240] = 1.0
-    hw = C.blur(hw, 6.0)
-    w_hand = hw
-    wr_hand = C.spectral_noise(H, W, SEED + 9, 0.050, 0.030, angle_deg=25.0, anisotropy=10.0)
+    hw = C.blur(hw, 24.0) * C.smoothstep(0.15, 0.35, C.blur(lum, 6.0))
+    wr_hand = C.spectral_noise(H, W, SEED + 9, 0.060, 0.030, angle_deg=25.0, anisotropy=4.0)
 
     # diffuse 에서 뽑은 낮은 세기의 굴곡 (저주파를 뺀 밝기)
     hp = lum - C.blur(lum, 7.0)
@@ -122,35 +169,40 @@ def build() -> list:
 
     hgt = np.zeros((H, W), dtype=np.float32)
     hgt += 0.20 * iso
-    hgt -= 0.62 * pore
-    hgt += 0.55 * wr_forehead * w_forehead
-    hgt += 0.50 * wr_cheek * (w_cheeks + 0.7 * w_chin)
-    hgt += 0.55 * wr_lips * w_lips
-    hgt += 0.45 * wr_nose * w_nose
-    hgt += 0.50 * wr_hand * w_hand
-    hgt += 1.9 * hp
+    hgt -= 0.55 * pore
+    hgt += 0.14 * wr_forehead * w_forehead
+    hgt += 0.10 * wr_eyes * w_eyes
+    hgt += 0.12 * wr_lips * w_lips
+    hgt += 0.16 * wr_hand * hw
+    hgt += 1.2 * hp
 
     nrm = C.height_to_normal(hgt, 1.0)
     nout = C.encode_normal(nrm)
 
-    # ---- 5) 거칠기: 이마·코 약간 번들, 볼 보통, 입술 더 낮게 ----
-    rough = np.full((H, W), 0.50, dtype=np.float32)
+    # ---- 5) 거칠기: 기본 0.47 한 값에서 시작해 부위만 조금 다르게 (사각형 경계 없음) ----
+    rough = np.full((H, W), 0.47, dtype=np.float32)
 
     def blend(arr, w, val):
         return arr * (1.0 - w) + val * w
 
     rough = blend(rough, w_face, 0.455)
-    rough = blend(rough, w_cheeks * 0.9, 0.455)
-    rough = blend(rough, w_forehead * 0.95, 0.365)
-    rough = blend(rough, w_nose * 0.95, 0.335)
+    rough = blend(rough, _up_to_full(m_cheeks) * 0.9, 0.455)
+    rough = blend(rough, _up_to_full(m_forehead) * 0.95, 0.365)
+    rough = blend(rough, _up_to_full(m_nose) * 0.95, 0.335)
     rough = blend(rough, w_lips, 0.265)
-    rough = blend(rough, w_chin, 0.47)
-    rough = blend(rough, w_hand, 0.455)
-    rough = blend(rough, _up_to_full(m_scalp), 0.62)
-    rough = np.clip(rough + 0.012 * iso - 0.05 * pore, 0.20, 0.72)
+    rough = blend(rough, _up_to_full(m_chin), 0.47)
+    rough = blend(rough, scalp, 0.62)
+    rough = np.clip(rough + 0.010 * iso - 0.04 * pore, 0.20, 0.72)
 
     # ---- 6) AO: 미세 요철의 cavity만 아주 약하게 ----
     ao = np.clip(1.0 - 0.18 * pore - 0.02 * np.clip(iso, 0, None), 0.0, 1.0)
+
+    # ---- 7) 섬 바깥 16 px 까지 가까운 피부 값으로 채운다 (밉맵 테두리 방지) ----
+    skin_m = C.blur(lum, 4.0) > 0.08
+    base = C.bleed(base, skin_m, BLEED_PX, np.zeros(3, dtype=np.float32))
+    nout = C.bleed(nout.astype(np.float32), skin_m, BLEED_PX, np.array([128, 128, 255], dtype=np.float32))
+    ao = C.bleed(ao, skin_m, BLEED_PX, 1.0)
+    rough = C.bleed(rough, skin_m, BLEED_PX, 0.47)
 
     orm = np.zeros((H, W, 3), dtype=np.float32)
     orm[..., 0] = ao
@@ -158,23 +210,26 @@ def build() -> list:
     orm[..., 2] = 0.0
     base8 = np.round(np.clip(base, 0, 1) * 255.0).astype(np.uint8)
     orm8 = np.round(orm * 255.0).astype(np.uint8)
+    nout8 = np.clip(np.round(nout), 0, 255).astype(np.uint8)
 
     C.save_jpg(C.TEX / "skin_base.jpg", base8, quality=90, subsampling=2)
-    C.save_jpg(C.TEX / "skin_normal.jpg", nout, quality=82, subsampling=0)
+    C.save_jpg(C.TEX / "skin_normal.jpg", nout8, quality=82, subsampling=0)
     C.save_jpg(C.TEX / "skin_orm.jpg", orm8, quality=88, subsampling=2)
 
-    # ---- 7) 비교 그림 ----
+    # ---- 8) 비교 그림 ----
     orig8 = np.round(diff * 255.0).astype(np.uint8)
     o = cv2.resize(orig8, (600, 600), interpolation=cv2.INTER_AREA)
     r = cv2.resize(base8, (600, 600), interpolation=cv2.INTER_AREA)
     uo = np.rot90(orig8[FY0:FY1, FX0:FX1], 3)
     ur = np.rot90(base8[FY0:FY1, FX0:FX1], 3)
-    un = np.rot90(nout[FY0:FY1, FX0:FX1], 3)
+    un = np.rot90(nout8[FY0:FY1, FX0:FX1], 3)
+    scalp8 = (scalp * 255).astype(np.uint8)
     rows = [
         ("전체: 원본 diffuse 대 결과 base", [("원본", o, 600), ("결과 base", r, 600)]),
         ("얼굴 100% (세워서, 400x400)", [("원본", uo[310:710, 380:780], 400), ("결과", ur[310:710, 380:780], 400)]),
         ("손등 100% (400x400)", [("원본", orig8[1640:2040, 20:420], 400), ("결과", base8[1640:2040, 20:420], 400)]),
-        ("보조: 얼굴 normal 100% · 거칠기(얼굴)", [
+        ("두피(머리카락 덮힘) 100%: 원본 대 결과 (400x400)", [("원본", orig8[300:700, 1280:1680], 400), ("결과", base8[300:700, 1280:1680], 400)]),
+        ("보조: 얼굴 normal 100% · 거칠기 전체", [
             ("결과 normal", un[310:710, 380:780], 400),
             ("거칠기", cv2.resize(orm8[..., 1], (600, 600), interpolation=cv2.INTER_AREA), 400),
         ]),
