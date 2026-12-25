@@ -311,7 +311,7 @@ def main():
 
     body_c = np.array([0.0, 0.9, 0.1])
     head_c = J[RG.JOINT_INDEX["head"]] + np.array([0.0, -0.05, 0.0])  # 턱부터 머리 꼭대기까지
-    hand = J[RG.JOINT_INDEX["hand_L"]]
+    hand = J[RG.JOINT_INDEX["hand_L"]] + np.array([0.0, -0.09, 0.02])  # 손목에서 손 가운데 (손끝까지 약 0.18 m)
     cam_list = [
         ("front", 0.0, body_c, 3.7, (640, 800), 30.0),
         ("three_quarter", 45.0, body_c, 3.7, (640, 800), 30.0),
@@ -319,7 +319,7 @@ def main():
         ("back", 180.0, body_c, 3.7, (640, 800), 30.0),
         ("face_front", 0.0, head_c, 0.72, (640, 640), 30.0),
         ("face_three_quarter", 40.0, head_c, 0.72, (640, 640), 30.0),
-        ("hand", 20.0, hand, 0.45, (640, 640), 30.0),
+        ("hand", 90.0, hand, 0.6, (640, 640), 30.0),  # 왼손 바깥쪽(+X)에서 손 전체
     ]
     for name, yaw, tgt, dist, size, fov in cam_list:
         cam = tgt + dist * np.array([np.sin(np.radians(yaw)), 0.0, np.cos(np.radians(yaw))])
