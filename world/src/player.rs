@@ -51,8 +51,8 @@ const HIP_PIVOT_Y: f32 = -0.05;
 const KNEE_PIVOT_Y: f32 = -0.40;
 
 // Gait parameters: walking uses small amplitudes, running larger ones.
-const STRIDE_WALK: f32 = 1.35;
-const STRIDE_RUN: f32 = 1.9;
+pub(crate) const STRIDE_WALK: f32 = 1.35;
+pub(crate) const STRIDE_RUN: f32 = 1.9;
 const LEG_SWING_WALK: f32 = 0.42;
 const LEG_SWING_RUN: f32 = 0.85;
 const ARM_SWING_WALK: f32 = 0.32;
@@ -119,7 +119,8 @@ pub struct FootPart;
 /// Entity handles for the animated humanoid hierarchy, stored on the character root.
 #[derive(Component, Debug)]
 pub struct FootRig {
-    visual_root: Entity,
+    /// Pivot holding every primitive body part; `hero.rs` hides it once the GLB is ready.
+    pub(crate) visual_root: Entity,
     upper_body: Entity,
     left_leg: Entity,
     right_leg: Entity,
@@ -993,7 +994,8 @@ pub fn spawn_foot_character_visual(
         }
         None => FootPose::default(),
     };
-    spawn_foot_visuals_posed(commands, &assets, character, pose);
+    let rig = spawn_foot_visuals_posed(commands, &assets, character, pose);
+    commands.entity(character).insert(rig);
     character
 }
 
