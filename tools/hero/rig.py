@@ -349,24 +349,14 @@ def motion_locals16(kind):
     def put(name, a):
         L[JOINT_INDEX[name]] = rot_x(a)
 
-    if kind == "walk":
+    # H1 명세의 최대 자세만 쓴다 (팔 흔들기는 명세에 없으므로 넣지 않는다)
+    if kind == "walk":          # 엉덩이 ±0.45, 무릎 0.9
         put("upper_leg_L", -0.45); put("lower_leg_L", 0.9)
-        put("upper_leg_R", 0.45); put("lower_leg_R", 0.0)
-        put("upper_arm_L", 0.45); put("upper_arm_R", -0.45)
-    elif kind == "run":
+        put("upper_leg_R", 0.45)
+    elif kind == "run":         # 엉덩이 ±0.9, 무릎 1.5, 팔꿈치 1.4
         put("upper_leg_L", -0.9); put("lower_leg_L", 1.5)
-        put("upper_leg_R", 0.9); put("lower_leg_R", 0.2)
-        put("lower_arm_L", -1.4); put("lower_arm_R", -0.3)
-        put("upper_arm_L", 0.9); put("upper_arm_R", -0.9)
-    elif kind == "jump_arms":
+        put("upper_leg_R", 0.9)
+        put("lower_arm_L", -1.4); put("lower_arm_R", -1.4)
+    elif kind == "jump_arms":   # 어깨 -2.6 (양팔)
         put("upper_arm_L", -2.6); put("upper_arm_R", -2.6)
     return L
-
-
-def skeleton_bind(rig, locals_bind):
-    """bind 자세 FK 로 16 관절 위치를 구한다. 돌려주는 (J16 (16,3), 표준 뼈 자세 R, P)."""
-    R, P = fk(rig, locals_bind)
-    J = np.zeros((16, 3))
-    for j, name in enumerate(JOINTS):
-        J[j] = P[rig.index[JOINT_SRC_BONE[name]]]
-    return J, R, P

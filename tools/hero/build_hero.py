@@ -70,6 +70,7 @@ ELBOW_BEND_DEG = -10.0    # 팔꿈치 굽힘 (음수 = 앞쪽)
 FINGER_CURL_DEG = 25.0    # 손가락 굽힘 (마디 배율 1, 1.6, 1.2)
 CLEAR_TOL_DM = 0.02       # 옷이 몸을 뚫었다고 볼 깊이 (dm, 0.2 mm)
 CLEAR_MARGIN_DM = 0.03    # 뚫림 보정 뒤 남기는 여유 (dm, 0.3 mm)
+CLEAR_CAP_DM = 0.15       # 뚫림 보정으로 한 정점이 옮겨질 수 있는 최대 거리 (dm, 1.5 cm)
 FIX_PASSES = 20           # 뚫림 보정 반복 횟수 (자세 4개를 번갈아 확인)
 TEX_MAX = 1024            # 원본 자료 텍스처를 쓸 때 최대 변
 TEX_MAX_MAP = 1024        # H2 법선·ORM 을 넣을 때 최대 변 (GLB 12 MB 상한)
@@ -130,6 +131,38 @@ def dense_from_top4(idx, w, nj):
     return out
 
 
+def occluded_faces(V, BF, reach=2.0, eps=2e-3, chunk=64):
+    """몸 안쪽에 묻힌 면을 찾는다: 면 중심에서 바깥 법선으로 쏜 광선이 몸의 다른 면에 막히면 True.
+
+    팔 뿌리는 몸통 안으로 들어가 있어 겨드랑이에 안쪽 면이 생긴다. 그런 면은 옷 뚫림 기준에서 뺀다.
+    계산은 팔 뿌리 띠(|x| 0.6~2.6 dm, y 3~6.8 dm)의 면 중심만 검사한다.
+    """
+    A, B, C = V[BF[:, 0]], V[BF[:, 1]], V[BF[:, 2]]
+    e1, e2 = B - A, C - A
+    fn = np.cross(e1, e2)
+    fn = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-18)
+    cen = (A + B + C) / 3.0
+    band = (np.abs(cen[:, 0]) > 0.6) & (np.abs(cen[:, 0]) < 2.6) & (cen[:, 1] > 3.0) & (cen[:, 1] < 6.8)
+    occ = np.zeros(len(BF), dtype=bool)
+    cand = np.nonzero(band)[0]
+    for s0 in range(0, len(cand), chunk):
+        ids = cand[s0:s0 + chunk]
+        O = cen[ids] + eps * fn[ids]
+        D = fn[ids]
+        P = np.cross(D[:, None, :], e2[None, :, :])
+        det = np.sum(e1[None] * P, axis=-1)
+        ok = np.abs(det) > 1e-12
+        inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+        T = O[:, None, :] - A[None]
+        u = np.sum(T * P, axis=-1) * inv
+        Q = np.cross(T, e1[None])
+        v = np.sum(D[:, None, :] * Q, axis=-1) * inv
+        t = np.sum(e2[None] * Q, axis=-1) * inv
+        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-6) & (t < reach)
+        occ[ids] = hit.any(axis=1)
+    return occ
+
+
 def body_samples(P, BF):
     """몸 표면 샘플: 면마다 꼭짓점·변 중점·무게중심과 면 법선 (몸 메시 감김 방향 = 바깥). 점-면 거리를 근사한다.
 
@@ -185,21 +218,32 @@ def final_clearance(final, res):
 
 
 def fix_clearance(parts, base_V, W16_base, BF, J16):
-    """옷이 몸을 뚫으면 bind 자세에서 몸 표면 법선 방향으로 밀어낸다 (최대 FIX_PASSES 회). 보정 전 기록을 돌려준다."""
+    """옷이 몸을 뚫으면 bind 자세에서 몸 표면 샘플 법선 방향으로 밀어낸다 (최대 FIX_PASSES 회).
+
+    정점마다 누적 이동량을 CLEAR_CAP_DM 으로 제한해 돌기가 커지지 않게 한다.
+    돌려주는 값은 보정 전 자세별 뚫린 정점 수와 최소 깊이.
+    """
     S0, Sn0 = body_samples(base_V, BF)
+    pos0 = {p["name"]: p["pos"].copy() for p in parts}
+    disp = {p["name"]: np.zeros_like(p["pos"]) for p in parts}
     _, before = penetration_map(MOTION_POSES, parts, base_V, W16_base, BF, J16)
     for _ in range(FIX_PASSES):
         worst, counts = penetration_map(MOTION_POSES, parts, base_V, W16_base, BF, J16)
         if sum(v[0] for k in counts.values() for v in k.values()) == 0:
             break
         for p in parts:
-            w = worst[p["name"]]
+            name = p["name"]
+            w = worst[name]
             bad = w < -CLEAR_TOL_DM
             if not bad.any():
                 continue
             _, k = penetration(p["pos"], S0, Sn0)
             push = np.where(bad, -w + CLEAR_MARGIN_DM, 0.0)
-            p["pos"] = p["pos"] + Sn0[k] * push[:, None]
+            d = disp[name] + Sn0[k] * push[:, None]
+            n = np.linalg.norm(d, axis=1, keepdims=True)
+            d = d * np.minimum(1.0, CLEAR_CAP_DM / np.maximum(n, 1e-12))
+            disp[name] = d
+            p["pos"] = pos0[name] + d
     return before
 
 
@@ -266,13 +310,15 @@ def build_model(hair):
             Vf, UVf, Ff, Wf = G.corner_mesh(p["pos"], p["UV"], p["F"], p["FT"], p["W"])
         parts.append(dict(name=p["name"], mat=p["mat"], pos=Vf, UV=UVf, F=Ff, W=top4_dense(Wf)))
 
-    # 몸 법선은 모든 면으로 구한다 (body 그룹 밖에만 쓰이는 정점은 법선이 0 이 되기 때문)
+    # 뚫림 기준 면: 몸 안에 묻힌 면(팔 뿌리 등)은 뺀다
+    occ = occluded_faces(Vbind_all, BF)
+    BFr = BF[~occ]
     fit_parts = [p for p in parts if p["name"] in ("outfit", "shoes", "hair")]
-    clip_before = fix_clearance(fit_parts, Vbind_all, W16_base, BF, J16)
-    _, clip_after = penetration_map(MOTION_POSES, fit_parts, Vbind_all, W16_base, BF, J16)
+    clip_before = fix_clearance(fit_parts, Vbind_all, W16_base, BFr, J16)
+    _, clip_after = penetration_map(MOTION_POSES, fit_parts, Vbind_all, W16_base, BFr, J16)
     return dict(V=V, macro=macro, srig=srig, J16=J16, parts=parts, fit_parts=fit_parts,
                 clip_before=clip_before, clip_after=clip_after, unmapped=unmapped,
-                W16_base=W16_base, BF=BF, Vbind_all=Vbind_all)
+                W16_base=W16_base, BF=BFr, Vbind_all=Vbind_all, occluded=int(occ.sum()))
 
 
 def finalize_parts(parts):
@@ -459,13 +505,19 @@ def write_glb(final, Jm, textures, out_path):
 
 
 def main():
+    global HAIR_VARIANT, TEX_DIR
     ap = argparse.ArgumentParser()
     ap.add_argument("--hair", choices=["short02", "short04"], default="short02")
     ap.add_argument("--out", default=str(DEFAULT_OUT))
+    ap.add_argument("--tex", default=str(TEX_DIR), help="H2 텍스처 폴더 (고정된 복사본을 주면 같은 결과가 나온다)")
     args = ap.parse_args()
 
-    global HAIR_VARIANT
     HAIR_VARIANT = args.hair
+    TEX_DIR = Path(args.tex)
+    h2 = hashlib.sha256()
+    for f in sorted(TEX_DIR.glob("*_*.*")):
+        h2.update(f.name.encode() + f.read_bytes())
+    print("H2 텍스처 묶음 sha256", h2.hexdigest()[:16], "폴더", TEX_DIR)
     res = build_model(args.hair)
     final = finalize_parts(res["parts"])
     clip_final = final_clearance(final, res)
