@@ -57,8 +57,13 @@ pub struct HeroAssets {
 
 impl HeroAssets {
     pub fn load(server: &AssetServer) -> Self {
+        Self::from_path(server, HERO_SCENE)
+    }
+
+    /// `파일#Scene0` 형식의 에셋 경로에서 씬을 읽는다. 예제가 다른 GLB를 볼 때 쓴다.
+    pub fn from_path(server: &AssetServer, path: &str) -> Self {
         Self {
-            scene: server.load(HERO_SCENE),
+            scene: server.load(path.to_string()),
         }
     }
 }
@@ -282,9 +287,8 @@ pub fn hero_pose(gait: &HeroGait, d: &HeroDims, time: f32) -> HeroPose {
     let mix = |walk: f32, air_value: f32| walk + (air_value - walk) * air;
 
     let arm_amp = ARM_SWING_WALK + (ARM_SWING_RUN - ARM_SWING_WALK) * run;
-    let elbow = -(ELBOW_IDLE
-        + (ELBOW_WALK - ELBOW_IDLE) * blend
-        + (ELBOW_RUN - ELBOW_WALK) * run * blend);
+    let elbow =
+        -(ELBOW_IDLE + (ELBOW_WALK - ELBOW_IDLE) * blend + (ELBOW_RUN - ELBOW_WALK) * run * blend);
     // 팔은 같은 쪽 다리와 반대로 흔든다. 양수 X 회전이 팔을 뒤로 민다.
     let arm_l = arm_amp * legs.left.ankle_fwd / quarter;
     let arm_r = arm_amp * legs.right.ankle_fwd / quarter;
@@ -292,8 +296,8 @@ pub fn hero_pose(gait: &HeroGait, d: &HeroDims, time: f32) -> HeroPose {
     let swing = gait.phase.sin() * blend * (1. - air);
     let idle = (1. - blend) * (1. - air);
     let pelvis_yaw = PELVIS_YAW * swing;
-    let pelvis_roll = -PELVIS_ROLL * swing
-        + WEIGHT_SHIFT_ROLL * idle * (TAU * time / WEIGHT_SHIFT_PERIOD).sin();
+    let pelvis_roll =
+        -PELVIS_ROLL * swing + WEIGHT_SHIFT_ROLL * idle * (TAU * time / WEIGHT_SHIFT_PERIOD).sin();
     let pelvis = Quat::from_rotation_y(pelvis_yaw) * Quat::from_rotation_z(pelvis_roll);
     let lean = (LEAN_WALK + (LEAN_RUN - LEAN_WALK) * run) * blend * (1. - air);
     let breath = BREATH_PITCH * (TAU * time / BREATH_PERIOD).sin();
@@ -382,7 +386,12 @@ fn resolve_joints(find: impl Fn(&str) -> Option<HeroJoint>) -> Option<HeroJoints
     })
 }
 
-fn write_joint(transforms: &mut Query<&mut Transform>, joint: &HeroJoint, rotation: Quat, lift: f32) {
+fn write_joint(
+    transforms: &mut Query<&mut Transform>,
+    joint: &HeroJoint,
+    rotation: Quat,
+    lift: f32,
+) {
     if let Ok(mut transform) = transforms.get_mut(joint.entity) {
         transform.translation = joint.rest_translation + Vec3::Y * lift;
         transform.rotation = joint.rest_rotation * rotation;
@@ -392,10 +401,7 @@ fn write_joint(transforms: &mut Query<&mut Transform>, joint: &HeroJoint, rotati
 impl HeroJoints {
     fn write_pose(&self, transforms: &mut Query<&mut Transform>, pose: &HeroPose) {
         write_joint(transforms, &self.pelvis, pose.pelvis, pose.pelvis_dy);
-        let optional = [
-            (self.spine, pose.spine),
-            (self.head, pose.head),
-        ];
+        let optional = [(self.spine, pose.spine), (self.head, pose.head)];
         for (joint, rotation) in optional {
             if let Some(joint) = joint {
                 write_joint(transforms, &joint, rotation, 0.);
@@ -427,6 +433,13 @@ pub struct HeroRig {
     /// 준비되면 숨길 도형 묶음 (`FootRig::visual_root`).
     shape_root: Entity,
     joints: Option<HeroJoints>,
+}
+
+impl HeroRig {
+    /// 관절이 모두 찾아져 자세를 쓸 수 있으면 true.
+    pub fn is_ready(&self) -> bool {
+        self.joints.is_some()
+    }
 }
 
 /// 주캐릭터 재질 조정값. GLB 재질은 그대로 쓰고, 알파 방식과 피부 반사는 여기서만 고친다.
@@ -511,8 +524,13 @@ fn set_visible(visibility: &mut Query<&mut Visibility>, entity: Entity, on: bool
     }
 }
 
-fn load_hero_assets(mut commands: Commands, server: Option<Res<AssetServer>>) {
-    if let Some(server) = server {
+/// 시작할 때 기본 주캐릭터 씬을 읽는다. 예제가 미리 다른 씬을 넣었으면 그대로 둔다.
+fn load_hero_assets(
+    mut commands: Commands,
+    server: Option<Res<AssetServer>>,
+    loaded: Option<Res<HeroAssets>>,
+) {
+    if let (Some(server), None) = (server, loaded) {
         commands.insert_resource(HeroAssets::load(&server));
     }
 }
@@ -527,7 +545,8 @@ fn attach_hero_models(
         return;
     };
     for (entity, rig, transform) in &feet {
-        commands.spawn((
+        commands
+            .spawn((
                 Name::new("hero-scene"),
                 WorldAssetRoot(assets.scene.clone()),
                 Transform::from_xyz(0., -FEET_BELOW_CENTER, 0.),
@@ -645,7 +664,10 @@ mod tests {
                 let legs = gait_legs(&gait, &d);
                 let hl = sole_height(&legs.left, legs.hip_l, legs.ground_dy, &d);
                 let hr = sole_height(&legs.right, legs.hip_r, legs.ground_dy, &d);
-                assert!(hl >= -1e-5 && hr >= -1e-5, "sinks: {hl} {hr} at step {step}");
+                assert!(
+                    hl >= -1e-5 && hr >= -1e-5,
+                    "sinks: {hl} {hr} at step {step}"
+                );
                 assert!(hl.min(hr) <= 1e-5, "both feet float at step {step}");
             }
         }
@@ -659,7 +681,11 @@ mod tests {
             let u = step as f32 / 100.;
             let legs = gait_legs(&walking(u * PI), &d);
             let h = sole_height(&legs.left, legs.hip_l, legs.ground_dy, &d);
-            let limit = if (0.15..=0.85).contains(&u) { 0.015 } else { 0.025 };
+            let limit = if (0.15..=0.85).contains(&u) {
+                0.015
+            } else {
+                0.025
+            };
             assert!(h.abs() < limit, "stance sole floats {h} at u {u}");
         }
     }
@@ -685,7 +711,10 @@ mod tests {
                     worst = worst.max(((c1 - c0) / TEST_DT).abs());
                 }
             }
-            assert!(worst < SLIP_LIMIT, "slip {worst} m/s with offset {phase_offset}");
+            assert!(
+                worst < SLIP_LIMIT,
+                "slip {worst} m/s with offset {phase_offset}"
+            );
         }
     }
 
@@ -710,7 +739,10 @@ mod tests {
                 assert!(pose.upper_arm_l * pose.upper_leg_l <= 0., "left at {phase}");
             }
             if legs.right.knee == 0. && legs.right.ankle_fwd.abs() > 0.05 {
-                assert!(pose.upper_arm_r * pose.upper_leg_r <= 0., "right at {phase}");
+                assert!(
+                    pose.upper_arm_r * pose.upper_leg_r <= 0.,
+                    "right at {phase}"
+                );
             }
         }
     }
@@ -734,7 +766,10 @@ mod tests {
         let pelvis_turn = (pose.pelvis * Vec3::Z).x;
         let spine_turn = (pose.spine * Vec3::Z).x;
         assert!(pelvis_turn.abs() > 0.01);
-        assert!(pelvis_turn * spine_turn < 0., "pelvis {pelvis_turn} spine {spine_turn}");
+        assert!(
+            pelvis_turn * spine_turn < 0.,
+            "pelvis {pelvis_turn} spine {spine_turn}"
+        );
     }
 
     #[test]
@@ -746,7 +781,10 @@ mod tests {
         let spine_angle = pose.spine.angle_between(Quat::IDENTITY);
         let head_angle = (pose.spine * pose.head).angle_between(Quat::IDENTITY);
         assert!(spine_angle > 0.05);
-        assert!(head_angle < 0.3 * spine_angle, "head {head_angle} spine {spine_angle}");
+        assert!(
+            head_angle < 0.3 * spine_angle,
+            "head {head_angle} spine {spine_angle}"
+        );
     }
 
     #[test]
@@ -861,7 +899,10 @@ mod tests {
         let map = legs_only(&mut world);
         let joints = resolve_joints(|name| map.get(name).copied()).expect("rig");
         world.get_mut::<HeroRig>(visual).expect("rig").joints = Some(joints);
-        world.get_mut::<HeroGait>(visual).expect("gait").set_gait(0.5, 1., 0., 0.);
+        world
+            .get_mut::<HeroGait>(visual)
+            .expect("gait")
+            .set_gait(0.5, 1., 0., 0.);
         world.run_system_once(drive_hero_models).expect("drive");
         assert_eq!(shape_visibility(&world, visual), Visibility::Hidden);
         let thigh = world.get::<Transform>(map["upper_leg_L"].entity).unwrap();
