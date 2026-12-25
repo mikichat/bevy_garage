@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO / "tools" / "npc_3d"))
 
 import geometry as G  # noqa: E402
 import rig as RG  # noqa: E402
+import garment as GM  # noqa: E402
 import glb_writer as GW  # noqa: E402
 from scipy import sparse  # noqa: E402
 from scipy.spatial import cKDTree  # noqa: E402
@@ -79,6 +80,7 @@ WRIST_KEEP_DM = 0.3           # 소매 끝 안쪽으로 남기는 손목 피부 
 NECK_BAND = (1.2, 6.2, 7.6)   # 목 띠 (|x| 한계, y 아래, y 위): 옷이 덮어도 피부를 남긴다
 STRIP_NEAR_DM = 0.3          # 뚫림 검사는 남은 피부 띠에서 이 거리 안의 옷 정점만 센다 (dm, 3 cm)
 SHOULDER_SMOOTH = 12      # 어깨 띠 가중치를 이웃과 섞는 횟수
+OUTFIT_WEIGHT_SMOOTH = 10  # 옷 가중치를 묶인 조각끼리 섞는 횟수
 BROW_RAISE_DM = 0.2       # 눈 중심에서 눈썹 무게중심까지 높이 (dm, 약 2 cm)
 BROW_OFFSET_DM = 0.012    # 눈썹을 피부 법선 방향으로 띄우는 양 (dm, 약 1.2 mm)
 BROW_STROKE_V = {1.0: (0.473, 0.590), -1.0: (0.131, 0.258)}  # 눈썹 아틀라스 위·아래 줄기의 v 범위 (x 부호별)
@@ -264,46 +266,6 @@ def smooth_band_weights(W16, V, BF, band, iters=SHOULDER_SMOOTH):
     return W / np.maximum(W.sum(axis=1, keepdims=True), 1e-12)
 
 
-def keep_faces(pos, UV, F, FT, W, keep):
-    """keep 인 면만 남기고, 더 쓰이지 않는 정점과 UV 를 뺀다. 면 색인은 새 번호로 다시 매긴다."""
-    uv_ids, FT2 = np.unique(FT[keep], return_inverse=True)
-    v_ids, F2 = np.unique(F[keep], return_inverse=True)
-    return pos[v_ids], UV[uv_ids], F2.reshape(-1, 3), FT2.reshape(-1, 3), W[v_ids]
-
-
-def shoulder_small_pieces(rest, F, S, Sn):
-    """어깨 띠(|x|>1.0, y>5.8)에서 몸 표면보다 SHOULDER_DOUT_DM 넘게 솟은 면을 잇고, 면 수가 SHOULDER_PIECE_MAX_FACES 이하인 조각을 고른다.
-    돌려주는 값은 (버릴 면 마스크, 조각 목록 [(면 수, 무게중심 [x, y, z])])."""
-    _, k = penetration(rest, S, Sn)
-    dout = np.sum((rest - S[k]) * Sn[k], axis=1)
-    band = (np.abs(rest[:, 0]) > 1.0) & (rest[:, 1] > 5.8)
-    sel = np.all(band[F], axis=1) & (np.max(dout[F], axis=1) > SHOULDER_DOUT_DM)
-    ids = np.nonzero(sel)[0]
-    par = {}
-
-    def root(a):
-        while par.setdefault(a, a) != a:
-            a = par[a]
-        return a
-
-    for fi in ids:
-        a, b, c = F[fi]
-        for u, v in ((a, b), (b, c)):
-            ru, rv = root(u), root(v)
-            if ru != rv:
-                par[ru] = rv
-    pieces = {}
-    for fi in ids:
-        pieces.setdefault(root(F[fi][0]), []).append(fi)
-    drop = np.zeros(len(F), dtype=bool)
-    info = []
-    for fs in pieces.values():
-        if len(fs) <= SHOULDER_PIECE_MAX_FACES:
-            drop[fs] = True
-            info.append((len(fs), np.round(rest[np.unique(F[fs])].mean(axis=0), 2).tolist()))
-    return drop, info
-
-
 def push_strip_skin(Vb, Fs, clothes_pos, margin=0.01, cap=0.15, passes=5):
     """남은 피부 띠(목·손목) 면 Fs 가 옷 점을 파고들면 옷은 그대로 두고, 뚫린 샘플의 면 꼭짓점을 몸 안쪽(-법선)으로 민다.
     뚫림 검사와 같은 샘플(penetration·body_samples)을 쓴다. 최대 passes 회, 정점당 누적 이동은 cap 이내."""
@@ -365,8 +327,6 @@ def build_model(hair):
     occ = occluded_faces(Vbind_all, BF)
     BFr = BF[~occ]
 
-    S_rest, Sn_rest = body_samples(V, BF)
-    removed = []
     clo = []
     for d in clothes_definitions(hair):
         mh = G.parse_mhclo(d["mh"])
@@ -382,10 +342,9 @@ def build_model(hair):
             uv[:, 0] = 0.5 + 0.5 * uv[:, 0]      # 눈썹은 아틀라스 오른쪽 절반
         F_o, FT_o = o.fv, o.ft
         if d["name"] == "outfit":
-            # 어깨 위의 작은 조각(견장 끈·플랩·단추·소매 옆 돌출)은 면째 뺀다. 번호 대신 면 수와 무게중심을 기록한다
-            drop, pieces = shoulder_small_pieces(rest, o.fv, S_rest, Sn_rest)
-            removed += pieces
-            bind, uv, F_o, FT_o, Wc = keep_faces(bind, uv, o.fv, o.ft, Wc, ~drop)
+            # 어깨와 팔꿈치가 부풀거나 조각이 벌어지지 않게 옷 전체를 한 덩어리로 옮긴다
+            bind, mix = GM.drape(rest, bind, o.fv, G.transfer_mhclo(mh, W_full), srig, Pb)
+            Wc = top4_dense(GM.smooth_weights(G.transfer_mhclo(mh, W16_raw), mix, OUTFIT_WEIGHT_SMOOTH))
         clo.append(dict(d, pos=bind, UV=uv, F=F_o, FT=FT_o, W=Wc, delete=mh.delete_verts))
 
     # 몸 피부: 옷(겉옷·신발)이 덮은 정점은 전부 지운다. 남기는 곳은 목 띠와 소매 끝 안쪽 WRIST_KEEP_DM 이내 손목 피부다
@@ -401,7 +360,10 @@ def build_model(hair):
     cuff_v = np.where(Vbind_all[:, 0] > 0, cuff[1.0], cuff[-1.0])
     wrist = (xa > 2.0) & (ya > cuff_v - 0.5) & (ya <= cuff_v + WRIST_KEEP_DM)
     neck = (xa < NECK_BAND[0]) & (ya > NECK_BAND[1]) & (ya < NECK_BAND[2])
-    del_cov = cov & ~wrist & ~neck
+    # 팔은 옷 모양과 따로 움직이므로 덮였는지 재지 않고 소매 안쪽을 전부 지운다
+    arm_w = W16_base[:, [RG.JOINT_INDEX[j] for j in RG.JOINTS if j.startswith(("upper_arm", "lower_arm", "hand"))]].sum(1)
+    sleeve = (arm_w > 0.3) & (ya > cuff_v + WRIST_KEEP_DM)
+    del_cov = (cov & ~wrist & ~neck) | sleeve
     del_all = np.unique(np.concatenate([c["delete"] for c in clo if c["name"] in ("outfit", "shoes")]
                                        + [np.nonzero(del_cov)[0]]))
     Vb, UVb, Fb, FTb, used = G.cut_body(Vbind_all, base.vt, BF, BFT, del_all)
@@ -419,7 +381,7 @@ def build_model(hair):
     parts = []
     for p in [body] + clo:
         if p["sub"]:
-            Vf, UVf, Ff, Wf = G.loop_subdivide(p["pos"], p["UV"], p["F"], p["FT"], p["W"])
+            Vf, UVf, Ff, Wf = GM.subdivide(p["pos"], p["UV"], p["F"], p["FT"], p["W"])
         else:
             Vf, UVf, Ff, Wf = G.corner_mesh(p["pos"], p["UV"], p["F"], p["FT"], p["W"])
         parts.append(dict(name=p["name"], mat=p["mat"], pos=Vf, UV=UVf, F=Ff, W=top4_dense(Wf)))
@@ -433,7 +395,7 @@ def build_model(hair):
     fit_parts = [p for p in parts if p["name"] in ("outfit", "shoes", "hair")]
     _, clip = penetration_map(MOTION_POSES, fit_parts, Vb, W16_base[used], Fstrip, J16)
     return dict(V=V, macro=macro, srig=srig, J16=J16, parts=parts, fit_parts=fit_parts,
-                clip=clip, unmapped=unmapped, removed=removed,
+                clip=clip, unmapped=unmapped,
                 Vcut=Vb, Wcut=W16_base[used], Fcut=Fstrip, occluded=int(occ.sum()),
                 covered=int(del_cov.sum()))
 
@@ -661,7 +623,7 @@ def write_glb(final, Jm, textures, out_path):
             },
             "normalTexture": {"index": tn},
             "occlusionTexture": {"index": to},
-            "doubleSided": False,
+            "doubleSided": mat in ("outfit", "hair"),  # 옷깃과 소매 안쪽, 머리카락 낱장이 비치지 않게
         }
         if tx["alpha"]:
             m["alphaMode"] = "MASK"
