@@ -481,9 +481,12 @@ def _clear_proud(body, regions):
         cw = np.repeat(wis, 3)
         cs = np.repeat(sgns, 3)
         c = cs * nref[cv, cw]
-        ok = c > 0
-        cv, cn, c = cv[ok], cn[ok], c[ok]
-        dvec = -nref[cv] * (cn * c)[:, None]
+        dvec = -nref[cv] * (cn * np.maximum(c, 0.0))[:, None]
+        graze = c <= 0.2
+        if graze.any():
+            ax = np.zeros_like(dvec)
+            ax[np.arange(len(c)), cw] = -cs
+            dvec[graze] = (ax * cn[:, None])[graze]   # 거의 나란하거나 뒤집힌 면은 축 방향으로 민다
         o = np.lexsort((np.linalg.norm(dvec, axis=1), cv))
         cv_s = cv[o]
         last = np.r_[cv_s[1:] != cv_s[:-1], True]
