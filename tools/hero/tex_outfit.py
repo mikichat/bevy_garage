@@ -23,6 +23,8 @@ SHIRT_PEARLS = [(1211, 241), (1216, 289), (1224, 332), (1230, 380), (1239, 426),
 PANTS_METAL = [(107, 1213, 4.5), (468, 1231, 2.5), (1048, 1244, 4.0)]
 # 원본 상표 가죽 조각 위의 글씨 영역 (2048 좌표). 가죽 색만 남긴다.
 BRAND_BOX = (780, 1180, 832, 1206)
+# 금속 부품 거칠기: JPEG 번짐으로 G가 0.3 아래로 새지 않도록 0.40 이상으로 둔다
+METAL_ROUGH = 0.40
 
 
 def _read_obj(obj_path):
@@ -95,34 +97,6 @@ def _uv_label_map(H, W, diffuse, mesh):
 
     print("outfit: uv islands -> jacket/shirt/pants face counts", counts, "pixel frac", [(label == k).mean().round(4) for k in (1, 2, 3)])
     return label
-
-
-FRONT_BOX = (1240, 1380, 2000, 2030)  # 앞판 두 장이 놓인 UV 상자 (2048 좌표)
-
-
-def _front_edge_segments(mesh, label, H, W):
-    """재킷 앞판 안쪽 가장자리(|x| 작고 z>0.5, 앞판 섬 안)의 UV 선분 목록을 만든다."""
-    V, vts, F = mesh
-    fx0, fy0, fx1, fy1 = FRONT_BOX
-    sides = {-1: [], 1: []}
-    for f in F:
-        for v, t in f:
-            x, y, z = V[v]
-            if abs(x) < 0.35 and z > 0.5:
-                u = float(vts[t][0] * W)
-                w = float((1.0 - vts[t][1]) * H)
-                if not (fx0 <= u <= fx1 and fy0 <= w <= fy1):
-                    continue
-                if label[int(np.clip(round(w), 0, H - 1)), int(np.clip(round(u), 0, W - 1))] == 1:
-                    sides[1 if x >= 0 else -1].append((y, u, w))
-    segs = []
-    for s in (-1, 1):
-        pts = sorted(sides[s])
-        for a, b in zip(pts[:-1], pts[1:]):
-            # 같은 줄에서 이어진 점만 잇는다 (UV에서 멀리 떨어진 점은 건너뜀)
-            if np.hypot(b[1] - a[1], b[2] - a[2]) < 40.0:
-                segs.append(((a[1], a[2]), (b[1], b[2])))
-    return segs
 
 
 def _disk(H, W, cx, cy, r):
@@ -208,13 +182,16 @@ def build() -> list:
     tw = 0.5 + 0.5 * np.sin((xx + yy) * (2.0 * np.pi / 5.0) + 0.55 * wob)
     fine_p = C.spectral_noise(H, W, SEED + 5, 0.28, 0.10)
 
-    indigo = np.array([35, 48, 78], dtype=np.float32)[None, None, :] / 255.0
-    faded = np.array([96, 116, 150], dtype=np.float32)[None, None, :] / 255.0
-    fade3 = (0.85 * fade)[..., None]
+    # 더 짙은 남색, 채도는 낮추고, 물빠짐은 절반 세기로 부드럽게
+    indigo = np.array([32, 42, 68], dtype=np.float32)[None, None, :] / 255.0
+    faded = np.array([84, 100, 128], dtype=np.float32)[None, None, :] / 255.0
+    fade3 = (0.42 * fade)[..., None]
     pants_col = indigo + (faded - indigo) * fade3
     pants_col = pants_col * (0.84 + 0.22 * shade_p)[..., None]
     pants_col = pants_col * (0.91 + 0.16 * tw)[..., None]
     pants_col = pants_col * (1.0 + 0.04 * fine_p)[..., None]
+    gray_p = C.luma(pants_col)[..., None]
+    pants_col = gray_p + (pants_col - gray_p) * 0.75
     pants_col = np.clip(pants_col, 0.0, 1.0)
 
     # 원래 황금색 박음질 실: 따뜻한 색 차이로 찾는다
@@ -234,28 +211,19 @@ def build() -> list:
     med = cv2.medianBlur(np.round(patch * 255.0).astype(np.uint8), 7).astype(np.float32) / 255.0
     out[by0:by1, bx0:bx1] = med
 
-    # ================= metal: zipper on the jacket front, buttons and rivets where the source shows them =================
-    zmask = np.zeros((H, W), dtype=np.float32)
-    for (ax, ay), (bx, by) in _front_edge_segments(mesh, lab, H, W):
-        cv2.line(zmask, (int(round(ax)), int(round(ay))), (int(round(bx)), int(round(by))), 1.0, thickness=5)
-    zmask = zmask * jm.astype(np.float32)
-    zcol = np.array([0.55, 0.55, 0.56], dtype=np.float32)[None, None, :]
-    out = out * (1.0 - zmask[..., None]) + zcol * zmask[..., None]
-    metal = np.maximum(metal, zmask)
-    rough = rough * (1.0 - zmask) + 0.30 * zmask
-
+    # ================= metal: buttons and rivets where the source shows them (재킷 지퍼는 끊겨서 지웠다) =================
     for cx, cy in SHIRT_PEARLS:
         dm = _disk(H, W, cx, cy, 4.5) * sm.astype(np.float32)
         pc = np.array([0.72, 0.72, 0.70], dtype=np.float32)[None, None, :]
         out = out * (1.0 - dm[..., None]) + pc * dm[..., None]
         metal = np.maximum(metal, dm)
-        rough = rough * (1.0 - dm) + 0.26 * dm
+        rough = rough * (1.0 - dm) + METAL_ROUGH * dm
     for cx, cy, r in PANTS_METAL:
         dm = _disk(H, W, cx, cy, r) * pm.astype(np.float32)
         mc = np.array([0.60, 0.52, 0.40], dtype=np.float32)[None, None, :]
         out = out * (1.0 - dm[..., None]) + mc * dm[..., None]
         metal = np.maximum(metal, dm)
-        rough = rough * (1.0 - dm) + 0.28 * dm
+        rough = rough * (1.0 - dm) + METAL_ROUGH * dm
 
     out = np.clip(out, 0.0, 1.0)
 

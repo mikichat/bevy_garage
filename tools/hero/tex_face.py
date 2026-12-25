@@ -61,14 +61,36 @@ def _eyes():
     pupil = L < 0.12
     sclera = (L > 0.45) & (rg < 0.12) & ~pupil
     iris = ~pupil & ~sclera
-    s_iris = C.blur(iris.astype(np.float32), 1.5)
-    s_sclera = C.blur(sclera.astype(np.float32), 1.5)
+    # 홍채: 동공 중심에서 가까운 눈을 골라 반지름으로 나누면 바깥 테를 가장 어둡게 할 수 있다
+    n_p, _, st_p, cen_p = cv2.connectedComponentsWithStats(pupil.astype(np.uint8), 8)
+    centers = [cen_p[i] for i in range(1, n_p) if st_p[i, cv2.CC_STAT_AREA] > 200]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    dmin = np.full((h, w), np.inf, np.float32)
+    idx = np.zeros((h, w), np.int32)
+    for k, (cx, cy) in enumerate(centers):
+        dk = np.hypot(xx - cx, yy - cy)
+        upd = dk < dmin
+        dmin[upd] = dk[upd]
+        idx[upd] = k
+    rel = np.zeros((h, w), np.float32)
+    for k in range(len(centers)):
+        sel = iris & (idx == k)
+        if sel.any():
+            rel[sel] = dmin[sel] / (np.percentile(dmin[sel], 98.0) + 1e-6)
+    outer_dark = 1.0 - 0.5 * C.smoothstep(0.6, 1.0, rel)
+
+    # 흰자 쪽 경계는 넓게 섞어 갈색에서 흰자로 부드럽게 넘어간다
+    s_iris = C.blur(iris.astype(np.float32), 2.5)
+    s_sclera = C.blur(sclera.astype(np.float32), 2.5)
     s_pupil = C.blur(pupil.astype(np.float32), 1.5)
 
-    li = np.clip(L / (float(np.median(L[iris])) + 1e-6), 0.4, 1.8)
-    ls = np.clip(L / (float(np.median(L[sclera])) + 1e-6), 0.6, 1.2)
-    c_iris = IRIS_SRGB[None, None, :] * (0.55 + 0.75 * li)[..., None]
-    c_sclera = SCLERA_SRGB[None, None, :] * (0.78 + 0.22 * ls)[..., None]
+    li = np.clip(L / (float(np.median(L[iris])) + 1e-6), 0.6, 1.0)
+    ls = np.clip(L / (float(np.median(L[sclera])) + 1e-6), 0.9, 1.1)
+    c_iris = IRIS_SRGB[None, None, :] * (0.62 + 0.5 * li)[..., None] * outer_dark[..., None]
+    gray_i = C.luma(c_iris)[..., None]
+    c_iris = gray_i + (c_iris - gray_i) * 0.7  # 주황 기를 줄여 짙은 갈색으로
+    # 흰자는 거의 평평하게 (회색 띠 얼룩과 실핏줄을 약하게)
+    c_sclera = SCLERA_SRGB[None, None, :] * (0.96 + 0.04 * ls)[..., None]
     c_pupil = np.array([0.05, 0.045, 0.04], dtype=np.float32)[None, None, :]
     col = c_iris * s_iris[..., None] + c_sclera * s_sclera[..., None] + c_pupil * s_pupil[..., None]
     col = np.clip(col, 0.0, 1.0)
@@ -84,7 +106,7 @@ def _eyes():
 
     _save_png_palette(C.TEX / "eyes_base.png", rgba8)
     C.save_jpg(C.TEX / "eyes_normal.jpg", _flat_normal(h, w), quality=92, subsampling=0)
-    C.save_jpg(C.TEX / "eyes_orm.jpg", orm8, quality=95, subsampling=0)
+    C.save_png(C.TEX / "eyes_orm.png", orm8)
 
     crop = (slice(107, 507), slice(517, 917))
     rows = [
@@ -93,7 +115,7 @@ def _eyes():
     ]
     C.write_preview(C.PREVIEW / "tex_eyes.png", "eyes: 눈 텍스처 비교", rows)
     print("eyes: sclera rgb max", rgba8[..., :3][sclera].max(axis=0).tolist(), "iris mean", rgba8[..., :3][iris].mean(axis=0).round(1).tolist(), "rough", float(rough.min()), float(rough.max()))
-    return ["eyes_base.png", "eyes_normal.jpg", "eyes_orm.jpg"]
+    return ["eyes_base.png", "eyes_normal.jpg", "eyes_orm.png"]
 
 
 def _eyelashes():

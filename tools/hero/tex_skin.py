@@ -19,7 +19,14 @@ SEED = 20261225
 # 얼굴 UV 는 원본에서 90도 돌아가 있다. 이 상자만 세로로 세워서 쓴다.
 FX0, FY0, FX1, FY1 = 1280, 350, 2048, 1560
 # base 머리 정점에서 머리카락 메시까지의 거리가 이보다 작으면 두피가 덮인 것으로 본다 (base 단위)
-SCALP_DIST = 0.5
+SCALP_DIST = 0.8
+
+
+def _nconv(vals, valid, sigma):
+    """유효한 픽셀의 평균으로 빈 곳을 채운다 (정규화 합성곱, 3채널)."""
+    num = np.stack([C.blur(vals[..., c] * valid, sigma) for c in range(3)], axis=-1)
+    den = C.blur(valid.astype(np.float32), sigma)[..., None] + 1e-6
+    return num / den
 
 
 def _ellipse(xx, yy, cx, cy, rx, ry, feather=0.2):
@@ -59,22 +66,45 @@ def _scalp_mask(H, W):
     hair_v, _, _ = _read_mesh(HAIR_OBJ)
     d, _ = cKDTree(hair_v).query(V)
     cov = d < SCALP_DIST
-    polys = []
+    # 정수리 위쪽은 머리카락 메시에 구멍이 있어도 두피로 둔다
+    cov |= V[:, 1] > 7.6
+    # 이마와 얼굴 앞쪽은 머리카락이 덮어도 피부로 둔다 (검은 얼룩이 내려오지 않게)
+    cov &= ~((V[:, 2] > 0.9) & (V[:, 1] < 7.55))
+    polys, polys_lo = [], []
     for f in F:
         if all(cov[v] for v, _ in f):
+            vi = [v for v, _ in f]
+            ym = float(V[vi, 1].mean())
+            xm = float(np.abs(V[vi, 0]).mean())
+            # 귀(옆면, 턱선 가까이)는 피부색으로 둔다
+            if xm > 0.65 and ym < 7.5:
+                continue
             uv = vts[[t for _, t in f]]
             pts = np.stack([uv[:, 0] * W, (1.0 - uv[:, 1]) * H], axis=1)
-            polys.append(np.round(pts).astype(np.int32))
+            pp = np.round(pts).astype(np.int32)
+            # 이마 쪽 머리선 근처는 옅게 (짧은 머리카락 그늘)
+            (polys if ym >= 7.7 else polys_lo).append(pp)
     m = np.zeros((H, W), dtype=np.uint8)
-    cv2.fillPoly(m, polys, 1)
+    cv2.fillPoly(m, polys + polys_lo, 1)
+    m_hi = np.zeros((H, W), dtype=np.uint8)
+    cv2.fillPoly(m_hi, polys, 1)
     # 머리 섬 밖에 흩어진 작은 조각(다른 UV 섬에 닿은 면)은 버린다
-    n, lbl, st, _ = cv2.connectedComponentsWithStats(m, 8)
+    n, lbl, st, cen = cv2.connectedComponentsWithStats(m, 8)
     keep = np.zeros(n, dtype=bool)
-    keep[1:] = st[1:, cv2.CC_STAT_AREA] >= 2000
-    m = keep[lbl].astype(np.float32)
+    # 머리 섬 근처(세로 위치 250~1650)에 있는 조각만 남긴다
+    keep[1:] = (st[1:, cv2.CC_STAT_AREA] >= 200) & (cen[1:, 1] > 250) & (cen[1:, 1] < 1650)
+    m = keep[lbl].astype(np.uint8)
+    # 면과 면 사이의 틈(정수리·뒤통수 이음매)을 메운다
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8)).astype(np.float32)
+    wgt = np.where(m_hi > 0, 1.0, 0.4).astype(np.float32)  # 머리선 근처(이마 쪽)는 0.4
     print("skin: scalp faces", len(polys), "of", len(F), "islands kept", int(keep.sum()))
     # 머리카락 끝처럼 옅어지도록 경계를 넓게 흐린다
-    return np.clip(C.blur(m, 10.0), 0.0, 1.0)
+    # 경계에 짧은 머리카락 결을 섞어 다각형 모양이 드러나지 않게 한다
+    soft = C.blur(m, 16.0)
+    edge = 4.0 * soft * (1.0 - soft)  # 이진 마스크의 경계에서만 값이 커진다
+    noise = C.spectral_noise(H, W, SEED + 41, 0.04, 0.02)
+    wgt_s = C.blur(wgt, 14.0)  # 강도 경계도 흐려서 다각형 톱니가 보이지 않게 한다
+    return np.clip((soft + 0.10 * noise * edge) * wgt_s, 0.0, 1.0)
 
 
 def build() -> list:
@@ -117,31 +147,56 @@ def build() -> list:
     # ---- 2) 두피: 머리카락 메시가 덮는 면만 짙게 칠한다 ----
     scalp = _scalp_mask(H, W)
     # 노란 얼룩: 턱·볼의 색차(크로마)를 낮은 주파수로 고르게 하고, 초록을 조금 빼 노란 기를 줄인다
+    # 피부 영역 안에서만 크로마를 부드럽게 골라 붉은 얼룩을 줄인다 (입술은 제외)
+    skin_w = C.smoothstep(0.02, 0.10, C.blur(lum, 4.0)).astype(np.float32)
+    lips_full = _up_to_full(m_lips)
+    eyes_full = _up_to_full(m_eyes)
+    mf = _up_to_full(m_face)
     L = C.luma(base)
     chroma = base - L[..., None]
-    chroma_s = np.stack([C.blur(chroma[..., c], 14.0) for c in range(3)], axis=-1)
-    mf = _up_to_full(m_face)[..., None]
-    chroma = chroma * (1.0 - 0.35 * mf) + chroma_s * (0.35 * mf)
-    chroma[..., 1] -= 0.02 * mf[..., 0]
+    den = C.blur(skin_w, 14.0)[..., None] + 1e-6
+    chroma_s = np.stack([C.blur(chroma[..., c] * skin_w, 14.0) for c in range(3)], axis=-1) / den
+    wsm = (skin_w * (1.0 - lips_full))[..., None] * 0.6 + (mf * (1.0 - lips_full))[..., None] * 0.15
+    chroma = chroma * (1.0 - wsm) + chroma_s * wsm
     base = np.clip(L[..., None] + chroma, 0.0, 1.0)
-    scalp_tint = np.array([0.16, 0.11, 0.075], dtype=np.float32)
-    base = base * (1.0 - 0.78 * scalp[..., None]) + scalp_tint[None, None, :] * (0.30 * scalp[..., None])
+    # 붉은 점 얼룩: 주변보다 특히 붉은 점을 찾아 주변 피부색으로 채운다 (입술 제외)
+    rd = base[..., 0] - base[..., 1]
+    valid_s = (skin_w > 0.5) & (lips_full < 0.05)
+    rd_loc = C.blur(rd * valid_s, 14.0) / (C.blur(valid_s.astype(np.float32), 14.0) + 1e-6)
+    L_loc = C.blur(L * valid_s, 14.0) / (C.blur(valid_s.astype(np.float32), 14.0) + 1e-6)
+    spot = ((rd - rd_loc > 0.03) & (L_loc - L > 0.07)) & valid_s
+    spot = cv2.dilate(spot.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & valid_s
+    fill = _nconv(base, valid_s & ~spot, 6.0)
+    base = np.where(spot[..., None], fill, base)
+    print("skin: red spot px", int(spot.sum()))
+    # 자연스러운 피부색: 얼굴 평균을 목표 sRGB 약 (222, 181, 148)에 맞추되 보정은 ±8% 이내
+    face_ok = (mf > 0.8) & (lips_full < 0.2) & (eyes_full < 0.2)
+    fmean = base[face_ok].mean(axis=0) + 1e-6
+    gain = np.clip(np.array([222, 181, 148], np.float32) / 255.0 / fmean, 0.92, 1.08)
+    base = np.clip(base * (1.0 + (gain - 1.0)[None, None, :] * skin_w[..., None]), 0.0, 1.0)
+    # 눈꺼풀과 눈 밑의 붉은 기를 줄인다
+    # 눈 둘레는 채도만 살짝 낮춘다 (초록빛이 뜨지 않게 색 비율은 그대로)
+    gray_e = C.luma(base)[..., None]
+    base = gray_e + (base - gray_e) * (1.0 - 0.10 * eyes_full * skin_w)[..., None]
+    print("skin: face mean sRGB before", (fmean * 255).round().astype(int).tolist(), "gain", gain.round(3).tolist())
+    scalp_tint = np.array([0.07, 0.05, 0.04], dtype=np.float32)
+    base = base * (1.0 - 0.9 * scalp[..., None]) + scalp_tint[None, None, :] * (0.9 * scalp[..., None])
 
     # ---- 3) 면도 자국: 턱·윗입술에 아주 옅은 짧은 점자국 ----
     rng = np.random.default_rng(SEED + 31)
     stub = (rng.random((uh, uw)) < 0.006).astype(np.float32)
     stub = C.blur(stub, 0.65)
     stub = np.clip(stub / (stub.max() + 1e-6) * 1.8, 0.0, 1.0)
-    m_stub_zone = np.clip(m_chin + 0.7 * _ellipse(xx, yy, 500, 540, 58, 20) + 0.4 * m_cheek_l + 0.4 * m_cheek_r, 0, 1)
+    m_stub_zone = np.clip(m_chin + 0.7 * _ellipse(xx, yy, 500, 540, 58, 20), 0, 1)
     stub_w = stub * m_stub_zone * m_face
     stub_full = _up_to_full(stub_w)
-    base = base * (1.0 - 0.055 * stub_full[..., None])
+    base = base * (1.0 - 0.03 * stub_full[..., None])
 
     # ---- 4) 노멀용 높이맵 ----
     # 모공: 불규칙한 작은 알갱이 (무작위 점을 흐려서 만든다. 격자 무늬 없음)
     rng_p = np.random.default_rng(SEED + 11)
     dots = (rng_p.random((H, W)) < 0.010).astype(np.float32) * rng_p.random((H, W)).astype(np.float32)
-    pore = C.blur(dots, 1.0)
+    pore = C.blur(dots, 0.8)
     pore = np.clip(pore / (np.percentile(pore, 99.5) + 1e-9), 0.0, 1.0)
 
     # 얼굴 전역의 미세 거칠기 (등방)
@@ -168,13 +223,14 @@ def build() -> list:
     hp = C.blur(hp, 0.8)
 
     hgt = np.zeros((H, W), dtype=np.float32)
-    hgt += 0.20 * iso
-    hgt -= 0.55 * pore
-    hgt += 0.14 * wr_forehead * w_forehead
-    hgt += 0.10 * wr_eyes * w_eyes
-    hgt += 0.12 * wr_lips * w_lips
-    hgt += 0.16 * wr_hand * hw
-    hgt += 1.2 * hp
+    # 노멀은 1 m에서 매끈하고 가까이서만 보이도록 약하게 (모공은 2~4 px 알갱이, 세기 1/5)
+    hgt += 0.03 * iso
+    hgt -= 0.11 * pore
+    hgt += 0.06 * wr_forehead * w_forehead
+    hgt += 0.05 * wr_eyes * w_eyes
+    hgt += 0.05 * wr_lips * w_lips
+    hgt += 0.08 * wr_hand * hw
+    hgt += 0.3 * hp
 
     nrm = C.height_to_normal(hgt, 1.0)
     nout = C.encode_normal(nrm)

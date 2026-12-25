@@ -14,7 +14,7 @@ SRC = {
     "hair": (HAIR / "short02" / "short02_diffuse.png", HAIR / "short02" / "short02_normal.png"),
     "hair04": (HAIR / "short04" / "short04_diffuse.png", None),
 }
-BASE_SRGB = np.array([30, 22, 18], dtype=np.float32) / 255.0  # 검은색에 가까운 아주 짙은 갈색
+BASE_SRGB = np.array([24, 18, 15], dtype=np.float32) / 255.0  # 검은색에 가까운 아주 짙은 갈색
 SEED = 20261225
 BLEED_PX = 24
 
@@ -30,8 +30,9 @@ def _one(prefix: str, diff_path, norm_path) -> None:
     # 가닥 밝기: 중앙값으로 나눠 상대 밝기만 남긴다 (색조는 BASE_SRGB 한 가지)
     inside = a >= 0.5
     med = float(np.median(L[inside])) + 1e-6
-    lum_n = np.clip(L / med, 0.35, 1.9)
-    col = BASE_SRGB[None, None, :] * (0.30 + 0.70 * lum_n)[..., None]
+    # 가닥끼리 명암 차이를 키운다 (색은 여전히 거의 검정에 가까운 갈색)
+    lum_n = np.clip(L / med, 0.15, 2.8)
+    col = BASE_SRGB[None, None, :] * (0.15 + 0.85 * lum_n)[..., None]
 
     # 알파 가장자리 정리: 흐린 잡음을 걷고, 투명한 곳의 색은 안쪽 가닥 색으로 번지게 채운다
     alpha = C.smoothstep(0.08, 0.85, a)
