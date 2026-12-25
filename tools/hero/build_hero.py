@@ -73,7 +73,8 @@ CLEAR_TOL_DM = 0.02       # 옷이 몸을 뚫었다고 볼 깊이 (dm, 0.2 mm)
 CLEAR_MARGIN_DM = 0.03    # 뚫림 보정 뒤 남기는 여유 (dm, 0.3 mm)
 CLEAR_CAP_DM = 0.15       # 뚫림 보정으로 한 정점이 옮겨질 수 있는 최대 거리 (dm, 1.5 cm)
 FIX_PASSES = 20           # 뚫림 보정 반복 횟수 (자세 4개를 번갈아 확인)
-TEX_SIZE = 1024           # 모든 재질의 base·normal·orm 한 변 (같은 크기, GLB 12 MB 상한)
+TEX_SIZE = 1024           # 기본 텍스처 한 변 (재질 안의 base·normal·orm 은 같은 크기, GLB 12 MB 상한)
+TEX_SIZES = {"skin": 2048, "outfit": 2048}  # 피부·옷은 2048 (검사 규칙상 세 장 모두 같은 크기)
 NORMAL_STRENGTH = 0.5     # 법선 맵의 XY 세기 배율 (1 = 원본)
 SLEEVE_EASE_DM = 0.22     # 팔 옆 소매의 몸 법선 방향 여유 (dm, 2.2 cm)
 ARMPIT_LATERAL_DM = 0.2   # 겨드랑이 띠의 옷을 옆으로 넓히는 양 (dm, 2 cm)
@@ -86,6 +87,7 @@ HAIR_VARIANT = "short02"  # 머리 모델 이름 (--hair 와 같게 맞춘다)
 MOTION_POSES = ["stand", "walk", "run", "jump_arms"]
 MATERIAL_ORDER = ["skin", "eyes", "eyelashes", "teeth", "hair", "outfit", "shoes"]
 ALPHA_MATERIALS = {"hair", "eyelashes", "eyes"}
+METALLIC = {"skin": 0.0, "hair": 0.0, "eyes": 0.0, "eyelashes": 0.0, "teeth": 0.0, "shoes": 0.0}  # 나머지(옷)는 1.0 유지
 ROUGHNESS = {"skin": 0.55, "eyes": 0.15, "eyelashes": 0.5, "teeth": 0.4,
              "hair": 0.5, "outfit": 0.75, "shoes": 0.6}
 
@@ -575,7 +577,7 @@ def material_images(mat, src):
     prefix = mat
     if mat == "hair" and HAIR_VARIANT == "short04" and any(TEX_DIR.glob("hair04_base.*")):
         prefix = "hair04"  # short04 전용 H2 결과가 있으면 그것을 쓴다
-    S = (TEX_SIZE, TEX_SIZE)
+    S = (TEX_SIZES.get(mat, TEX_SIZE),) * 2
     bim, bsrc = _load_tex("base", prefix, diffuse)
     if bim is None:
         raise FileNotFoundError(f"기본 텍스처 없음: {mat}")
@@ -612,7 +614,7 @@ def write_glb(final, Jm, textures, out_path):
             "pbrMetallicRoughness": {
                 "baseColorTexture": {"index": tb},
                 "metallicRoughnessTexture": {"index": to},
-                "metallicFactor": 1.0,
+                "metallicFactor": METALLIC.get(mat, 1.0),
                 "roughnessFactor": 1.0,
             },
             "normalTexture": {"index": tn},
