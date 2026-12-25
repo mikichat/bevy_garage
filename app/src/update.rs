@@ -1015,6 +1015,10 @@ mod tests {
         handler: &Handler,
         hits: &std::sync::Mutex<Vec<String>>,
     ) {
+        // On Windows the accepted socket inherits the listener's non-blocking mode.
+        if stream.set_nonblocking(false).is_err() {
+            return;
+        }
         let Ok(clone) = stream.try_clone() else {
             return;
         };
