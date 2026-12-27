@@ -220,7 +220,7 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
         materials[name] = out.add_material(item)
 
     materials: dict[str, int] = {}
-    material("sedan_paint", "Paint_Blue", "Paint_Blue", roughnessFactor=0.17, metallicFactor=0.75)
+    material("sedan_paint", "Paint_Blue", "Paint_Blue", baseColorFactor=[0.009, 0.05, 0.215, 1.0], roughnessFactor=0.28, metallicFactor=0.75)
     paint = out.gltf["materials"][materials["sedan_paint"]]
     paint["extensions"] = {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.03}}
     set_texture(paint, "normal", textures["paint_normal"], 0.16)
@@ -836,6 +836,7 @@ def normalize_and_emit(records: list[Prepared], builder: GlbBuilder, material_in
         for record in group:
             count = len(record.positions)
             # 렌즈 몰딩에 남는 1 mm² 미만의 양면 잔여 삼각형은 시각적으로 불필요하고 면 검사를 방해한다.
+            # 넓이가 0인 삼각형만 버린다. 작은 삼각형을 버리면 이음매와 창틀 둘레에 구멍이 난다.
             face_area = np.linalg.norm(
                 np.cross(
                     record.positions[record.triangles[:, 1]] - record.positions[record.triangles[:, 0]],
@@ -843,7 +844,7 @@ def normalize_and_emit(records: list[Prepared], builder: GlbBuilder, material_in
                 ),
                 axis=1,
             )
-            record.triangles = record.triangles[face_area >= 5.0e-5]
+            record.triangles = record.triangles[face_area > 1.0e-12]
             positions.append(record.positions)
             normals.append(record.normals)
             if has_uv:

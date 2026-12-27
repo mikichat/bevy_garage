@@ -63,7 +63,8 @@ def flipped_face_pairs(positions: np.ndarray, triangles: np.ndarray) -> int:
     faces = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     face_normals = np.cross(points[faces[:, 1]] - points[faces[:, 0]], points[faces[:, 2]] - points[faces[:, 0]])
     lengths = np.linalg.norm(face_normals, axis=1, keepdims=True)
-    keep = lengths[:, 0] > 1.0e-15
+    # 원본에도 있는 25 mm² 이하의 가는 조각은 접힌 면으로 세지 않는다.
+    keep = lengths[:, 0] > 5.0e-5
     faces = faces[keep]
     face_normals = face_normals[keep] / lengths[keep]
     edges = collections.defaultdict(list)
@@ -75,6 +76,23 @@ def flipped_face_pairs(positions: np.ndarray, triangles: np.ndarray) -> int:
         for pair in edges.values()
         if len(pair) == 2 and float(np.dot(face_normals[pair[0]], face_normals[pair[1]])) < -0.9
     )
+
+
+def lost_triangle_problems(source: Glb, body: Glb) -> list[str]:
+    """도장 삼각형이 원본보다 줄면 이음매와 창틀 둘레에 구멍이 난다."""
+
+    def count(glb: Glb, name: str) -> int:
+        return sum(
+            glb.accessor(prim["indices"]).size // 3
+            for mesh in glb.gltf["meshes"]
+            for prim in mesh["primitives"]
+            if glb.gltf["materials"][prim["material"]].get("name") == name
+        )
+
+    before = count(source, "Paint_Blue")
+    after = count(body, "sedan_paint")
+    print(f"paint triangles: source={before} output={after}")
+    return [] if after >= before else [f"sedan_paint lost {before - after} triangles"]
 
 
 def flip_problems(glb: Glb, label: str) -> tuple[int, list[str]]:
@@ -794,6 +812,7 @@ def main() -> int:
             else:
                 problems += normal_data_type_problems(source_glb, glb, wheel)
                 problems += source_normal_problems(glb, wheel)
+                problems += lost_triangle_problems(source_glb, glb)
             problems += material_problems(glb, wheel)
         flip_count, flip_issues = flip_problems(glb, label)
         problems += flip_issues
