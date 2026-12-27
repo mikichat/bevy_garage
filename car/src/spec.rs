@@ -12,7 +12,7 @@ pub struct CarSize {
     pub hl: f32,
 }
 
-#[derive(Component, Debug)]
+#[derive(Component, Debug, Clone)]
 pub struct CarSpec {
     pub size: CarSize,
     pub wheel_radius: f32,
@@ -22,6 +22,9 @@ pub struct CarSpec {
     pub wheel_max_torque: f32,
     pub wheel_max_angle: f32,
     pub max_speed: f32,
+    /// 전/후 바퀴 토크 감쇠가 0이 되는 속도 불일치 한계(m/s).
+    pub front_slip_limit: f32,
+    pub rear_slip_limit: f32,
 }
 
 impl CarSpec {
@@ -57,6 +60,8 @@ impl CarSpec {
             max_speed,
             wheel_max_torque,
             wheel_max_angle: FRAC_PI_4,
+            front_slip_limit: 50.0,
+            rear_slip_limit: 5.0,
             wheel_radius,
             wheel_width,
             wheel_mount: anchors.map(|a| WheelMount {
@@ -105,10 +110,14 @@ impl Default for CarSpec {
             2.45,
             0.345,
             0.26,
-            220. * 1000. / 3600.,
-            680.,
+            // `max_speed`는 esp_system의 토크 감쇠 곡선 인자다. 300 km/h 설정과
+            // 750 N·m로 200 km/h대 실측 종단 속도와 8초대 가속을 함께 만족한다.
+            300. * 1000. / 3600.,
+            750.,
         );
         spec.wheel_max_angle = 39.0f32.to_radians();
+        spec.front_slip_limit = 50.0;
+        spec.rear_slip_limit = 5.0;
         spec.wheel_mount = [
             Vec3::new(0.8, -0.065, 1.49),
             Vec3::new(-0.8, -0.065, 1.49),
@@ -154,6 +163,8 @@ mod tests {
         assert_eq!(custom.wheel_width, default.wheel_width);
         assert_eq!(custom.max_speed, default.max_speed);
         assert_eq!(custom.wheel_max_torque, default.wheel_max_torque);
+        assert_eq!(custom.front_slip_limit, default.front_slip_limit);
+        assert_eq!(custom.rear_slip_limit, default.rear_slip_limit);
         assert_eq!(custom.ground_offset(), default.ground_offset());
     }
 

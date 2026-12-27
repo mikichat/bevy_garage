@@ -24,8 +24,6 @@ pub struct DriveExperiment {
     pub wheel_angular_damping_scale: f32,
     pub downforce_scale: f32,
     pub drag_scale: f32,
-    pub front_slip: f32,
-    pub rear_slip: f32,
     pub allow_wheel_fast_rotation: bool,
 }
 
@@ -36,8 +34,6 @@ impl Default for DriveExperiment {
             wheel_angular_damping_scale: 1.0,
             downforce_scale: 1.0,
             drag_scale: 1.0,
-            front_slip: 50.0,
-            rear_slip: 5.0,
             allow_wheel_fast_rotation: false,
         }
     }
@@ -138,7 +134,13 @@ impl Rig {
         app.insert_resource(experiment);
         app.add_systems(
             Update,
-            (aero_system, experiment_aero, esp_system, experiment_damping),
+            (
+                aero_system,
+                experiment_aero,
+                esp_system,
+                experiment_damping,
+            )
+                .chain(),
         );
         app.world_mut().spawn((
             Transform::from_xyz(0.0, -0.5, 0.0),
@@ -196,6 +198,57 @@ impl Rig {
     pub fn set_velocity(&mut self, linear: Vec3) {
         let mut entity = self.app.world_mut().entity_mut(self.car);
         entity.get_mut::<Velocity>().unwrap().linear = linear;
+    }
+
+    /// 차체 속도와 네 바퀴의 굴림 각속도를 같은 전방 속도로 맞춘다.
+    pub fn set_matching_velocity(&mut self, forward_linear: Vec3) {
+        let (spec, forward, right) = {
+            let entity = self.app.world().entity(self.car);
+            let spec = entity.get::<CarSpec>().expect("car has a spec").clone();
+            let transform = entity.get::<Transform>().copied().expect("car transform");
+            let forward = (transform.rotation * Vec3::Z).normalize_or_zero();
+            let right = (transform.rotation * Vec3::X).normalize_or_zero();
+            (spec, forward, right)
+        };
+        let projection = forward_linear.dot(forward);
+        let angular = right * (projection / spec.wheel_radius);
+        let mut entity = self.app.world_mut().entity_mut(self.car);
+        entity.get_mut::<Velocity>().unwrap().linear = forward_linear;
+        let wheels = entity.get::<CarWheels>().expect("car wheels").entities;
+        for wheel in wheels {
+            self.app
+                .world_mut()
+                .entity_mut(wheel)
+                .get_mut::<Velocity>()
+                .unwrap()
+                .angular = angular;
+        }
+    }
+
+    /// 바퀴 관절은 로컬 좌표를 쓰므로, 원점에서 떨어진 시험장 비교를 위해
+    /// 차체와 바퀴 엔티티를 함께 평행 이동한다.
+    pub fn translate(&mut self, offset: Vec3) {
+        let wheels = self
+            .app
+            .world()
+            .entity(self.car)
+            .get::<CarWheels>()
+            .expect("car wheels")
+            .entities;
+        self.app
+            .world_mut()
+            .entity_mut(self.car)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation += offset;
+        for wheel in wheels {
+            self.app
+                .world_mut()
+                .entity_mut(wheel)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation += offset;
+        }
     }
 
     /// 정지 유지가 걸려 있는지.

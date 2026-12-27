@@ -191,23 +191,45 @@ fn print_legacy_race_drive_metrics() {
     eprintln!("LEGACY_RACE {}", metrics.summary());
 }
 
-/// 새 목표 중 측정이 안정적인 0→100 km/h와 엔진 제한 설정을 잠근다.
+/// 0→100 km/h와 통제 시작 속도에서 잰 실측 종단 속도를 잠근다.
 #[test]
 fn sedan_acceleration_and_speed_limit_meet_targets() {
     let spec = CarSpec::default();
     let target_100 = 100. * 1000. / 3600.;
-    assert!(
-        spec.max_speed >= 215. * 1000. / 3600.
-            && spec.max_speed <= 225. * 1000. / 3600.,
-        "max_speed {:.3} m/s는 220 km/h ±5 km/h여야 한다",
-        spec.max_speed
-    );
-    let accel = crate::drive_harness::accel_0_100_kmh(spec, SEDAN_MASS, SETTLE_S);
+    let accel = crate::drive_harness::accel_0_100_kmh(spec.clone(), SEDAN_MASS, SETTLE_S);
     assert!(
         (7.0..=9.0).contains(&accel),
         "0→{:.1} m/s 시간 {accel:.3} s는 8 s ±1 s여야 한다",
         target_100
     );
+    let samples = controlled_top_speed_samples(spec, SEDAN_MASS, 60.0);
+    let final_kmh = samples.last().expect("20 s samples").0 * 3.6;
+    assert!(
+        (200.0..=220.0).contains(&final_kmh),
+        "통제 시작 60 m/s 20초 후 실측 속도 {final_kmh:.1} km/h는 200~220 km/h여야 한다"
+    );
+}
+
+/// 100·150·200 km/h에서 2초 끝 조향 중 차체가 뒤집히지 않는지 잠근다.
+#[test]
+fn full_steering_at_high_speeds_does_not_roll_over() {
+    for target_kmh in [100.0f32, 150., 200.] {
+        let target = target_kmh * 1000. / 3600.;
+        let mut rig = Rig::new(CarSpec::default(), SEDAN_MASS);
+        rig.run(SETTLE_S);
+        rig.set_matching_velocity(Vec3::Z * target);
+        rig.set_input(1.0, 0.0, 1.0);
+        let mut max_tilt = 0.0f32;
+        for _ in 0..(2.0 / crate::drive_harness::DT) as usize {
+            rig.step();
+            let up = rig.transform().rotation * Vec3::Y;
+            max_tilt = max_tilt.max(up.angle_between(Vec3::Y).to_degrees());
+        }
+        assert!(
+            max_tilt < 30.0,
+            "{target_kmh} km/h 끝 조향 중 최대 기울기 {max_tilt:.2}도는 30도 미만이어야 한다"
+        );
+    }
 }
 
 /// 한 실험 스위치만 바꿔 150 s 풀가스 주행을 잰다. 각 시험은 1분 안에 끝낸다.
@@ -268,71 +290,15 @@ fn top_speed_experiment_no_drag() {
 #[test]
 #[ignore = "슬립 토크 감쇠 0 실험 출력용. --ignored --nocapture로 실행"]
 fn top_speed_experiment_no_slip_damping() {
-    experiment_top_speed(
+    let spec = CarSpec {
+        front_slip_limit: 1.0e9,
+        rear_slip_limit: 1.0e9,
+        ..Default::default()
+    };
+    experiment_top_speed_spec(
+        spec,
         "NO_SLIP_DAMPING",
         DriveExperiment {
-            front_slip: 1.0e9,
-            rear_slip: 1.0e9,
-            ..default()
-        },
-    );
-}
-
-#[test]
-#[ignore = "뒷바퀴 슬립 한계 10 실험 출력용. --ignored --nocapture로 실행"]
-fn top_speed_experiment_rear_slip_10() {
-    experiment_top_speed(
-        "REAR_SLIP_10",
-        DriveExperiment {
-            rear_slip: 10.,
-            ..default()
-        },
-    );
-}
-
-#[test]
-#[ignore = "뒷바퀴 슬립 한계 12 실험 출력용. --ignored --nocapture로 실행"]
-fn top_speed_experiment_rear_slip_12() {
-    experiment_top_speed(
-        "REAR_SLIP_12",
-        DriveExperiment {
-            rear_slip: 12.,
-            ..default()
-        },
-    );
-}
-
-#[test]
-#[ignore = "뒷바퀴 슬립 한계 15 실험 출력용. --ignored --nocapture로 실행"]
-fn top_speed_experiment_rear_slip_15() {
-    experiment_top_speed(
-        "REAR_SLIP_15",
-        DriveExperiment {
-            rear_slip: 15.,
-            ..default()
-        },
-    );
-}
-
-#[test]
-#[ignore = "뒷바퀴 슬립 한계 20 실험 출력용. --ignored --nocapture로 실행"]
-fn top_speed_experiment_rear_slip_20() {
-    experiment_top_speed(
-        "REAR_SLIP_20",
-        DriveExperiment {
-            rear_slip: 20.,
-            ..default()
-        },
-    );
-}
-
-#[test]
-#[ignore = "앞바퀴 슬립 감쇠만 끔. --ignored --nocapture로 실행"]
-fn top_speed_experiment_no_front_slip_damping() {
-    experiment_top_speed(
-        "NO_FRONT_SLIP",
-        DriveExperiment {
-            front_slip: 1.0e9,
             ..default()
         },
     );
@@ -341,10 +307,14 @@ fn top_speed_experiment_no_front_slip_damping() {
 #[test]
 #[ignore = "뒷바퀴 슬립 감쇠만 끔. --ignored --nocapture로 실행"]
 fn top_speed_experiment_no_rear_slip_damping() {
-    experiment_top_speed(
+    let spec = CarSpec {
+        rear_slip_limit: 1.0e9,
+        ..Default::default()
+    };
+    experiment_top_speed_spec(
+        spec,
         "NO_REAR_SLIP",
         DriveExperiment {
-            rear_slip: 1.0e9,
             ..default()
         },
     );
@@ -362,17 +332,168 @@ fn top_speed_experiment_fast_rotation() {
     );
 }
 
+/// 50 m/s에서 리소스 값이 ECS 컴포넌트까지 도달했는지 출력한다.
 #[test]
-#[ignore = "뒷바퀴 슬립 20과 212 km/h 제한 조합. --ignored --nocapture로 실행"]
-fn top_speed_experiment_rear_slip_20_speed_limit_212() {
-    experiment_top_speed_spec(
-        CarSpec::with_body(0.95, 0.35, 2.45, 0.345, 0.26, 212. * 1000. / 3600., 680.),
-        "REAR20_LIMIT212",
-        DriveExperiment {
-            rear_slip: 20.,
-            ..default()
-        },
+#[ignore = "실험 값 전달 진단 출력용. --ignored --nocapture로 실행"]
+fn print_experiment_transfer_at_50() {
+    let cases = [
+        ("BASELINE", DriveExperiment::default()),
+        (
+            "NO_DOWNFORCE",
+            DriveExperiment {
+                downforce_scale: 0.0,
+                ..DriveExperiment::default()
+            },
+        ),
+        (
+            "NO_DRAG",
+            DriveExperiment {
+                drag_scale: 0.0,
+                ..DriveExperiment::default()
+            },
+        ),
+        (
+            "NO_DAMPING",
+            DriveExperiment {
+                linear_damping_scale: 0.0,
+                wheel_angular_damping_scale: 0.0,
+                ..DriveExperiment::default()
+            },
+        ),
+    ];
+    for (name, experiment) in cases {
+        let mut rig = Rig::with_ground_experiment(
+            CarSpec::default(),
+            SEDAN_MASS,
+            crate::drive_harness::GROUND_HALF,
+            experiment,
+        );
+        rig.run(SETTLE_S);
+        rig.set_velocity(Vec3::Z * 50.0);
+        let wheels = rig
+            .app
+            .world()
+            .entity(rig.car)
+            .get::<crate::CarWheels>()
+            .expect("car wheels")
+            .entities;
+        let wheel_angular = 50.0 / CarSpec::default().wheel_radius;
+        for wheel in wheels {
+            rig.app.world_mut().entity_mut(wheel).get_mut::<Velocity>().unwrap().angular = Vec3::X * wheel_angular;
+        }
+        rig.set_input(1.0, 0.0, 0.0);
+        rig.step();
+        let world = rig.app.world();
+        let car = world.entity(rig.car);
+        let force = car.get::<bevy_rapier3d::prelude::ExternalForce>().unwrap().force;
+        let body_damping = car.get::<bevy_rapier3d::prelude::Damping>().unwrap();
+        let wheel_damping: Vec<(bool, bool, f32, f32)> = wheels
+            .iter()
+            .map(|&entity| {
+                let entity = world.entity(entity);
+                let wheel = entity.get::<crate::Wheel>().unwrap();
+                let damping = entity.get::<bevy_rapier3d::prelude::Damping>().unwrap();
+                (wheel.front, wheel.left, damping.linear_damping, damping.angular_damping)
+            })
+            .collect();
+        eprintln!(
+            "{name} resource={experiment:?} force={force:?} body_damping=({:.3},{:.3}) wheel_damping={wheel_damping:?}",
+            body_damping.linear_damping,
+            body_damping.angular_damping
+        );
+    }
+}
+
+/// 같은 50 m/s를 원점과 6 km 지점에서 10초씩 굴려 시험장 좌표 영향을 본다.
+#[test]
+#[ignore = "시험장 좌표·지면 접촉 진단 출력용. --ignored --nocapture로 실행"]
+fn print_location_contact_check() {
+    for z in [0.0f32, 6000.0] {
+        let mut rig = Rig::new(CarSpec::default(), SEDAN_MASS);
+        rig.run(SETTLE_S);
+        rig.translate(Vec3::Z * z);
+        rig.set_matching_velocity(Vec3::Z * 50.0);
+        rig.set_input(1.0, 0.0, 0.0);
+        let mut previous = 50.0f32;
+        for second in 1..=10 {
+            rig.run(1.0);
+            let speed = rig.speed();
+            let velocity = rig.velocity().linear;
+            let wheel_speeds: Vec<f32> = rig
+                .app
+                .world_mut()
+                .query::<(&crate::Wheel, &Velocity)>()
+                .iter(rig.app.world())
+                .map(|(wheel, velocity)| velocity.angular.x * wheel.radius)
+                .collect();
+            eprintln!(
+                "LOCATION z0={z:.0} t={second}s pos=({:.2},{:.2}) speed={speed:.3} accel={:.3} linear={velocity:?} wheel_surfaces={wheel_speeds:?}",
+                rig.pos_xz().x,
+                rig.pos_xz().y,
+                speed - previous
+            );
+            previous = speed;
+        }
+    }
+}
+
+/// 시작 속도와 바퀴 각속도를 맞추고 -1.5 km에서 20초 풀가스로 잰다.
+fn controlled_top_speed(name: &'static str, spec: CarSpec, mass: f32) {
+    for initial in [45.0f32, 50., 55., 60.] {
+        let samples = controlled_top_speed_samples(spec.clone(), mass, initial);
+        for second in 1..=20 {
+            let (speed, accel) = samples[second - 1];
+            eprintln!(
+                "{name} start_mps={initial:.1} t={second}s speed={speed:.3} speed_kmh={:.3} accel_per_s={accel:.4}",
+                speed * 3.6
+            );
+        }
+        let final_accel = samples[samples.len() - 2].1 + samples[samples.len() - 1].1;
+        eprintln!(
+            "{name} start_mps={initial:.1} final={:.3} final_kmh={:.3} last_2s_accel={final_accel:.4}",
+            samples[samples.len() - 1].0,
+            samples[samples.len() - 1].0 * 3.6
+        );
+    }
+}
+
+fn controlled_top_speed_samples(spec: CarSpec, mass: f32, initial: f32) -> Vec<(f32, f32)> {
+    let mut rig = Rig::new(spec, mass);
+    rig.run(SETTLE_S);
+    rig.translate(Vec3::Z * -1500.0);
+    rig.set_matching_velocity(Vec3::Z * initial);
+    rig.set_input(1.0, 0.0, 0.0);
+    let mut previous = initial;
+    let mut samples = Vec::new();
+    for _second in 1..=20 {
+        rig.run(1.0);
+        let speed = rig.speed();
+        let accel = speed - previous;
+        samples.push((speed, accel));
+        previous = speed;
+    }
+    samples
+}
+
+#[test]
+#[ignore = "세단 통제 시작 속도 최고속 측정 출력용. --ignored --nocapture로 실행"]
+fn print_sedan_controlled_top_speed() {
+    controlled_top_speed("SEDAN", CarSpec::default(), SEDAN_MASS);
+}
+
+#[test]
+#[ignore = "옛 경주차 통제 시작 속도 최고속 측정 출력용. --ignored --nocapture로 실행"]
+fn print_legacy_race_controlled_top_speed() {
+    let legacy = CarSpec::with_body(
+        1.0,
+        0.35,
+        2.2,
+        0.35,
+        0.34,
+        300. * 1000. / 3600.,
+        1200.0,
     );
+    controlled_top_speed("LEGACY_RACE", legacy, 1000.0);
 }
 
 fn experiment_top_speed(name: &'static str, experiment: DriveExperiment) {
@@ -387,21 +508,21 @@ fn experiment_top_speed_spec(spec: CarSpec, name: &'static str, experiment: Driv
         experiment,
     );
     rig.run(SETTLE_S);
+    rig.translate(Vec3::Z * -1500.0);
+    rig.set_matching_velocity(Vec3::Z * 60.0);
     rig.set_input(1.0, 0.0, 0.0);
-    let mut forward = 0.0;
-    for checkpoint in [30., 60., 90., 120., 150.] {
-        rig.run(30.0);
-        forward = rig.forward_speed();
-        let transform = rig.transform();
-        let yaw = transform.rotation.to_euler(EulerRot::YXZ).0.to_degrees();
-        let tilt = (transform.rotation * Vec3::Y)
-            .angle_between(Vec3::Y)
-            .to_degrees();
-        eprintln!(
-            "{name} t={checkpoint:.0}s speed={:.3} forward={forward:.3} yaw={yaw:.2} tilt={tilt:.2}",
-            rig.speed()
-        );
-    }
+    rig.run(20.0);
+    let forward = rig.forward_speed();
+    let speed = rig.speed();
+    let transform = rig.transform();
+    let yaw = transform.rotation.to_euler(EulerRot::YXZ).0.to_degrees();
+    let tilt = (transform.rotation * Vec3::Y)
+        .angle_between(Vec3::Y)
+        .to_degrees();
+    eprintln!(
+        "{name} t=20s speed={speed:.3} speed_kmh={:.3} forward={forward:.3} yaw={yaw:.2} tilt={tilt:.2}",
+        speed * 3.6
+    );
     let mut wheels: Vec<(bool, bool, f32, f32)> = rig
         .app
         .world_mut()

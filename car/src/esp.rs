@@ -7,8 +7,6 @@ use crate::hold::{advance_hold, hold_damping, should_freeze, HOLD_LOOKAHEAD, HOL
 use crate::{Car, CarSpec, CarWheels, Wheel};
 use bevy_rapier3d::plugin::{RapierContext, ReadRapierContext};
 
-use crate::drive_harness::DriveExperiment;
-
 /// 공기저항·하향력과 구름 저항을 차체 힘으로 쓴다. 이 시스템이 `force.force`를 매 프레임 대입하므로 구름 저항도 여기서 더한다.
 pub fn aero_system(
     mut car_query: Query<
@@ -145,12 +143,10 @@ pub fn esp_system(
     rigid_bodies: Query<(&RigidBody, &Velocity)>,
     rapier: ReadRapierContext,
     mut commands: Commands,
-    experiment: Option<Res<DriveExperiment>>,
     #[cfg(feature = "graphics")] car_res: Option<Res<crate::CarRes>>,
     #[cfg(feature = "graphics")] mut gizmos: Option<Gizmos>,
 ) {
     let d_seconds = time.delta_secs();
-    let experiment = experiment.map(|experiment| *experiment);
     let started: Vec<(Entity, Entity)> = collisions
         .read()
         .filter_map(|event| match *event {
@@ -256,8 +252,7 @@ pub fn esp_system(
             let velocity_slip = (radius_vel[0] - v.linear[2], radius_vel[2] + v.linear[0]);
             let slip_sq = (velocity_slip.0.powi(2) + velocity_slip.1.powi(2)).sqrt();
             if wheel.front {
-                let max_slip =
-                    experiment.as_ref().map_or(50., |experiment| experiment.front_slip);
+                let max_slip = spec.front_slip_limit;
                 let slip_sq_x: f32 = match slip_sq / max_slip {
                     x if x >= 1. => 0.,
                     x => 1. - x,
@@ -281,7 +276,7 @@ pub fn esp_system(
 
                 j.data.as_mut().set_local_basis1(quat);
             } else {
-                let max_slip = experiment.as_ref().map_or(5., |experiment| experiment.rear_slip);
+                let max_slip = spec.rear_slip_limit;
                 let slip_sq_x: f32 = match slip_sq / max_slip {
                     x if x >= 1. => 0.,
                     x => 1. - x,
