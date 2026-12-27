@@ -195,8 +195,8 @@ pub enum CameraFollowView {
 fn follow_props_by_mode(mode: &CameraFollowView) -> (Vec3, Vec3) {
     let look_from = match mode {
         // 세단 차체 원점 기준: 운전석은 왼쪽(+X), 유리 바로 뒤에 둔다.
-        CameraFollowView::Windshield => Vec3::new(0.37, 0.84, -0.25),
-        CameraFollowView::Driver => Vec3::new(0.37, 0.84, -0.25),
+        CameraFollowView::Windshield => Vec3::new(0.37, 0.84, -0.03),
+        CameraFollowView::Driver => Vec3::new(0.37, 0.84, -0.03),
         CameraFollowView::Near => Vec3::new(0., 2., -5.),
         CameraFollowView::Mid => Vec3::new(0., 3., -10.),
         CameraFollowView::Far => Vec3::new(0., 5., -20.),

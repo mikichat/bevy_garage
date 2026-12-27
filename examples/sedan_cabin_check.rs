@@ -99,8 +99,8 @@ fn place_shot_camera(
             is_active: true,
             ..default()
         },
-            Transform::from_translation(Vec3::new(2.8, 1.0, -2.5))
-                .looking_at(Vec3::new(0.8, 0.7, -0.2), Vec3::Y),
+        Transform::from_translation(Vec3::new(2.8, 1.0, -2.5))
+            .looking_at(Vec3::new(0.8, 0.7, -0.2), Vec3::Y),
         ShotCamera,
         ChildOf(car),
     ));
@@ -181,13 +181,20 @@ fn shoot_and_exit(
             } else {
                 now + 0.35 - now % 0.35
             };
-            run.pending.push((next_on + 0.05, "sedan_cabin_lights_rear"));
+            run.pending
+                .push((next_on + 0.05, "sedan_cabin_lights_rear"));
             run.phase = 6;
         }
         (6, s) if s >= 9.5 => {
+            camera.translation = Vec3::new(0.37, 0.84, -0.03);
+            camera.look_at(Vec3::new(0.37, 0.45, 0.10), Vec3::Y);
+            run.pending.push((now + 0.6, "sedan_cabin_driver_view"));
+            run.phase = 7;
+        }
+        (7, s) if s >= 10.5 => {
             println!("SEDAN_CABIN_OK");
             exit.write(AppExit::Success);
-            run.phase = 7;
+            run.phase = 8;
         }
         _ => {}
     }
@@ -222,14 +229,7 @@ fn main() {
     open_world_app(&mut app)
         .add_systems(PreUpdate, ignore_focus)
         .add_systems(PreUpdate, control_sedan.after(InputSystems))
-        .add_systems(
-            Update,
-            (
-                place_shot_camera,
-                shoot_and_exit,
-                select_cameras,
-            ),
-        )
+        .add_systems(Update, (place_shot_camera, shoot_and_exit, select_cameras))
         .add_systems(Last, (remove_hud, select_cameras));
     app.run();
 }
