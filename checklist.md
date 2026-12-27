@@ -249,7 +249,9 @@
 
 ## 18. 속도에 따라 둔감해지는 조향 (2026-12-27)
 
-- [ ] 조향식 `1 / (1 + (v/10)²)` 적용과 단위 시험 (steer-core, MCode)
-- [ ] 속도별 조향 반응 측정 시험, 옛 식 기준값 (steer-measure, MCode)
-- [ ] 영향 범위 조사 (steer-survey, Haiku, 읽기 전용)
-- [ ] 병합, 전후 비교, 전체 시험, `open_world_check`, 푸시
+- [x] 조향식 `1 / (1 + (v/10)²)` 적용과 단위 시험 (steer-core, MCode)
+- [x] 속도별 조향 반응 측정 시험, 옛 식 기준값 (steer-measure, MCode)
+- [x] 영향 범위 조사 (steer-survey, Haiku, 읽기 전용)
+- [x] 병합, 전후 비교, 전체 시험 471개 통과, clippy 경고 0, `open_world_check` 4회 PASS, 푸시
+- [x] `open_world_check`가 창 포커스를 잃으면 멈추던 문제 수정
+- [ ] 사용자가 직접 몰아 감도 확인
