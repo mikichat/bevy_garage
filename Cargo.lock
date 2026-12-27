@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_garage_app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bevy",
  "bevy_garage",
