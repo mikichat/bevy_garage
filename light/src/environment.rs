@@ -9,8 +9,8 @@ use bevy::{
     },
 };
 
-/// 필터링용 큐브맵 한 면 크기. 64 픽셀은 차체 반사에는 충분하고 GPU 비용이 작다.
-const CUBEMAP_SIZE: u32 = 64;
+/// 필터링용 큐브맵 한 면 크기. 128 픽셀은 차체 반사에는 충분하고 GPU 비용이 작다.
+const CUBEMAP_SIZE: u32 = 128;
 /// PBR 환경 조명 강도(cd/m²). 하늘·지평선·땅의 반사를 보이게 하는 값이다.
 pub const ENVIRONMENT_LIGHT_INTENSITY: f32 = 600.;
 /// 환경 확산광이 주변광 역할을 하므로 기존 주변광은 대부분 내린다.
@@ -86,7 +86,7 @@ pub fn add_environment_lighting_to_cameras(
     }
 }
 
-/// 태양·하늘·지평선 건물 띠·땅을 담은 64px 큐브맵을 만든다.
+/// 태양·하늘·지평선 건물 띠·땅을 담은 큐브맵을 만든다.
 fn sky_cubemap(size: u32) -> Image {
     let base = cubemap_colors(size);
     let data = encode_cube_mips(&base, size);
@@ -212,8 +212,8 @@ fn cubemap_face_direction(face: u32, u: f32, v: f32) -> Vec3 {
 fn sky_color(direction: Vec3) -> Vec3 {
     let direction = direction.normalize_or_zero();
     let up = direction.y;
-    let zenith = srgb_hex("3b6ecb");
-    let horizon = srgb_hex("a9dcf6");
+    let zenith = srgb_hex("4a74b8");
+    let horizon = srgb_hex("ccd6df");
     let ground = srgb_hex("26292e");
     let mut color = if up >= 0. {
         horizon.lerp(zenith, up.powf(0.65))
