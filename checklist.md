@@ -276,10 +276,10 @@
 
 목표: 경주차 대신 실내까지 있는 일반 세단을 몰고, 달리는 느낌도 일반 세단이 되게 한다. 모델은 사용자가 내려받기를 승인한 "Executive Sedan"(vinish.dev, CC BY 4.0)을 손질해 쓴다.
 
-- [ ] 모델 손질과 GLB 생성: `tools/sedan`, `assets/sedan.glb`, `assets/sedan_wheel.glb` (sedan-model, MCode)
-- [ ] 세단 크기·무게·가속·최고 속도와 새 GLB 연결: `car/src` (sedan-drive, MCode)
-- [ ] 도장·크롬·유리에 하늘이 비치는 환경 반사 (sedan-light, MCode)
-- [ ] 브레이크등·방향지시등, 운전대 회전, 앉은 운전자: `world/src/player_car.rs` (sedan-cabin, MCode)
-- [ ] 경주차 치수·이름을 가정한 곳 조사 (Haiku, 읽기 전용)
-- [ ] 앉은 자세에 필요한 뼈대·좌석 좌표 조사 (Haiku, 읽기 전용)
+- [x] 모델 손질과 GLB 생성: `tools/sedan`, `assets/sedan.glb`, `assets/sedan_wheel.glb` (sedan-model, Codex)
+- [ ] 세단 크기·무게·가속·최고 속도와 새 GLB 연결: `car/src` (sedan-drive, Codex)
+- [ ] 도장·크롬·유리에 하늘이 비치는 환경 반사 (sedan-light, Codex)
+- [ ] 브레이크등·방향지시등, 운전대 회전, 앉은 운전자: `world/src/player_car.rs` (sedan-cabin, Codex)
+- [x] 경주차 치수·이름을 가정한 곳 조사 (Haiku, 읽기 전용)
+- [x] 앉은 자세에 필요한 뼈대·좌석 좌표 조사 (Haiku, 읽기 전용)
 - [ ] 병합, 전체 시험, clippy, `open_world_check`, 화면 확인, 푸시
