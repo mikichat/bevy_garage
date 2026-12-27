@@ -1,23 +1,17 @@
-// 세단 실내·조향·등화 상태를 여섯 시점으로 저장하고 스스로 끝내는 확인 예제
-//! Open-world start car을 세단 상태가 준비될 때까지 기다린 뒤 촬영한다.
-//! 결과는 `target/sedan_cabin_*.png`에 저장된다.
+// 세단 실내·조향·등화를 차에 붙은 전용 카메라로 촬영하고 스스로 끝내는 예제
+//! `target/sedan_cabin_*.png`에 HUD 없는 여섯 장을 저장한다.
 //!
 //!     cargo run --example sedan_cabin_check
 
 use bevy::{
+    input::InputSystems,
     prelude::*,
     render::view::screenshot::{save_to_disk, Screenshot},
-    window::{Window, WindowPlugin, WindowResolution},
+    window::{Window, WindowFocused, WindowPlugin, WindowResolution},
 };
 use bevy_garage::open_world_app;
-use bevy_garage_camera::{
-    camera_controller_system, CameraConfig, CameraFollowView, CameraLook, CameraMode,
-    CarCameraPlugin,
-};
 use bevy_garage_car::Player;
-use bevy::input::InputSystems;
-use bevy::window::WindowFocused;
-use bevy_garage_world::{SedanCabin, SedanDriver};
+use bevy_garage_world::{signal_blink_on, SedanCabin, SedanDriver};
 
 const OUT_DIR: &str = "target";
 const READY_TIMEOUT_SECS: f32 = 30.;
@@ -29,65 +23,35 @@ struct Run {
     ready: Option<f32>,
     phase: usize,
     pending: Vec<(f32, &'static str)>,
+    side_scheduled: bool,
 }
 
-#[derive(Resource, Default)]
-struct FreeCamera(Option<Vec3>);
+#[derive(Component)]
+struct ShotCamera;
 
-#[derive(Resource, Default)]
-struct HideHead(bool);
-
-fn place_free_camera(
-    offset: Option<Res<FreeCamera>>,
-    player: Query<&Transform, (With<Player>, Without<Camera>)>,
-    mut cameras: Query<&mut Transform, (With<Camera>, Without<Player>)>,
-) {
-    let Some(offset) = offset.as_ref().and_then(|state| state.0) else {
-        return;
-    };
-    let Ok(car) = player.single() else {
-        return;
-    };
-    let Ok(mut camera) = cameras.single_mut() else {
-        return;
-    };
-    camera.translation = car.translation + offset;
-    camera.look_at(car.translation + Vec3::new(0., 0.45, 0.), Vec3::Y);
+fn ignore_focus(mut events: ResMut<Messages<WindowFocused>>) {
+    events.clear();
 }
 
-fn hide_driver_head(hide: Res<HideHead>, mut parts: Query<(&Name, &mut Visibility)>) {
-    for (name, mut visibility) in &mut parts {
-        let lower = name.as_str().to_ascii_lowercase();
-        let target = if hide.0 && (lower.contains("head") || lower.contains("hair")) {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-        if *visibility != target {
-            *visibility = target;
-        }
+fn remove_hud(mut commands: Commands, roots: Query<(Entity, &Node), Without<ChildOf>>) {
+    for (entity, _) in &roots {
+        commands.entity(entity).try_despawn();
     }
 }
 
-fn control_sedan(time: Res<Time>, run: Res<Run>, mut keys: ResMut<ButtonInput<KeyCode>>) {
-    let Some(ready) = run.ready else {
-        return;
-    };
-    let since = time.elapsed_secs() - ready;
-    // 정지 촬영 구간에서는 페달을 두고, 좌우 꺾기에서만 전진 입력을 준다.
-    match since {
-        0.0..=2.4 => set_keys(&mut keys, (true, false, false, false)),
-        2.5..=4.4 => set_keys(&mut keys, (true, false, true, false)),
-        4.5..=6.4 => set_keys(&mut keys, (true, false, false, true)),
-        _ => set_keys(&mut keys, (false, true, false, false)),
-    };
+fn select_cameras(
+    mut cameras: Query<&mut Camera, Without<ShotCamera>>,
+    mut shot: Query<&mut Camera, With<ShotCamera>>,
+) {
+    for mut camera in &mut cameras {
+        camera.is_active = false;
+    }
+    for mut camera in &mut shot {
+        camera.is_active = true;
+    }
 }
 
-/// Arrow keys in game order: gas, brake, left, right.
-fn set_keys(
-    keys: &mut ButtonInput<KeyCode>,
-    (gas, brake, left, right): (bool, bool, bool, bool),
-) {
+fn set_keys(keys: &mut ButtonInput<KeyCode>, (gas, brake, left, right): (bool, bool, bool, bool)) {
     for (key, pressed) in [
         (KeyCode::ArrowUp, gas),
         (KeyCode::ArrowDown, brake),
@@ -102,105 +66,125 @@ fn set_keys(
     }
 }
 
-fn ignore_focus(mut events: ResMut<Messages<WindowFocused>>) {
-    events.clear();
+fn control_sedan(time: Res<Time>, run: Res<Run>, mut keys: ResMut<ButtonInput<KeyCode>>) {
+    let Some(ready) = run.ready else {
+        return;
+    };
+    match time.elapsed_secs() - ready {
+        0.0..=2.4 => set_keys(&mut keys, (true, false, false, false)),
+        2.5..=4.4 => set_keys(&mut keys, (true, false, true, false)),
+        4.5..=6.4 => set_keys(&mut keys, (true, false, false, true)),
+        _ => set_keys(&mut keys, (false, true, true, false)),
+    }
 }
-#[allow(clippy::too_many_arguments)]
+
+fn place_shot_camera(
+    mut cars: Query<(Entity, &mut Transform), With<Player>>,
+    mut commands: Commands,
+    mut run: ResMut<Run>,
+) {
+    let Ok((car, mut car_transform)) = cars.single_mut() else {
+        return;
+    };
+    if run.phase > 0 {
+        return;
+    }
+    // 왼쪽 밖 3m가 건물에 가리지 않도록 예제 차만 도로 중앙 쪽으로 옮긴다.
+    car_transform.translation = Vec3::new(0., car_transform.translation.y, 0.);
+    commands.spawn((
+        Name::new("sedan-shot-camera"),
+        Camera3d::default(),
+        Camera {
+            order: 100,
+            is_active: true,
+            ..default()
+        },
+            Transform::from_translation(Vec3::new(2.8, 1.0, -2.5))
+                .looking_at(Vec3::new(0.8, 0.7, -0.2), Vec3::Y),
+        ShotCamera,
+        ChildOf(car),
+    ));
+    run.phase = 1;
+}
+
 fn shoot_and_exit(
     mut commands: Commands,
     time: Res<Time>,
-    mut config: ResMut<CameraConfig>,
-    mut look: ResMut<CameraLook>,
-    mut free: ResMut<FreeCamera>,
-    mut head: ResMut<HideHead>,
-    cars: Query<(Entity, &SedanCabin, &SedanDriver)>,
+    mut shot_camera: Query<&mut Transform, With<ShotCamera>>,
+    cabins: Query<(&SedanCabin, &SedanDriver)>,
     mut run: ResMut<Run>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let now = time.elapsed_secs();
     let start = *run.start.get_or_insert(now);
     if run.ready.is_none() {
-        if cars.iter().any(|(_, cabin, driver)| {
+        if cabins.iter().any(|(cabin, driver)| {
             cabin.steering.is_some() && cabin.brake.is_some() && driver.joints.is_some()
         }) {
             run.ready = Some(now);
         } else if now - start > READY_TIMEOUT_SECS {
-            eprintln!("SEDAN_CABIN nodes or driver rig were not ready in {READY_TIMEOUT_SECS} s");
+            eprintln!("SEDAN_CABIN not ready within {READY_TIMEOUT_SECS} s");
             exit.write(AppExit::error());
         }
         return;
     }
-    // 카메라를 바꾼 프레임이 아니라 다음 프레임을 저장해 실제 카메라 자세를 담는다.
-    let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut run.pending)
-        .into_iter()
-        .partition(|(due, _)| now >= *due);
-    run.pending = later;
-    for (_, name) in due {
-            save(&mut commands, name);
-    }
-    let since = now - run.ready.expect("ready time was just set");
     if now - start > TOTAL_TIMEOUT_SECS {
         eprintln!("SEDAN_CABIN run exceeded {TOTAL_TIMEOUT_SECS} s");
         exit.write(AppExit::error());
         return;
     }
+    if let Some(index) = run.pending.iter().position(|(due, _)| now >= *due) {
+        let (_, name) = run.pending.remove(index);
+        save(&mut commands, name);
+    }
+    let Some(ready) = run.ready else {
+        return;
+    };
+    let since = now - ready;
+    if run.phase == 1 && !run.side_scheduled {
+        run.pending.push((now + 0.6, "sedan_cabin_side_outside"));
+        run.side_scheduled = true;
+    }
+    let Ok(mut camera) = shot_camera.single_mut() else {
+        return;
+    };
     match (run.phase, since) {
-        (0, s) if s >= 2.5 => {
-            config.chase();
-            *look = CameraLook::default();
-            free.0 = None;
-            *look = CameraLook::default();
-            free.0 = None;
-            run.pending.push((now + 0.6, "sedan_cabin_side_outside"));
-            run.phase = 1;
-        }
-        (1, s) if s >= 3.5 => {
-            config.mode = CameraMode::Follow(
-                CameraFollowView::Windshield,
-                Vec3::new(0.20, 0.78, -0.05),
-                Vec3::new(0.20, 0.62, 0.90),
-            );
-            *look = CameraLook::default();
-            free.0 = None;
-            head.0 = true;
-            *look = CameraLook::default();
-            free.0 = None;
+        (1, s) if s >= 2.5 => {
+            camera.translation = Vec3::new(0.37, 1.15, 2.50);
+            camera.look_at(Vec3::new(0.37, 0.55, -0.15), Vec3::Y);
             run.pending.push((now + 0.6, "sedan_cabin_front_outside"));
             run.phase = 2;
         }
-        (2, s) if s >= 4.5 => {
-            config.driver();
-            *look = CameraLook::default();
-            free.0 = None;
-            head.0 = true;
-            run.pending.push((now + 0.6, "sedan_cabin_interior"));
+        (2, s) if s >= 3.5 => {
+            camera.translation = Vec3::new(-0.75, 0.85, -0.25);
+            camera.look_at(Vec3::new(0.37, 0.72, -0.25), Vec3::Y);
+            run.pending.push((now + 0.6, "sedan_cabin_passenger_view"));
             run.phase = 3;
         }
-        (3, s) if s >= 6.0 => {
-            config.chase();
-            *look = CameraLook::default();
-            free.0 = None;
-            head.0 = false;
+        (3, s) if s >= 5.0 => {
+            camera.translation = Vec3::new(0., 0.85, 3.0);
+            camera.look_at(Vec3::new(0., 0.40, 1.0), Vec3::Y);
             run.pending.push((now + 0.6, "sedan_cabin_turn_left"));
             run.phase = 4;
         }
-        (4, s) if s >= 7.5 => {
-            config.chase();
-            *look = CameraLook::default();
-            free.0 = None;
-            head.0 = false;
+        (4, s) if s >= 6.5 => {
+            camera.translation = Vec3::new(0., 0.85, 3.0);
+            camera.look_at(Vec3::new(0., 0.40, 1.0), Vec3::Y);
             run.pending.push((now + 0.6, "sedan_cabin_turn_right"));
             run.phase = 5;
         }
-        (5, s) if s >= 9.0 => {
-            config.chase();
-            *look = CameraLook::default();
-            free.0 = None;
-            head.0 = false;
-            run.pending.push((now + 0.6, "sedan_cabin_lights_rear"));
+        (5, s) if s >= 8.0 => {
+            camera.translation = Vec3::new(0., 1.20, -4.20);
+            camera.look_at(Vec3::new(0., 0.35, -0.80), Vec3::Y);
+            let next_on = if signal_blink_on(now) {
+                now
+            } else {
+                now + 0.35 - now % 0.35
+            };
+            run.pending.push((next_on + 0.05, "sedan_cabin_lights_rear"));
             run.phase = 6;
         }
-        (6, s) if s >= 10.0 => {
+        (6, s) if s >= 9.5 => {
             println!("SEDAN_CABIN_OK");
             exit.write(AppExit::Success);
             run.phase = 7;
@@ -220,44 +204,32 @@ fn save(commands: &mut Commands, name: &str) {
 fn main() {
     std::fs::create_dir_all(OUT_DIR).expect("create the target folder");
     let mut app = App::new();
-    app.add_plugins((
-        DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Bevy Garage — Sedan Cabin Check".to_string(),
-                resolution: WindowResolution::new(1280, 720),
-                ..default()
-            }),
+    app.add_plugins((DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            title: "Bevy Garage — Sedan Cabin Check".to_string(),
+            resolution: WindowResolution::new(1280, 720),
             ..default()
         }),
-        CarCameraPlugin,
-    ))
-    .insert_resource(Run {
-        start: None,
-        ready: None,
-        phase: 0,
-        pending: Vec::new(),
-    })
-    .init_resource::<FreeCamera>()
-    .init_resource::<HideHead>();
+        ..default()
+    }),))
+        .insert_resource(Run {
+            start: None,
+            ready: None,
+            phase: 0,
+            pending: Vec::new(),
+            side_scheduled: false,
+        });
     open_world_app(&mut app)
+        .add_systems(PreUpdate, ignore_focus)
+        .add_systems(PreUpdate, control_sedan.after(InputSystems))
         .add_systems(
             Update,
             (
+                place_shot_camera,
                 shoot_and_exit,
+                select_cameras,
             ),
         )
-        .add_systems(PreUpdate, ignore_focus)
-        .add_systems(PreUpdate, control_sedan.after(InputSystems));
-    app.add_systems(
-        Update,
-        (
-            place_free_camera
-                .after(shoot_and_exit)
-                .after(camera_controller_system),
-            hide_driver_head
-                .after(shoot_and_exit)
-                .after(camera_controller_system),
-        ),
-    );
+        .add_systems(Last, (remove_hud, select_cameras));
     app.run();
 }

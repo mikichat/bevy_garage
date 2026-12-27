@@ -552,6 +552,29 @@ fn write_joint(
     }
 }
 
+fn hero_joint_global(
+    entity: Entity,
+    transforms: &mut Query<&mut Transform>,
+    parents: &Query<&ChildOf>,
+) -> Transform {
+    let local = transforms.get(entity).expect("posed hero joint exists");
+    let local = Transform {
+        translation: local.translation,
+        rotation: local.rotation,
+        scale: local.scale,
+    };
+    if let Ok(parent) = parents.get(entity) {
+        let parent = hero_joint_global(parent.parent(), transforms, parents);
+        Transform {
+            translation: parent.translation + parent.rotation * local.translation,
+            rotation: parent.rotation * local.rotation,
+            scale: parent.scale * local.scale,
+        }
+    } else {
+        local
+    }
+}
+
 impl HeroJoints {
     pub fn write_pose(&self, transforms: &mut Query<&mut Transform>, pose: &HeroPose) {
         write_joint(transforms, &self.pelvis, pose.pelvis, pose.pelvis_dy);
@@ -629,6 +652,29 @@ impl HeroJoints {
         {
             if let Some(joint) = joint {
                 write(&joint, rotation, 0., offset);
+            }
+        }
+    }
+
+    /// 실제 계층의 아래팔을 부모로 삼아 두 손목을 9시·3시 목표로 보정한다.
+    pub fn correct_hands(
+        &self,
+        transforms: &mut Query<&mut Transform>,
+        parents: &Query<&ChildOf>,
+        left_target: Vec3,
+        right_target: Vec3,
+    ) {
+        for (hand, target) in [(self.hand_l, left_target), (self.hand_r, right_target)] {
+            let Some(hand) = hand else {
+                continue;
+            };
+            let parent = parents
+                .get(hand.entity)
+                .expect("hand joint has a lower-arm parent")
+                .parent();
+            let lower = hero_joint_global(parent, transforms, parents);
+            if let Ok(mut transform) = transforms.get_mut(hand.entity) {
+                transform.translation = lower.rotation.inverse() * (target - lower.translation);
             }
         }
     }

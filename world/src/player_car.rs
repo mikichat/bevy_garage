@@ -4,7 +4,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use bevy::prelude::*;
 use bevy::world_serialization::WorldInstanceReady;
-use bevy_garage_car::{Car, CarRes, CarSpec, CarWheels, Player};
+use bevy_garage_car::{Car, CarSpec, Player};
 use bevy_rapier3d::prelude::Velocity;
 
 use crate::car_lights::{
@@ -14,12 +14,7 @@ use crate::car_lights::{
 use crate::hero::{resolve_joints, HeroJoint, HeroJoints, HeroPose};
 use crate::npc_models::subtree;
 
-/// 경주차 기본 에셋을 세단으로 바꾸기 전에 확인하는 경로.
-const RACE_BODY_PATH: &str = "race_car.glb#Scene0";
-const RACE_WHEEL_PATH: &str = "race_wheel.glb#Scene0";
-/// 세단과 운전자 GLB 계약 경로.
-const SEDAN_BODY_PATH: &str = "sedan.glb#Scene0";
-const SEDAN_WHEEL_PATH: &str = "sedan_wheel.glb#Scene0";
+/// 운전자 GLB 계약 경로.
 const DRIVER_SCENE_PATH: &str = "hero/hero.glb#Scene0";
 
 /// 앞바퀴 조향각에 대한 운전대 배율.
@@ -52,19 +47,15 @@ const PALM_LENGTH: f32 = 0.190;
 const TORSO_LEAN: f32 = -22.0_f32.to_radians();
 const STEERING_RADIUS: f32 = 0.2015;
 
-/// 읽어 둔 세단·세단 바퀴·운전자 씬 핸들.
+/// 읽어 둔 앉은 운전자 씬 핸들.
 #[derive(Resource, Clone)]
 pub struct SedanAssets {
-    pub body: Handle<WorldAsset>,
-    pub wheel: Handle<WorldAsset>,
     pub driver: Handle<WorldAsset>,
 }
 
 impl SedanAssets {
     pub fn load(server: &AssetServer) -> Self {
         Self {
-            body: server.load(SEDAN_BODY_PATH.to_string()),
-            wheel: server.load(SEDAN_WHEEL_PATH.to_string()),
             driver: server.load(DRIVER_SCENE_PATH.to_string()),
         }
     }
@@ -288,14 +279,8 @@ impl Plugin for PlayerCarPlugin {
             .add_systems(
                 Update,
                 (
-                    replace_default_car_assets_system.run_if(resource_exists::<SedanAssets>),
                     install_sedan_roots_system,
-                    replace_local_sedan_visuals_system.after(install_sedan_roots_system),
-                    replace_remote_sedan_body_system.after(install_sedan_roots_system),
-                    attach_sedan_driver_system
-                        .after(replace_local_sedan_visuals_system)
-                        .after(replace_remote_sedan_body_system),
-                    replace_remote_sedan_wheels_system.after(attach_sedan_driver_system),
+                    attach_sedan_driver_system.after(install_sedan_roots_system),
                     drive_sedan_cabin_system.after(attach_sedan_driver_system),
                     drive_sedan_driver_system.after(drive_sedan_cabin_system),
                 ),
@@ -325,95 +310,6 @@ fn install_sedan_roots_system(
                 SedanMotion::default(),
             ))
             .observe(on_sedan_ready);
-    }
-}
-
-/// 열린 세계의 기본 차 에셋 경주차를 세단으로 바꾼다.
-fn replace_default_car_assets_system(
-    assets: Option<Res<SedanAssets>>,
-    server: Option<Res<AssetServer>>,
-    mut car_res: ResMut<CarRes>,
-) {
-    let (Some(assets), Some(server)) = (assets.as_ref(), server) else {
-        return;
-    };
-    let race_body = server.get_handle::<WorldAsset>(RACE_BODY_PATH);
-    let race_wheel = server.get_handle::<WorldAsset>(RACE_WHEEL_PATH);
-    let body_is_race = car_res.car_scene.as_ref().is_some_and(|handle| {
-        race_body
-            .as_ref()
-            .is_some_and(|race| race.id() == handle.id())
-    });
-    let wheel_is_race = car_res.wheel_scene.as_ref().is_some_and(|handle| {
-        race_wheel
-            .as_ref()
-            .is_some_and(|race| race.id() == handle.id())
-    });
-    if body_is_race {
-        car_res.car_scene = Some(assets.body.clone());
-    }
-    if wheel_is_race {
-        car_res.wheel_scene = Some(assets.wheel.clone());
-    }
-}
-
-/// 로컬 차체와 네 물리 바퀴의 GLB 인스턴스를 세단으로 바꾼다.
-fn replace_local_sedan_visuals_system(
-    mut commands: Commands,
-    assets: Option<Res<SedanAssets>>,
-    roots: Query<(Entity, &CarWheels, &mut WorldAssetRoot), With<SedanCabinRoot>>,
-    mut wheel_roots: Query<&mut WorldAssetRoot, Without<SedanCabinRoot>>,
-) {
-    let Some(assets) = assets else {
-        return;
-    };
-    for (root, wheels, mut body) in roots {
-        if body.0.id() != assets.body.id() {
-            body.0 = assets.body.clone();
-            commands.entity(root).observe(on_sedan_ready);
-        }
-        for &wheel in &wheels.entities {
-            if let Ok(mut visual) = wheel_roots.get_mut(wheel) {
-                if visual.0.id() != assets.wheel.id() {
-                    visual.0 = assets.wheel.clone();
-                }
-            }
-        }
-    }
-}
-
-/// 원격 차체 GLB 인스턴스를 세단으로 바꾼다.
-#[allow(clippy::type_complexity)]
-fn replace_remote_sedan_body_system(
-    assets: Option<Res<SedanAssets>>,
-    mut body_roots: Query<
-        (Entity, &mut WorldAssetRoot, Option<&ChildOf>),
-        (With<SedanCabinRoot>, Without<SedanDriverScene>),
-    >,
-) {
-    let Some(assets) = assets else {
-        return;
-    };
-    for (_, mut body, parent) in &mut body_roots {
-        if parent.is_none() && body.0.id() != assets.body.id() {
-            body.0 = assets.body.clone();
-        }
-    }
-}
-
-/// 원격 루트에 자식으로 붙은 바퀴 GLB 인스턴스를 세단 바퀴로 바꾼다.
-fn replace_remote_sedan_wheels_system(
-    assets: Option<Res<SedanAssets>>,
-    mut child_roots: Query<(Entity, &mut WorldAssetRoot, &ChildOf), Without<SedanDriverScene>>,
-    parents: Query<Entity, With<SedanCabinRoot>>,
-) {
-    let Some(assets) = assets else {
-        return;
-    };
-    for (_, mut visual, parent) in &mut child_roots {
-        if parents.get(parent.parent()).is_ok() && visual.0.id() != assets.wheel.id() {
-            visual.0 = assets.wheel.clone();
-        }
     }
 }
 
@@ -730,6 +626,7 @@ fn drive_sedan_driver_system(
     >,
     mut scene_visibility: Query<&mut Visibility>,
     mut transforms: Query<&mut Transform>,
+    parents: Query<&ChildOf>,
 ) {
     for (player, remote, cabin, state, driver) in &roots {
         let occupied = player.is_some() || (remote.is_some() && state.driver_hold > 0.);
@@ -750,6 +647,19 @@ fn drive_sedan_driver_system(
             joints.write_pose(
                 &mut transforms,
                 &seated_driver_pose(state.wheel_input, steering.rest_translation),
+            );
+            let wheel = steering_wheel_angle(front_wheel_angle(state.wheel_input, FRAC_PI_4))
+                .clamp(-HAND_FOLLOW_LIMIT, HAND_FOLLOW_LIMIT);
+            let rim_offset = Vec3::new(
+                STEERING_RADIUS * wheel.cos(),
+                STEERING_RADIUS * wheel.sin(),
+                -PALM_LENGTH,
+            );
+            joints.correct_hands(
+                &mut transforms,
+                &parents,
+                steering.rest_translation + rim_offset,
+                steering.rest_translation - rim_offset,
             );
         }
     }
