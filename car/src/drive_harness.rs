@@ -1,12 +1,14 @@
 // 차 한 대를 도로 위에서 입력별로 굴려 정지 이동과 구동 지표를 재는 물리 시험 하네스
-use crate::{aero_system, esp_system, spawn_car_with_spec, Car, CarRes, CarSpec};
+use crate::{aero_system, esp_system, spawn_car_with_spec, Car, CarRes, CarSpec, CarWheels, Wheel};
 use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use bevy::time::{TimePlugin, TimeUpdateStrategy};
 use bevy::transform::TransformPlugin;
 use bevy::world_serialization::WorldAsset;
 use bevy_rapier3d::plugin::{NoUserData, RapierPhysicsPlugin, WriteRapierContext};
-use bevy_rapier3d::prelude::{Collider, Friction, RigidBody, TimestepMode, Velocity};
+use bevy_rapier3d::prelude::{
+    AllowFastRotation, Collider, Damping, ExternalForce, Friction, RigidBody, TimestepMode, Velocity,
+};
 use std::time::Duration;
 
 pub const DT: f32 = 1.0 / 60.0;
@@ -14,6 +16,71 @@ pub const DT: f32 = 1.0 / 60.0;
 pub const ROAD_FRICTION: f32 = 3.0;
 /// 지면 반폭(m). 150 s 주행이 가장자리에서 떨어지지 않도록 넓게 잡는다.
 pub const GROUND_HALF: f32 = 20000.0;
+
+/// 최고 속도 원인 실험 전용 스위치. 게임은 넣지 않고, 하나만 0으로 바꿔 원인을 가린다.
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct DriveExperiment {
+    pub linear_damping_scale: f32,
+    pub wheel_angular_damping_scale: f32,
+    pub downforce_scale: f32,
+    pub drag_scale: f32,
+    pub front_slip: f32,
+    pub rear_slip: f32,
+    pub allow_wheel_fast_rotation: bool,
+}
+
+impl Default for DriveExperiment {
+    fn default() -> Self {
+        Self {
+            linear_damping_scale: 1.0,
+            wheel_angular_damping_scale: 1.0,
+            downforce_scale: 1.0,
+            drag_scale: 1.0,
+            front_slip: 50.0,
+            rear_slip: 5.0,
+            allow_wheel_fast_rotation: false,
+        }
+    }
+}
+
+/// `aero_system` 뒤에서 실험 항만 되돌린다. 구름저항과 실구동 토크는 그대로 둔다.
+fn experiment_aero(
+    experiment: Option<Res<DriveExperiment>>,
+    mut cars: Query<(&Velocity, &mut ExternalForce), With<Car>>,
+) {
+    let Some(experiment) = experiment.as_deref() else {
+        return;
+    };
+    for (velocity, mut force) in &mut cars {
+        let speed = velocity.linear.length();
+        if experiment.downforce_scale != 1.0 {
+            force.force.y +=
+                velocity.linear.length_squared() * 2.0 * (1.0 - experiment.downforce_scale);
+        }
+        if speed > 1e-4 && experiment.drag_scale != 1.0 {
+            let drag = 0.5 * 1.2 * speed * speed * 0.2 * 1.5;
+            force.force += velocity.linear.normalize() * drag * (1.0 - experiment.drag_scale);
+        }
+    }
+}
+
+/// `esp_system` 뒤에서 감쇠 항만 되돌린다. 정지 유지 실험은 이 리소스를 쓰지 않는다.
+fn experiment_damping(
+    experiment: Option<Res<DriveExperiment>>,
+    mut parts: Query<(&mut Damping, Option<&Wheel>)>,
+) {
+    let Some(experiment) = experiment.as_deref() else {
+        return;
+    };
+    for (mut damping, wheel) in &mut parts {
+        if experiment.linear_damping_scale != 1.0 {
+            damping.linear_damping *= experiment.linear_damping_scale;
+        }
+        if wheel.is_some() && experiment.wheel_angular_damping_scale != 1.0 {
+            damping.angular_damping *= experiment.wheel_angular_damping_scale;
+        }
+    }
+}
 
 /// 게임 설정(world의 configure_game_rapier)과 같은 솔버 값.
 fn configure_game_rapier(mut context: WriteRapierContext) {
@@ -40,6 +107,16 @@ impl Rig {
 
     /// 지면 반폭을 정해서 놓는다. 지면 크기가 결과에 영향을 주므로 비교할 때는 같은 값을 쓴다.
     pub fn with_ground(spec: CarSpec, mass: f32, ground_half: f32) -> Self {
+        Self::with_ground_experiment(spec, mass, ground_half, DriveExperiment::default())
+    }
+
+    /// 원인 실험용 하네스. `DriveExperiment`의 항을 하나만 바꿔 비교한다.
+    pub fn with_ground_experiment(
+        spec: CarSpec,
+        mass: f32,
+        ground_half: f32,
+        experiment: DriveExperiment,
+    ) -> Self {
         let mut app = App::new();
         app.add_plugins((
             AssetPlugin::default(),
@@ -58,7 +135,11 @@ impl Rig {
         app.init_asset::<WorldAsset>();
         app.init_resource::<CarRes>();
         app.add_systems(Startup, configure_game_rapier);
-        app.add_systems(Update, (aero_system, esp_system));
+        app.insert_resource(experiment);
+        app.add_systems(
+            Update,
+            (aero_system, experiment_aero, esp_system, experiment_damping),
+        );
         app.world_mut().spawn((
             Transform::from_xyz(0.0, -0.5, 0.0),
             RigidBody::Fixed,
@@ -79,6 +160,17 @@ impl Rig {
             )
         };
         app.world_mut().flush();
+        if experiment.allow_wheel_fast_rotation {
+            let wheels = app
+                .world()
+                .entity(car)
+                .get::<CarWheels>()
+                .expect("car has four wheels")
+                .entities;
+            for wheel in wheels {
+                app.world_mut().entity_mut(wheel).insert(AllowFastRotation);
+            }
+        }
         app.finish();
         Self { app, car }
     }
@@ -223,12 +315,12 @@ pub struct IdleDrift {
     pub max_speed_3d: f32,
 }
 
-fn signed_angle(from: Vec2, to: Vec2) -> f32 {
+pub(crate) fn signed_angle(from: Vec2, to: Vec2) -> f32 {
     // 전방 벡터의 (x, z) 각도 차. Z에서 X 방향으로 도는 쪽이 양수.
     to.x.atan2(to.y) - from.x.atan2(from.y)
 }
 
-fn wrap_angle(a: f32) -> f32 {
+pub(crate) fn wrap_angle(a: f32) -> f32 {
     let two_pi = std::f32::consts::TAU;
     (a + std::f32::consts::PI).rem_euclid(two_pi) - std::f32::consts::PI
 }
@@ -261,11 +353,25 @@ fn accel_and_top(rig: &mut Rig, settle_s: f32) -> (f32, f32, f32) {
     )
 }
 
-fn brake_distance_from(rig: &mut Rig, settle_s: f32, from_speed: f32) -> f32 {
+/// 정지 상태에서 목표 속도까지 최대 60초만 가속한다. 불안정한 시험 차가
+/// 목표에 못 미치면 측정을 무한히 붙잡지 않도록 함께 쓴다.
+fn accelerate_from_rest(rig: &mut Rig, settle_s: f32, target_speed: f32) -> bool {
     rig.run(settle_s);
     rig.set_input(1.0, 0.0, 0.0);
-    while rig.speed() < from_speed {
+    let mut elapsed = 0.0;
+    while rig.speed() < target_speed {
         rig.step();
+        elapsed += DT;
+        if elapsed >= 60.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn brake_distance_from(rig: &mut Rig, settle_s: f32, from_speed: f32) -> f32 {
+    if !accelerate_from_rest(rig, settle_s, from_speed) {
+        return f32::INFINITY;
     }
     rig.set_input(0.0, 1.0, 0.0);
     let mut dist = 0.0f32;
@@ -308,10 +414,8 @@ fn turn_radius(rig: &mut Rig, settle_s: f32) -> f32 {
 }
 
 fn release_drift(rig: &mut Rig, settle_s: f32) -> (f32, f32) {
-    rig.run(settle_s);
-    rig.set_input(1.0, 0.0, 0.0);
-    while rig.speed() < 10.0 {
-        rig.step();
+    if !accelerate_from_rest(rig, settle_s, 10.0) {
+        return (0.0, 0.0);
     }
     rig.set_input(0.0, 0.0, 0.0);
     let f0 = rig.forward_xz();

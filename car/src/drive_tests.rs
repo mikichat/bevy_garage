@@ -1,5 +1,7 @@
 // 기본 세단 정지 이동 회귀 테스트와 구동 지표 측정 출력
-use crate::drive_harness::{idle_drift, measure, steering_by_speed, Rig, STEERING_SPEEDS};
+use crate::drive_harness::{
+    idle_drift, measure, steering_by_speed, DriveExperiment, Rig, STEERING_SPEEDS,
+};
 use crate::CarSpec;
 use crate::{coasting_rolling_force, Car};
 use bevy::prelude::*;
@@ -208,6 +210,221 @@ fn sedan_acceleration_and_speed_limit_meet_targets() {
     );
 }
 
+/// 한 실험 스위치만 바꿔 150 s 풀가스 주행을 잰다. 각 시험은 1분 안에 끝낸다.
+#[test]
+#[ignore = "최고 속도 원인 실험 전체 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_baseline() {
+    experiment_top_speed("BASELINE", DriveExperiment::default());
+}
+
+#[test]
+#[ignore = "차체·바퀴 선형 감쇠 0 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_no_linear_damping() {
+    experiment_top_speed(
+        "NO_LINEAR_DAMPING",
+        DriveExperiment {
+            linear_damping_scale: 0.,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "바퀴 회전 감쇠 0 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_no_wheel_angular_damping() {
+    experiment_top_speed(
+        "NO_WHEEL_ANGULAR_DAMPING",
+        DriveExperiment {
+            wheel_angular_damping_scale: 0.,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "하향력 0 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_no_downforce() {
+    experiment_top_speed(
+        "NO_DOWNFORCE",
+        DriveExperiment {
+            downforce_scale: 0.,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "공기저항 0 대조 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_no_drag() {
+    experiment_top_speed(
+        "NO_DRAG",
+        DriveExperiment {
+            drag_scale: 0.,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "슬립 토크 감쇠 0 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_no_slip_damping() {
+    experiment_top_speed(
+        "NO_SLIP_DAMPING",
+        DriveExperiment {
+            front_slip: 1.0e9,
+            rear_slip: 1.0e9,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "뒷바퀴 슬립 한계 10 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_rear_slip_10() {
+    experiment_top_speed(
+        "REAR_SLIP_10",
+        DriveExperiment {
+            rear_slip: 10.,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "뒷바퀴 슬립 한계 12 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_rear_slip_12() {
+    experiment_top_speed(
+        "REAR_SLIP_12",
+        DriveExperiment {
+            rear_slip: 12.,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "뒷바퀴 슬립 한계 15 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_rear_slip_15() {
+    experiment_top_speed(
+        "REAR_SLIP_15",
+        DriveExperiment {
+            rear_slip: 15.,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "뒷바퀴 슬립 한계 20 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_rear_slip_20() {
+    experiment_top_speed(
+        "REAR_SLIP_20",
+        DriveExperiment {
+            rear_slip: 20.,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "앞바퀴 슬립 감쇠만 끔. --ignored --nocapture로 실행"]
+fn top_speed_experiment_no_front_slip_damping() {
+    experiment_top_speed(
+        "NO_FRONT_SLIP",
+        DriveExperiment {
+            front_slip: 1.0e9,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "뒷바퀴 슬립 감쇠만 끔. --ignored --nocapture로 실행"]
+fn top_speed_experiment_no_rear_slip_damping() {
+    experiment_top_speed(
+        "NO_REAR_SLIP",
+        DriveExperiment {
+            rear_slip: 1.0e9,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "Rapier 회전 상한 해제 실험 출력용. --ignored --nocapture로 실행"]
+fn top_speed_experiment_fast_rotation() {
+    experiment_top_speed(
+        "FAST_ROTATION",
+        DriveExperiment {
+            allow_wheel_fast_rotation: true,
+            ..default()
+        },
+    );
+}
+
+#[test]
+#[ignore = "뒷바퀴 슬립 20과 212 km/h 제한 조합. --ignored --nocapture로 실행"]
+fn top_speed_experiment_rear_slip_20_speed_limit_212() {
+    experiment_top_speed_spec(
+        CarSpec::with_body(0.95, 0.35, 2.45, 0.345, 0.26, 212. * 1000. / 3600., 680.),
+        "REAR20_LIMIT212",
+        DriveExperiment {
+            rear_slip: 20.,
+            ..default()
+        },
+    );
+}
+
+fn experiment_top_speed(name: &'static str, experiment: DriveExperiment) {
+    experiment_top_speed_spec(CarSpec::default(), name, experiment);
+}
+
+fn experiment_top_speed_spec(spec: CarSpec, name: &'static str, experiment: DriveExperiment) {
+    let mut rig = Rig::with_ground_experiment(
+        spec,
+        SEDAN_MASS,
+        crate::drive_harness::GROUND_HALF,
+        experiment,
+    );
+    rig.run(SETTLE_S);
+    rig.set_input(1.0, 0.0, 0.0);
+    let mut forward = 0.0;
+    for checkpoint in [30., 60., 90., 120., 150.] {
+        rig.run(30.0);
+        forward = rig.forward_speed();
+        let transform = rig.transform();
+        let yaw = transform.rotation.to_euler(EulerRot::YXZ).0.to_degrees();
+        let tilt = (transform.rotation * Vec3::Y)
+            .angle_between(Vec3::Y)
+            .to_degrees();
+        eprintln!(
+            "{name} t={checkpoint:.0}s speed={:.3} forward={forward:.3} yaw={yaw:.2} tilt={tilt:.2}",
+            rig.speed()
+        );
+    }
+    let mut wheels: Vec<(bool, bool, f32, f32)> = rig
+        .app
+        .world_mut()
+        .query::<(&crate::Wheel, &Velocity)>()
+        .iter(rig.app.world())
+        .map(|(wheel, velocity)| {
+            (
+                wheel.front,
+                wheel.left,
+                velocity.angular.x,
+                velocity.angular.x * wheel.radius,
+            )
+        })
+        .collect();
+    wheels.sort_by_key(|a| (a.0, a.1));
+    for (front, left, angular, surface) in wheels {
+        eprintln!(
+            "{name} wheel front={front} left={left} angular_x={angular:.3} surface={surface:.3} forward_minus_surface={:.3}",
+            forward - surface
+        );
+    }
+}
+
 #[test]
 #[ignore = "속도별 조향 반응 측정 출력용. --ignored --nocapture로 실행"]
 fn print_steering_by_speed() {
@@ -250,6 +467,51 @@ fn print_legacy_steering_by_speed() {
             m.max_slip_deg,
             m.max_tilt_deg,
             m.yaw_0_3s_deg
+        );
+    }
+}
+
+/// 100·150·200 km/h에서 2초 끝 조향의 기울기와 속도 유지를 출력한다.
+#[test]
+#[ignore = "고속 끝 조향 안정성 진단 출력용. --ignored --nocapture로 실행"]
+fn print_full_steering_stability_by_kmh() {
+    let targets = [100.0f32, 150., 200.];
+    for target_kmh in targets {
+        let target = target_kmh * 1000. / 3600.;
+        let mut rig = Rig::new(CarSpec::default(), SEDAN_MASS);
+        rig.run(SETTLE_S);
+        rig.set_velocity(Vec3::Z * target);
+        let mut max_tilt = 0.0f32;
+        let mut max_slip = 0.0f32;
+        let mut yaw = 0.0f32;
+        for _ in 0..(2.0 / crate::drive_harness::DT) as usize {
+            let gas = ((target - rig.speed()) * 0.5).clamp(0.0, 1.0);
+            let before = rig.forward_xz();
+            rig.set_input(gas, 0.0, 1.0);
+            rig.step();
+            yaw += crate::drive_harness::wrap_angle(
+                crate::drive_harness::signed_angle(rig.forward_xz(), before).abs(),
+            );
+            let rotation = rig.transform().rotation;
+            max_tilt = max_tilt
+                .max((rotation * Vec3::Y).angle_between(Vec3::Y).to_degrees());
+            let velocity = rig.velocity().linear;
+            if rig.speed() > 0.1 {
+                let travel = Vec2::new(velocity.x, velocity.z).normalize();
+                let body = rig.forward_xz();
+                max_slip = max_slip.max(
+                    crate::drive_harness::wrap_angle(
+                        travel.x.atan2(travel.y) - body.x.atan2(body.y),
+                    )
+                    .abs()
+                    .to_degrees(),
+                );
+            }
+        }
+        eprintln!(
+            "FULL_STEER target_kmh={target_kmh} start={target:.3} final={:.3} max_tilt_deg={max_tilt:.3} max_slip_deg={max_slip:.3} yaw_mag_deg={:.3}",
+            rig.speed(),
+            yaw.to_degrees()
         );
     }
 }
