@@ -269,5 +269,5 @@
 - [x] 원격 플레이어가 내릴 때 겹침 검사: `examples/hero_exit_check.rs` (MCode)
 - [x] 탑승 응답 대기 중 상태 꼬임 검토 (Haiku, 읽기 전용)
 - [x] 병합, 전체 시험 479개 통과, clippy 경고 0, `open_world_check`·`hero_exit_check` PASS, 버전 0.1.3
-- [ ] 설치 파일 빌드·확인, `installer/publish.sh`로 공개
+- [x] 설치 파일 빌드·확인, `installer/publish.sh`로 공개. 내려받은 파일의 SHA-256 일치, 작업 폴더 2개 자동 삭제 확인
 - [ ] 탑승 응답을 기다리다 접속이 끊긴 뒤 다시 연결하면 같은 차가 두 대로 보일 수 있음 (코드로만 확인, 다음 판)
