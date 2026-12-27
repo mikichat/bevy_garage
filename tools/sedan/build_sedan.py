@@ -125,6 +125,15 @@ def lens_image(kind: str) -> Image.Image:
     return image
 
 
+def led_strip_image() -> Image.Image:
+    """후미등 LED 띠. 거의 흰색이라 방출광이 그대로 보이고, 칸 사이만 조금 어둡다."""
+    image = Image.new("RGB", (128, 16), (255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    for x in range(0, 128, 16):
+        draw.line((x, 0, x, 15), fill=(120, 120, 120), width=2)
+    return image
+
+
 def plate_image() -> Image.Image:
     """한국형 흰색 긴 번호판을 무발급 문자열 000가 0000으로 그린다."""
     width, height = 512, 100
@@ -206,6 +215,7 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
         "plate": add_image(out, plate_image(), "sedan_plate_000ga0000", jpeg=True),
         "head_lens": add_image(out, lens_image("head"), "sedan_head_lens"),
         "tail_lens": add_image(out, lens_image("tail"), "sedan_tail_lens"),
+        "tail_led": add_image(out, led_strip_image(), "sedan_tail_led"),
     }
 
     def based(name: str, fallback: str) -> dict:
@@ -247,10 +257,11 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
     set_texture(out.gltf["materials"][materials["sedan_lens_red"]], "baseColor", textures["tail_lens"])
     material("sedan_lamp_housing", "Lamp_Black", "Gap", baseColorFactor=[0.012, 0.014, 0.016, 1.0], roughnessFactor=0.60, metallicFactor=0.10)
     material("sedan_head", "LED", "LED", baseColorFactor=[1.0, 0.99, 0.94, 1.0], roughnessFactor=0.16, metallicFactor=0.0)
-    material("sedan_tail", "LED_Red", "LED_Red", baseColorFactor=[0.75, 0.03, 0.03, 1.0], roughnessFactor=0.22, metallicFactor=0.0)
-    material("sedan_brake", "LED_Red", "LED_Red", baseColorFactor=[0.86, 0.03, 0.03, 1.0], roughnessFactor=0.20, metallicFactor=0.0)
-    material("sedan_signal_l", "Lamp_Amber", "Lamp_Amber", roughnessFactor=0.18, metallicFactor=0.0)
-    material("sedan_signal_r", "Lamp_Amber", "Lamp_Amber", roughnessFactor=0.18, metallicFactor=0.0)
+    # 꺼진 등은 어두워야 햇빛 아래에서 켠 것과 구분된다. 밝기는 게임이 방출광으로 바꾼다.
+    material("sedan_tail", "LED_Red", "LED_Red", baseColorFactor=[0.14, 0.006, 0.006, 1.0], roughnessFactor=0.22, metallicFactor=0.0)
+    material("sedan_brake", "LED_Red", "LED_Red", baseColorFactor=[0.14, 0.006, 0.006, 1.0], roughnessFactor=0.20, metallicFactor=0.0)
+    material("sedan_signal_l", "Lamp_Amber", "Lamp_Amber", baseColorFactor=[0.16, 0.045, 0.004, 1.0], roughnessFactor=0.18, metallicFactor=0.0)
+    material("sedan_signal_r", "Lamp_Amber", "Lamp_Amber", baseColorFactor=[0.16, 0.045, 0.004, 1.0], roughnessFactor=0.18, metallicFactor=0.0)
     for name, color, strength in (
         ("sedan_head", [1.0, 0.98, 0.91], 3.0),
         ("sedan_tail", [0.72, 0.012, 0.012], 1.7),
@@ -264,8 +275,8 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
     set_texture(out.gltf["materials"][materials["sedan_head"]], "baseColor", textures["head_lens"])
     set_texture(out.gltf["materials"][materials["sedan_head"]], "emissive", textures["head_lens"])
     for name in ("sedan_tail", "sedan_brake"):
-        set_texture(out.gltf["materials"][materials[name]], "baseColor", textures["tail_lens"])
-        set_texture(out.gltf["materials"][materials[name]], "emissive", textures["tail_lens"])
+        set_texture(out.gltf["materials"][materials[name]], "baseColor", textures["tail_led"])
+        set_texture(out.gltf["materials"][materials[name]], "emissive", textures["tail_led"])
     material("sedan_projector", "Projector", "Chrome", baseColorFactor=[0.075, 0.085, 0.098, 1.0], roughnessFactor=0.08, metallicFactor=1.0)
     material("sedan_reflector", "Reflector", "Lens_Red", baseColorFactor=[0.42, 0.03, 0.03, 1.0], roughnessFactor=0.24, metallicFactor=0.0)
     material("sedan_grille", "Mesh_Square", "Plastic", baseColorFactor=[0.10, 0.11, 0.12, 1.0], roughnessFactor=0.08, metallicFactor=1.0)
@@ -400,6 +411,8 @@ def plate_uv(positions: np.ndarray) -> np.ndarray:
     u = (positions[:, 0] - minimum[0]) / max(maximum[0] - minimum[0], 1.0e-9)
     v = np.empty(len(positions), dtype=np.float64)
     front = positions[:, 2] > 0.0
+    # 뒤 번호판은 뒤에서 읽으므로 좌우를 뒤집는다.
+    u[~front] = 1.0 - u[~front]
     front_positions = positions[front]
     rear_positions = positions[~front]
     if len(front_positions):
@@ -609,6 +622,9 @@ def split_material(source_material: str, centroid: np.ndarray) -> str:
             return "sedan_glass_side"
         return "sedan_glass_rear"
     if source_material == "LED_Red":
+        # 후미등 바깥쪽은 방향지시등으로 쓴다.
+        if abs(centroid[0]) > 0.70:
+            return "sedan_signal_l" if centroid[0] > 0.0 else "sedan_signal_r"
         return "sedan_brake" if centroid[1] > 0.906 else "sedan_tail"
     if source_material == "Lamp_Amber":
         return "sedan_signal_l" if centroid[0] > 0.0 else "sedan_signal_r"

@@ -396,17 +396,7 @@ def source_normal_problems(body: Glb, wheel: Glb) -> list[str]:
         source_samples.setdefault(material, []).append((np.asarray(position), np.asarray(normal)))
 
     def canonical_body_material(name: str, centroid: np.ndarray) -> str:
-        if name == "Glass":
-            if centroid[2] >= 0.0:
-                return "sedan_glass_front"
-            if abs(centroid[0]) >= 0.60 and centroid[2] >= -1.05:
-                return "sedan_glass_side"
-            return "sedan_glass_rear"
-        if name == "LED_Red":
-            return "sedan_brake" if centroid[1] > 0.906 else "sedan_tail"
-        if name == "Lamp_Amber":
-            return "sedan_signal_l" if centroid[0] > 0.0 else "sedan_signal_r"
-        return builder.BODY_ALIAS[name]
+        return builder.split_material(name, centroid)
 
     for prim in source.gltf["meshes"][0]["primitives"]:
         old_name = source.gltf["materials"][prim["material"]].get("name", "")
