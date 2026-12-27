@@ -4,8 +4,6 @@ use std::f32::consts::FRAC_PI_4;
 /// Gap between the body's bottom edge and the ground when the car rests on its
 /// wheels; also used to place the wheel mounts.
 const RIDE_HEIGHT: f32 = 0.06;
-/// Default steering authority (270 km/h) paired with the default 300 km/h top speed.
-const DEFAULT_MAX_STEERING_SPEED: f32 = 270. * 1000. / 3600.;
 
 #[derive(Debug, Clone)]
 pub struct CarSize {
@@ -24,7 +22,6 @@ pub struct CarSpec {
     pub wheel_max_torque: f32,
     pub wheel_max_angle: f32,
     pub max_speed: f32,
-    pub max_steering_speed: f32,
 }
 
 impl CarSpec {
@@ -32,8 +29,7 @@ impl CarSpec {
     /// wheel radius/width, top speed and wheel torque. Wheel mounts use the
     /// same rule as `Default`: tucked inside the body sides and ends, with the
     /// wheel centre `RIDE_HEIGHT` above the body's bottom edge plus the wheel
-    /// radius. Steering authority scales with `max_speed` the same way the
-    /// default 300 km/h top speed pairs with 270 km/h steering.
+    /// radius.
     pub fn with_body(
         hw: f32,
         hh: f32,
@@ -59,7 +55,6 @@ impl CarSpec {
         Self {
             size,
             max_speed,
-            max_steering_speed: DEFAULT_MAX_STEERING_SPEED * (max_speed / (300. * 1000. / 3600.)),
             wheel_max_torque,
             wheel_max_angle: FRAC_PI_4,
             wheel_radius,
@@ -128,7 +123,6 @@ impl Default for CarSpec {
         Self {
             size,
             max_speed: 300. * 1000. / 3600.,
-            max_steering_speed: 270. * 1000. / 3600.,
             wheel_max_torque: 1200.,
             wheel_max_angle: FRAC_PI_4,
             wheel_radius,
@@ -171,7 +165,6 @@ mod tests {
         assert_eq!(custom.wheel_radius, default.wheel_radius);
         assert_eq!(custom.wheel_width, default.wheel_width);
         assert_eq!(custom.max_speed, default.max_speed);
-        assert_eq!(custom.max_steering_speed, default.max_steering_speed);
         assert_eq!(custom.wheel_max_torque, default.wheel_max_torque);
         assert_eq!(custom.wheel_max_angle, default.wheel_max_angle);
         for (a, b) in custom.wheel_mount.iter().zip(default.wheel_mount.iter()) {

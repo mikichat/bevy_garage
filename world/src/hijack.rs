@@ -40,8 +40,8 @@ fn max_speed(kind: VehicleKind) -> f32 {
 /// `wheelbase = front_z - physical_rear_z`: about 3.4 m for the Sedan, 2.9 m
 /// Hatchback, 3.8 m Suv, 4.8 m Van, 7.4 m Truck and 13.2 m Bus. Every kind
 /// stays under 20 m, so each can turn through a ROAD intersection of 20 m or
-/// less on a 120 m block. `max_steering_speed` is left unchanged, so esp.rs
-/// keeps the same speed-based steering response.
+/// less on a 120 m block. `esp.rs` scales this angle by the same speed-based
+/// steering gain for every kind.
 fn max_steer_angle(kind: VehicleKind) -> f32 {
     let degrees = match kind {
         VehicleKind::Sedan | VehicleKind::Hatchback => 40.0,
