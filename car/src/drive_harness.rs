@@ -369,3 +369,105 @@ pub fn idle_drift(spec: CarSpec, mass: f32, settle_s: f32) -> IdleDrift {
         max_speed_3d,
     }
 }
+
+/// 조향 반응을 잴 목표 속도(m/s).
+pub const STEERING_SPEEDS: [f32; 4] = [5.0, 14.0, 28.0, 42.0];
+
+/// 한 속도에서의 조향 반응. 각도는 도, 속도는 m/s, 가속도는 m/s^2.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SteeringMetrics {
+    /// 조향 1.0을 준 뒤 마지막 1 s 동안의 평균 yaw rate(도/s).
+    pub yaw_rate_deg_s: f32,
+    /// 마지막 1 s 평균 속도 × yaw rate(m/s^2).
+    pub lateral_accel: f32,
+    /// 조향 2 s 동안 진행 방향과 차체 전방 방향이 벌어진 최대 옆미끄럼 각(도).
+    pub max_slip_deg: f32,
+    /// 조향 2 s 동안 차체가 지면 수직에서 기울어진 최대 각(도).
+    pub max_tilt_deg: f32,
+    /// 조향 시작 뒤 0.3 s 동안 돈 yaw(도).
+    pub yaw_0_3s_deg: f32,
+    /// 마지막 1 s 동안의 실제 평균 수평 속도(m/s).
+    pub avg_speed: f32,
+}
+
+impl SteeringMetrics {
+    pub fn summary(&self) -> String {
+        format!(
+            "avg_speed={:.3} yaw_rate_deg_s={:.3} lat_accel={:.3} max_slip_deg={:.3} max_tilt_deg={:.3} yaw_0_3s_deg={:.3}",
+            self.avg_speed,
+            self.yaw_rate_deg_s,
+            self.lateral_accel,
+            self.max_slip_deg,
+            self.max_tilt_deg,
+            self.yaw_0_3s_deg
+        )
+    }
+}
+
+fn body_tilt_deg(rotation: Quat) -> f32 {
+    let up = rotation * Vec3::Y;
+    up.y.clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// 착지 뒤 `settle_s` 초 기다리고 `target_speed`까지 가속한 다음, 가스로 속도를 유지하며
+/// 조향 1.0을 2 s 준다. 마지막 1 s의 평균 yaw rate·횡가속·평균 속도, 조향 2 s 동안의
+/// 최대 옆미끄럼 각·최대 기울기, 조향 시작 뒤 0.3 s 동안 돈 yaw를 잰다.
+pub fn steering_by_speed(
+    spec: CarSpec,
+    mass: f32,
+    settle_s: f32,
+    target_speed: f32,
+) -> SteeringMetrics {
+    let mut rig = Rig::new(spec, mass);
+    rig.run(settle_s);
+
+    rig.set_input(1.0, 0.0, 0.0);
+    for _ in 0..(120.0 / DT) as usize {
+        if rig.speed() >= target_speed {
+            break;
+        }
+        rig.step();
+    }
+
+    let steer_steps = (2.0 / DT).round() as usize;
+    let early_steps = (0.3 / DT).round() as usize;
+    let window_steps = (1.0 / DT).round() as usize;
+    let window_start = steer_steps - window_steps;
+    let window_s = window_steps as f32 * DT;
+    let (mut yaw_window, mut yaw_early, mut speed_window) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut max_slip, mut max_tilt) = (0.0f32, 0.0f32);
+    for i in 0..steer_steps {
+        // turn_radius와 같은 비례 제어로 가스만 써서 목표 속도를 유지한다.
+        let gas = ((target_speed - rig.speed()) * 0.5).clamp(0.0, 1.0);
+        rig.set_input(gas, 0.0, 1.0);
+        let before = rig.forward_xz();
+        rig.step();
+        let after = rig.forward_xz();
+        let dyaw = wrap_angle(signed_angle(before, after));
+        if i < early_steps {
+            yaw_early += dyaw;
+        }
+        let speed = rig.speed();
+        if i >= window_start {
+            yaw_window += dyaw;
+            speed_window += speed;
+        }
+        if speed > 0.1 {
+            let v = rig.velocity().linear;
+            let vdir = Vec2::new(v.x, v.z).normalize();
+            let slip = wrap_angle(signed_angle(after, vdir)).abs().to_degrees();
+            max_slip = max_slip.max(slip);
+        }
+        max_tilt = max_tilt.max(body_tilt_deg(rig.transform().rotation));
+    }
+    let yaw_rate_rad_s = yaw_window.abs() / window_s;
+    let avg_speed = speed_window / window_steps as f32;
+    SteeringMetrics {
+        yaw_rate_deg_s: yaw_rate_rad_s.to_degrees(),
+        lateral_accel: avg_speed * yaw_rate_rad_s,
+        max_slip_deg: max_slip,
+        max_tilt_deg: max_tilt,
+        yaw_0_3s_deg: yaw_early.abs().to_degrees(),
+        avg_speed,
+    }
+}
