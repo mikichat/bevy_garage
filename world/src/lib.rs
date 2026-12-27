@@ -6,6 +6,7 @@ pub mod npc;
 pub mod npc_models;
 pub mod pedestrian;
 pub mod player;
+pub mod player_car;
 pub mod prompt;
 pub mod roads;
 pub mod streaming;
@@ -21,6 +22,7 @@ pub use npc::*;
 pub use npc_models::*;
 pub use pedestrian::*;
 pub use player::*;
+pub use player_car::*;
 pub use prompt::*;
 pub use roads::*;
 pub use streaming::*;
@@ -308,6 +310,7 @@ impl Plugin for WorldPlugin {
             npc_models::NpcModelsPlugin,
             car_lights::CarLightsPlugin,
             hero::HeroPlugin,
+            player_car::PlayerCarPlugin,
         ))
             .insert_resource(RoadGraph::grid(GRID, BLOCK))
             .init_resource::<ActiveChunks>()

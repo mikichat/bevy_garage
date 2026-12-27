@@ -403,8 +403,10 @@ pub struct HeroPose {
     pub head: Quat,
     pub upper_arm_l: f32,
     pub lower_arm_l: f32,
+    pub hand_l: Quat,
     pub upper_arm_r: f32,
     pub lower_arm_r: f32,
+    pub hand_r: Quat,
     pub upper_leg_l: f32,
     pub lower_leg_l: f32,
     pub foot_l: f32,
@@ -457,8 +459,10 @@ pub fn hero_pose(gait: &HeroGait, d: &HeroDims, time: f32) -> HeroPose {
         head,
         upper_arm_l: mix(arm_l, AIR_ARM),
         lower_arm_l: mix(elbow, AIR_ELBOW),
+        hand_l: Quat::IDENTITY,
         upper_arm_r: mix(arm_r, AIR_ARM),
         lower_arm_r: mix(elbow, AIR_ELBOW),
+        hand_r: Quat::IDENTITY,
         upper_leg_l: mix(left.hip, AIR_HIP),
         lower_leg_l: mix(left.knee, AIR_KNEE),
         foot_l: mix(ankle_l, air_ankle),
@@ -471,16 +475,16 @@ pub fn hero_pose(gait: &HeroGait, d: &HeroDims, time: f32) -> HeroPose {
 /// 씬 안의 관절 하나. 엔티티와 기본 로컬 변환을 담는다.
 #[derive(Clone, Copy, Debug)]
 pub struct HeroJoint {
-    entity: Entity,
-    rest_translation: Vec3,
-    rest_rotation: Quat,
+    pub entity: Entity,
+    pub rest_translation: Vec3,
+    pub rest_rotation: Quat,
 }
 
 /// 주캐릭터 관절 묶음. 골반과 두 다리(위, 아래)가 있어야 만들어진다.
 /// 목, 척추, 머리, 팔, 발이 없으면 그 관절만 움직이지 않는다.
 #[derive(Clone, Copy, Debug)]
 pub struct HeroJoints {
-    dims: HeroDims,
+    pub dims: HeroDims,
     pelvis: HeroJoint,
     spine: Option<HeroJoint>,
     head: Option<HeroJoint>,
@@ -492,12 +496,14 @@ pub struct HeroJoints {
     lower_leg_l: HeroJoint,
     upper_leg_r: HeroJoint,
     lower_leg_r: HeroJoint,
+    hand_l: Option<HeroJoint>,
+    hand_r: Option<HeroJoint>,
     foot_l: Option<HeroJoint>,
     foot_r: Option<HeroJoint>,
 }
 
 /// 관절 이름으로 묶음을 만든다. 골반이나 다리가 없거나 치수가 맞지 않으면 None.
-fn resolve_joints(find: impl Fn(&str) -> Option<HeroJoint>) -> Option<HeroJoints> {
+pub fn resolve_joints(find: impl Fn(&str) -> Option<HeroJoint>) -> Option<HeroJoints> {
     let pelvis = find("pelvis")?;
     let upper_leg_l = find("upper_leg_L")?;
     let lower_leg_l = find("lower_leg_L")?;
@@ -518,6 +524,8 @@ fn resolve_joints(find: impl Fn(&str) -> Option<HeroJoint>) -> Option<HeroJoints
         lower_arm_l: find("lower_arm_L"),
         upper_arm_r: find("upper_arm_R"),
         lower_arm_r: find("lower_arm_R"),
+        hand_l: find("hand_L"),
+        hand_r: find("hand_R"),
         upper_leg_l,
         lower_leg_l,
         upper_leg_r,
@@ -540,10 +548,16 @@ fn write_joint(
 }
 
 impl HeroJoints {
-    fn write_pose(&self, transforms: &mut Query<&mut Transform>, pose: &HeroPose) {
+    pub fn write_pose(&self, transforms: &mut Query<&mut Transform>, pose: &HeroPose) {
         write_joint(transforms, &self.pelvis, pose.pelvis, pose.pelvis_dy);
         let optional = [(self.spine, pose.spine), (self.head, pose.head)];
         for (joint, rotation) in optional {
+            if let Some(joint) = joint {
+                write_joint(transforms, &joint, rotation, 0.);
+            }
+        }
+        let hand_rotations = [(self.hand_l, pose.hand_l), (self.hand_r, pose.hand_r)];
+        for (joint, rotation) in hand_rotations {
             if let Some(joint) = joint {
                 write_joint(transforms, &joint, rotation, 0.);
             }
