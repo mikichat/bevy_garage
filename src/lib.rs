@@ -13,7 +13,9 @@ use bevy::{
 };
 use bevy_garage_camera::{CameraConfig, CameraFollowScale, CameraFollowView};
 use bevy_garage_car::{aero_system, car_start_system, esp_system, CarRes, CarSet};
-use bevy_garage_light::{animate_light_direction, light_start_system};
+use bevy_garage_light::{
+    add_environment_lighting_to_cameras, animate_light_direction, light_start_system,
+};
 use bevy_garage_track::{track_polyline_start_system, SpawnCarOnTrackEvent, TrackPlugin};
 use bevy_rapier3d::plugin::WriteRapierContext;
 use bevy_rapier3d::prelude::*;
@@ -195,6 +197,7 @@ fn common_app(app: &mut App) -> &mut App {
                 input_system.in_set(CarSet::Input),
                 esp_system.in_set(CarSet::Esp).after(esp_run_after),
                 animate_light_direction,
+                add_environment_lighting_to_cameras,
                 dash_fps_system,
                 dash_speed_update_system,
             ),
