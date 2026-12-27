@@ -24,10 +24,10 @@ BODY_OUT = ROOT / "assets" / "sedan.glb"
 WHEEL_OUT = ROOT / "assets" / "sedan_wheel.glb"
 
 GROUND_SHIFT = -0.41
-SEAT_SHIFT = np.array([0.0, -0.03, 0.10], dtype=np.float64)
+SEAT_SHIFT = np.array([0.0, -0.09, 0.14], dtype=np.float64)
 DRIVER_SEAT_MIN = np.array([0.10, -10.0, -0.65])
 DRIVER_SEAT_MAX = np.array([0.65, 10.0, 0.06])
-STEERING_CENTER_TARGET = np.array([0.37, 0.39, 0.21])
+STEERING_CENTER_TARGET = np.array([0.37, 0.42, 0.16])
 CALIPER_CENTERS_TARGET = {
     "caliper_FL": np.array([0.80, -0.065, 1.49]),
     "caliper_FR": np.array([-0.80, -0.065, 1.49]),
@@ -180,6 +180,11 @@ def set_texture(material: dict, slot: str, texture_index: int, scale: float | No
         material["emissiveTexture"] = entry
 
 
+def set_specular(material: dict, factor: float) -> None:
+    """Bevy 0.20은 KHR_materials_specular.specularFactor를 reflectance=factor*0.5로 읽는다."""
+    material.setdefault("extensions", {})["KHR_materials_specular"] = {"specularFactor": factor}
+
+
 def wheel_names() -> tuple[tuple[str, str, float], ...]:
     return (
         ("Bolt", "sedan_wheel_bolt", 0.35),
@@ -217,31 +222,30 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
     materials: dict[str, int] = {}
     material("sedan_paint", "Paint_Blue", "Paint_Blue", roughnessFactor=0.17, metallicFactor=0.75)
     paint = out.gltf["materials"][materials["sedan_paint"]]
-    paint["extensions"] = {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.025}}
-    set_texture(paint, "normal", textures["paint_normal"], 0.38)
+    paint["extensions"] = {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.03}}
+    set_texture(paint, "normal", textures["paint_normal"], 0.16)
 
-    material("sedan_dark_trim", "Gap", "Gap", baseColorFactor=[0.021, 0.021, 0.023, 1.0], roughnessFactor=0.84, metallicFactor=0.0)
+    material("sedan_dark_trim", "Gap", "Gap", baseColorFactor=[0.016, 0.017, 0.019, 1.0], roughnessFactor=0.92, metallicFactor=0.0)
     material("sedan_chassis_metal", "Steel", "Steel", baseColorFactor=[0.20, 0.22, 0.24, 1.0], roughnessFactor=0.46, metallicFactor=0.88)
     material("sedan_piano", "Piano", "Gap", roughnessFactor=0.07, metallicFactor=0.12)
     material("sedan_plastic", "Plastic", "Gap", roughnessFactor=0.60, metallicFactor=0.0)
-    material("sedan_chrome", "Chrome", "Chrome", roughnessFactor=0.05, metallicFactor=1.0)
-    material("sedan_glass_front", "Glass", "Glass", baseColorFactor=[0.04, 0.05, 0.06, 0.10], roughnessFactor=0.015, metallicFactor=0.05)
-    material("sedan_glass_side", "Glass", "Glass", baseColorFactor=[0.04, 0.05, 0.06, 0.25], roughnessFactor=0.02, metallicFactor=0.05)
-    material("sedan_glass_rear", "Glass", "Glass", baseColorFactor=[0.03, 0.04, 0.05, 0.34], roughnessFactor=0.02, metallicFactor=0.05)
+    material("sedan_chrome", "Chrome", "Chrome", baseColorFactor=[0.86, 0.89, 0.94, 1.0], roughnessFactor=0.07, metallicFactor=1.0)
+    material("sedan_glass_front", "Glass", "Glass", baseColorFactor=[0.010, 0.012, 0.015, 0.08], roughnessFactor=0.015, metallicFactor=0.0)
+    material("sedan_glass_side", "Glass", "Glass", baseColorFactor=[0.010, 0.012, 0.015, 0.18], roughnessFactor=0.020, metallicFactor=0.0)
+    material("sedan_glass_rear", "Glass", "Glass", baseColorFactor=[0.008, 0.010, 0.013, 0.24], roughnessFactor=0.020, metallicFactor=0.0)
     for name in ("sedan_glass_front", "sedan_glass_side", "sedan_glass_rear"):
         item = out.gltf["materials"][materials[name]]
         item["alphaMode"] = "BLEND"
         item["doubleSided"] = True
     material("sedan_frit", "Frit", "Gap", roughnessFactor=0.24, metallicFactor=0.0)
-    material("sedan_lens", "Lens", "Glass", baseColorFactor=[0.92, 0.96, 1.0, 0.24], roughnessFactor=0.035, metallicFactor=0.0)
+    material("sedan_lens", "Lens", "Glass", baseColorFactor=[0.010, 0.012, 0.015, 0.08], roughnessFactor=0.020, metallicFactor=0.0)
     material("sedan_lens_red", "Lens_Red", "Lens", baseColorFactor=[0.42, 0.02, 0.03, 0.36], roughnessFactor=0.05, metallicFactor=0.0)
     for name in ("sedan_lens", "sedan_lens_red"):
         item = out.gltf["materials"][materials[name]]
         item["alphaMode"] = "BLEND"
         item["doubleSided"] = True
-    set_texture(out.gltf["materials"][materials["sedan_lens"]], "baseColor", textures["head_lens"])
     set_texture(out.gltf["materials"][materials["sedan_lens_red"]], "baseColor", textures["tail_lens"])
-    material("sedan_lamp_housing", "Lamp_Black", "Gap", baseColorFactor=[0.018, 0.020, 0.023, 1.0], roughnessFactor=0.28, metallicFactor=0.35)
+    material("sedan_lamp_housing", "Lamp_Black", "Gap", baseColorFactor=[0.012, 0.014, 0.016, 1.0], roughnessFactor=0.60, metallicFactor=0.10)
     material("sedan_head", "LED", "LED", baseColorFactor=[1.0, 0.99, 0.94, 1.0], roughnessFactor=0.16, metallicFactor=0.0)
     material("sedan_tail", "LED_Red", "LED_Red", baseColorFactor=[0.75, 0.03, 0.03, 1.0], roughnessFactor=0.22, metallicFactor=0.0)
     material("sedan_brake", "LED_Red", "LED_Red", baseColorFactor=[0.86, 0.03, 0.03, 1.0], roughnessFactor=0.20, metallicFactor=0.0)
@@ -262,10 +266,15 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
     for name in ("sedan_tail", "sedan_brake"):
         set_texture(out.gltf["materials"][materials[name]], "baseColor", textures["tail_lens"])
         set_texture(out.gltf["materials"][materials[name]], "emissive", textures["tail_lens"])
-    material("sedan_projector", "Projector", "Chrome", roughnessFactor=0.025, metallicFactor=0.60)
+    material("sedan_projector", "Projector", "Chrome", baseColorFactor=[0.075, 0.085, 0.098, 1.0], roughnessFactor=0.08, metallicFactor=1.0)
     material("sedan_reflector", "Reflector", "Lens_Red", baseColorFactor=[0.42, 0.03, 0.03, 1.0], roughnessFactor=0.24, metallicFactor=0.0)
-    material("sedan_grille", "Mesh_Square", "Plastic", roughnessFactor=0.45, metallicFactor=0.35)
-    material("sedan_mirror", "Mirror", "Chrome", roughnessFactor=0.035, metallicFactor=1.0)
+    material("sedan_grille", "Mesh_Square", "Plastic", baseColorFactor=[0.10, 0.11, 0.12, 1.0], roughnessFactor=0.08, metallicFactor=1.0)
+    grille = out.gltf["materials"][materials["sedan_grille"]]
+    grille["alphaMode"] = "MASK"
+    # 낮은 mip에서도 구멍 커버리지가 마스크를 유지하도록 컷오프를 낮춘다.
+    grille["alphaCutoff"] = 0.15
+    grille["doubleSided"] = True
+    material("sedan_mirror", "Mirror", "Chrome", baseColorFactor=[0.88, 0.91, 0.95, 1.0], roughnessFactor=0.05, metallicFactor=1.0)
     material("sedan_plate", "Plate", "Plastic", baseColorFactor=[1.0, 1.0, 1.0, 1.0], roughnessFactor=0.42, metallicFactor=0.0)
     set_texture(out.gltf["materials"][materials["sedan_plate"]], "baseColor", textures["plate"])
     material("sedan_trim", "Trim", "Plastic", roughnessFactor=0.72, metallicFactor=0.0)
@@ -286,7 +295,24 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
         item = out.gltf["materials"][material_index]
         if "normalTexture" in item:
             item["normalTexture"]["scale"] = 0.045
-    out.gltf["materials"][materials["sedan_paint"]]["normalTexture"]["scale"] = 0.32
+    out.gltf["materials"][materials["sedan_paint"]]["normalTexture"]["scale"] = 0.16
+    for name, factor in (
+        ("sedan_dark_trim", 0.20),
+        ("sedan_chassis_metal", 0.22),
+        ("sedan_grille", 0.15),
+        ("sedan_chrome", 1.0),
+        ("sedan_mirror", 1.0),
+        ("sedan_lens", 1.0),
+        ("sedan_glass_front", 1.0),
+        ("sedan_glass_side", 1.0),
+        ("sedan_glass_rear", 1.0),
+        ("sedan_lamp_housing", 0.15),
+    ):
+        set_specular(out.gltf["materials"][materials[name]], factor)
+    # LED 지오메트리가 가는 점선이므로 텍스처 줄무늬 없이 이어진 균일 띠로 만든다.
+    head = out.gltf["materials"][materials["sedan_head"]]
+    head["pbrMetallicRoughness"].pop("baseColorTexture", None)
+    head.pop("emissiveTexture", None)
     return materials
 
 
@@ -300,7 +326,12 @@ def build_wheel_materials(out: GlbBuilder, source_materials: dict[str, dict]) ->
     for old, new, rough in wheel_names():
         item = copy.deepcopy(source_materials[old])
         item["name"] = new
-        item.setdefault("pbrMetallicRoughness", {})["roughnessFactor"] = rough
+        pbr = item.setdefault("pbrMetallicRoughness", {})
+        pbr["roughnessFactor"] = rough
+        if new in ("sedan_tyre", "sedan_tread", "sedan_sidewall"):
+            pbr["baseColorFactor"] = [0.045, 0.047, 0.050, 1.0]
+            pbr["metallicFactor"] = 0.0
+            set_specular(item, 0.15)
         materials[old] = out.add_material(item)
     set_texture(out.gltf["materials"][materials["Sidewall"]], "baseColor", sidewall)
     set_texture(out.gltf["materials"][materials["Disc"]], "baseColor", disc_base_index)
@@ -434,20 +465,20 @@ def ambient_occlusion(source_material: str, positions: np.ndarray) -> np.ndarray
     gray = np.ones(len(positions), dtype=np.float32)
     y = positions[:, 1]
     if source_material == "Gap":
-        gray.fill(0.58)
+        gray.fill(0.65)
     elif source_material == "Arch":
         gray.fill(0.76)
         centers = ((0.8, 1.49), (-0.8, 1.49), (0.8, -1.49), (-0.8, -1.49))
         for cx, cz in centers:
             distance = np.sqrt((positions[:, 0] - cx) ** 2 + (positions[:, 2] - cz) ** 2)
             near = (distance < 0.55) & (y < 0.78)
-            gray[near] = np.minimum(gray[near], 0.44 + 0.55 * distance[near] / 0.55)
+            gray[near] = np.minimum(gray[near], 0.65 + 0.12 * distance[near] / 0.55)
     elif source_material in ("Under", "Chassis", "Exhaust", "Cast", "Pad", "Bolt", "Steel", "Spring", "Damper"):
-        gray[:] = np.clip(0.74 - (y - 0.15) * 0.90, 0.44, 0.78)
+        gray[:] = np.clip(0.80 - (y - 0.15) * 0.45, 0.65, 0.80)
     elif source_material in ("Mesh_Square", "Grille_Frame"):
-        gray[:] = np.clip(0.70 - (0.42 - y) * 0.70, 0.48, 0.72)
+        gray[:] = np.clip(0.76 - (0.42 - y) * 0.30, 0.65, 0.78)
     elif source_material == "Carpet":
-        gray[:] = np.clip(0.82 - (y - 0.19) * 0.65, 0.58, 0.82)
+        gray[:] = np.clip(0.84 - (y - 0.19) * 0.35, 0.65, 0.84)
     else:
         gray.fill(0.68)
     color = np.repeat(gray[:, None], 4, axis=1)
@@ -547,7 +578,7 @@ BODY_ALIAS = {
     "Lamp_Amber": "sedan_signal_l",
     "Projector": "sedan_projector",
     "Reflector": "sedan_reflector",
-    "Grille_Frame": "sedan_dark_trim",
+    "Grille_Frame": "sedan_chrome",
     "Mesh_Square": "sedan_grille",
     "Mirror": "sedan_mirror",
     "Mirror_Case": "sedan_dark_trim",
@@ -688,6 +719,18 @@ def patch_paint_record(record: Prepared) -> Prepared:
     new_tangents = np.asarray(new_tangents, dtype=np.float64)
     new_uvs = np.asarray(new_uvs, dtype=np.float64)
     all_axes = np.asarray([key[0] for key in welded], dtype=np.int32)
+    # 원본 법선은 절대 평균하거나 다시 계산하지 않는다. 판 경계의 의도된 꺾임을 유지한다.
+    for vertex_index, axis in enumerate(all_axes):
+        world_u, world_v = axis_vectors[int(axis)]
+        tangent = world_u - new_normals[vertex_index] * np.dot(new_normals[vertex_index], world_u)
+        length = np.linalg.norm(tangent)
+        if length < 1.0e-8:
+            tangent = np.cross(new_normals[vertex_index], world_v)
+            length = np.linalg.norm(tangent)
+        tangent /= max(float(length), 1.0e-12)
+        bitangent = np.cross(new_normals[vertex_index], tangent)
+        handedness = 1.0 if np.dot(bitangent, world_v) >= 0.0 else -1.0
+        new_tangents[vertex_index] = np.concatenate([tangent, [handedness]])
     for axis in range(3):
         selected = all_axes == axis
         if not selected.any():
