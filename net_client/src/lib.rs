@@ -12,8 +12,8 @@ use bevy_garage_net::{
     PROTOCOL_ID, RELIABLE, TICK_HZ, UNRELIABLE,
 };
 use bevy_garage_world::{
-    FootCharacter, HijackRequest, NpcAuthority, RoadGraph, SignalClockOffset, VehicleColor,
-    VehicleKind, VehicleModels, LANE_LENGTH,
+    enter_exit_car_system, FootCharacter, HijackRequest, NpcAuthority, RoadGraph,
+    SignalClockOffset, VehicleColor, VehicleKind, VehicleModels, LANE_LENGTH,
 };
 use bevy_rapier3d::prelude::Velocity;
 use renet::RenetClient;
@@ -65,7 +65,7 @@ impl Plugin for NetClientPlugin {
                     npcs::hijack_npc_system,
                     net_transport_system,
                     parked::reset_parked_system,
-                    parked::parked_message_system,
+                    parked::parked_message_system.after(enter_exit_car_system),
                     net_message_system,
                     parked::spawn_remote_parked_system,
                     parked::sync_local_parked_system,
