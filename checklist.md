@@ -278,7 +278,7 @@
 
 - [x] 모델 손질과 GLB 생성: `tools/sedan`, `assets/sedan.glb`, `assets/sedan_wheel.glb` (sedan-model, Codex)
 - [ ] 세단 크기·무게·가속·최고 속도와 새 GLB 연결: `car/src` (sedan-drive, Codex)
-- [ ] 도장·크롬·유리에 하늘이 비치는 환경 반사 (sedan-light, Codex)
+- [x] 도장·크롬·유리에 하늘이 비치는 환경 반사 (sedan-light, Codex)
 - [ ] 브레이크등·방향지시등, 운전대 회전, 앉은 운전자: `world/src/player_car.rs` (sedan-cabin, Codex)
 - [x] 경주차 치수·이름을 가정한 곳 조사 (Haiku, 읽기 전용)
 - [x] 앉은 자세에 필요한 뼈대·좌석 좌표 조사 (Haiku, 읽기 전용)
