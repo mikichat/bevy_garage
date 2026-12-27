@@ -1,5 +1,5 @@
 // 경주차 정지 이동 회귀 테스트와 구동 지표 측정 출력
-use crate::drive_harness::{idle_drift, measure, Rig};
+use crate::drive_harness::{idle_drift, measure, steering_by_speed, Rig, STEERING_SPEEDS};
 use crate::CarSpec;
 use crate::{coasting_rolling_force, Car};
 use bevy::prelude::*;
@@ -159,4 +159,58 @@ fn print_race_accel_median() {
     eprintln!("ACCEL_RUNS {times:?}");
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     eprintln!("ACCEL_MEDIAN {:.4}", times[times.len() / 2]);
+}
+
+#[test]
+#[ignore = "속도별 조향 반응 측정 출력용. --ignored --nocapture로 실행"]
+fn print_steering_by_speed() {
+    eprintln!(
+        "STEER  target  avg_speed  yaw_rate_deg_s  lat_accel  max_slip_deg  max_tilt_deg  yaw_0_3s_deg"
+    );
+    for &target in &STEERING_SPEEDS {
+        let m = steering_by_speed(CarSpec::default(), RACE_CAR_MASS, SETTLE_S, target);
+        eprintln!(
+            "STEER  {:6.1}  {:9.3}  {:14.3}  {:9.3}  {:12.3}  {:12.3}  {:12.3}",
+            target,
+            m.avg_speed,
+            m.yaw_rate_deg_s,
+            m.lateral_accel,
+            m.max_slip_deg,
+            m.max_tilt_deg,
+            m.yaw_0_3s_deg
+        );
+    }
+}
+
+#[test]
+fn race_car_steering_yaw_0_3s_shrinks_with_speed_without_rolling_over() {
+    let measured: Vec<_> = STEERING_SPEEDS
+        .iter()
+        .map(|&target| {
+            (
+                target,
+                steering_by_speed(CarSpec::default(), RACE_CAR_MASS, SETTLE_S, target),
+            )
+        })
+        .collect();
+    for (target, m) in &measured {
+        assert!(
+            m.max_tilt_deg < 30.0,
+            "{target:.0} m/s에서 조향 1.0을 2 s 주었을 때 최대 기울기 {:.3}도(30도 미만이어야 함), yaw_0_3s={:.3}도",
+            m.max_tilt_deg,
+            m.yaw_0_3s_deg
+        );
+    }
+    // STEERING_SPEEDS = [5, 14, 28, 42]
+    let yaw_14 = measured[1].1.yaw_0_3s_deg;
+    let yaw_28 = measured[2].1.yaw_0_3s_deg;
+    let yaw_42 = measured[3].1.yaw_0_3s_deg;
+    assert!(
+        yaw_28 < yaw_14,
+        "조향 0.3 s 동안 돈 yaw: 14 m/s {yaw_14:.3}도, 28 m/s {yaw_28:.3}도"
+    );
+    assert!(
+        yaw_42 < yaw_28,
+        "조향 0.3 s 동안 돈 yaw: 28 m/s {yaw_28:.3}도, 42 m/s {yaw_42:.3}도"
+    );
 }
