@@ -132,6 +132,158 @@ def texture_problems(glb: Glb, label: str) -> list[str]:
     return problems
 
 
+def sample_normal_texture(texture: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    height, width = texture.shape[:2]
+    x = np.mod(u, 1.0) * width
+    y = np.mod(v, 1.0) * height
+    x0 = np.floor(x).astype(np.int64) % width
+    x1 = (x0 + 1) % width
+    y0 = np.floor(y).astype(np.int64) % height
+    y1 = (y0 + 1) % height
+    fx = x - np.floor(x)
+    fy = y - np.floor(y)
+    top = (1.0 - fx)[:, None] * texture[y0, x0] + fx[:, None] * texture[y0, x1]
+    bottom = (1.0 - fx)[:, None] * texture[y1, x0] + fx[:, None] * texture[y1, x1]
+    return ((1.0 - fy)[:, None] * top + fy[:, None] * bottom) * 2.0 - 1.0
+
+
+def normal_map_problems(glb: Glb, label: str) -> list[str]:
+    """Bevy의 TBN 보간과 노멀 맵 적용을 흉내 내어 최종 법선 각도를 검사한다."""
+    problems = []
+    rng = np.random.default_rng(20261227)
+    texture_cache = {}
+    stats = {}
+    for mesh in glb.gltf["meshes"]:
+        for pi, prim in enumerate(mesh["primitives"]):
+            material_index = prim.get("material")
+            if material_index is None:
+                continue
+            material = glb.gltf["materials"][material_index]
+            name = material.get("name", f"material{material_index}")
+            normal_texture_entry = material.get("normalTexture")
+            if not normal_texture_entry:
+                continue
+            required = {"POSITION", "NORMAL", "TEXCOORD_0", "TANGENT"}
+            if not required.issubset(prim["attributes"]):
+                problems.append(f"{label} {name}[{pi}] lacks normal-map attributes {sorted(required)}")
+                continue
+            texture_index = glb.gltf["textures"][normal_texture_entry["index"]]["source"]
+            if texture_index not in texture_cache:
+                data, _ = glb.image_bytes(texture_index)
+                with Image.open(io.BytesIO(data)) as opened:
+                    texture_cache[texture_index] = np.asarray(opened.convert("RGB"), dtype=np.float64) / 255.0
+            texture = texture_cache[texture_index]
+            scale = float(normal_texture_entry.get("scale", 1.0))
+            positions = glb.accessor(prim["attributes"]["POSITION"]).astype(np.float64)
+            normals = glb.accessor(prim["attributes"]["NORMAL"]).astype(np.float64)
+            tangents = glb.accessor(prim["attributes"]["TANGENT"]).astype(np.float64)
+            uvs = glb.accessor(prim["attributes"]["TEXCOORD_0"]).astype(np.float64)
+            triangles = glb.accessor(prim["indices"]).reshape(-1, 3)
+            if not len(triangles):
+                continue
+            bary = rng.dirichlet([0.6, 0.6, 0.6], size=(len(triangles), 3))
+            weights = bary
+            interpolated_normals = np.zeros((len(triangles), 3, 3))
+            interpolated_tangents = np.zeros((len(triangles), 3, 4))
+            interpolated_uvs = np.zeros((len(triangles), 3, 2))
+            for corner in range(3):
+                index = triangles[:, corner]
+                weight = weights[:, :, corner:corner + 1]
+                interpolated_normals += weight * normals[index][:, None, :]
+                interpolated_tangents += weight * tangents[index][:, None, :]
+                interpolated_uvs += weight * uvs[index][:, None, :]
+            tangent_xyz = interpolated_tangents[..., :3]
+            handedness = interpolated_tangents[..., 3]
+            tangent_xyz /= np.maximum(np.linalg.norm(tangent_xyz, axis=2, keepdims=True), 1.0e-12)
+            interpolated_normals /= np.maximum(np.linalg.norm(interpolated_normals, axis=2, keepdims=True), 1.0e-12)
+            bitangent = np.cross(interpolated_normals, tangent_xyz) * handedness[..., None]
+            sampled = sample_normal_texture(
+                texture,
+                interpolated_uvs[..., 0].reshape(-1),
+                interpolated_uvs[..., 1].reshape(-1),
+            ).reshape(interpolated_uvs[..., 0].shape + (3,))
+            sampled *= scale
+            mapped = (
+                interpolated_normals
+                + tangent_xyz * sampled[..., 0:1]
+                + bitangent * sampled[..., 1:2]
+            )
+            mapped /= np.maximum(np.linalg.norm(mapped, axis=2, keepdims=True), 1.0e-12)
+            cosine = np.clip(np.sum(mapped * interpolated_normals, axis=2), -1.0, 1.0)
+            angles = np.degrees(np.arccos(cosine)).reshape(-1)
+            previous = stats.get(name)
+            stats[name] = np.concatenate([previous, angles]) if previous is not None else angles
+            if not np.all(np.abs(np.abs(handedness) - 1.0) < 1.0e-3):
+                problems.append(f"{label} {name}[{pi}] has non-unit TANGENT handedness")
+            if name == "sedan_paint" and "COLOR_0" in prim["attributes"]:
+                color = glb.accessor(prim["attributes"]["COLOR_0"]).astype(np.float64)
+                if color[:, :3].std(axis=0).max() > 1.0 / 255.0 or color[:, :3].mean() < 250.0 / 255.0:
+                    problems.append(f"paint COLOR_0 varies and can make visible blotches: min={color.min(0).tolist()}, max={color.max(0).tolist()}")
+    for name, angles in sorted(stats.items()):
+        mean = float(angles.mean())
+        maximum = float(angles.max())
+        print(f"normal-map deviation {name}: mean={mean:.4f}deg max={maximum:.4f}deg samples={len(angles)}")
+        if mean > 1.0 or maximum > 3.0:
+            problems.append(
+                f"{label} {name} normal-map deviation is mean={mean:.4f}deg max={maximum:.4f}deg, limit is 1/3 degrees"
+            )
+    return problems
+
+
+def plate_separation_problems(glb: Glb) -> list[str]:
+    """앞번호판과 뒤판의 최대 바깥면 거리가 2 mm 이상인지 확인한다."""
+    material_indices = {
+        index for index, material in enumerate(glb.gltf["materials"]) if material.get("name") == "sedan_plate"
+    }
+    plate_points = []
+    for node_index, node in enumerate(glb.gltf["nodes"]):
+        if "mesh" not in node:
+            continue
+        for prim in glb.gltf["meshes"][node["mesh"]]["primitives"]:
+            if prim.get("material") not in material_indices:
+                continue
+            positions = glb.accessor(prim["attributes"]["POSITION"])
+            if node.get("translation"):
+                positions = positions + np.asarray(node["translation"], dtype=np.float64)
+            plate_points.append(positions[positions[:, 2] > 2.0])
+    if not plate_points:
+        return ["sedan_plate has no front geometry"]
+    plate_points = np.vstack(plate_points)
+    plate_low, plate_high = plate_points.min(axis=0), plate_points.max(axis=0)
+    if not np.all(np.isfinite(plate_high)):
+        return ["sedan_plate has no geometry"]
+    plate_front_z = float(plate_high[2])
+    backing_z = -np.inf
+    backing_materials = {
+        index
+        for index, material in enumerate(glb.gltf["materials"])
+        if material.get("name") == "sedan_dark_trim"
+    }
+    for node_index, node in enumerate(glb.gltf["nodes"]):
+        if "mesh" not in node:
+            continue
+        for prim in glb.gltf["meshes"][node["mesh"]]["primitives"]:
+            if prim.get("material") not in backing_materials:
+                continue
+            positions = glb.accessor(prim["attributes"]["POSITION"])
+            if node.get("translation"):
+                positions = positions + np.asarray(node["translation"], dtype=np.float64)
+            candidate = positions[
+                (positions[:, 0] >= float(plate_low[0]))
+                & (positions[:, 0] <= float(plate_high[0]))
+                & (positions[:, 1] >= float(plate_low[1]) - 0.005)
+                & (positions[:, 1] <= float(plate_high[1]) + 0.005)
+                & (positions[:, 2] > 2.0)
+            ]
+            if len(candidate):
+                backing_z = max(backing_z, float(candidate[:, 2].max()))
+    gap = plate_front_z - float(backing_z)
+    print(f"front plate/backing z gap: {gap * 1000.0:.3f} mm")
+    if gap < 0.002:
+        return [f"front plate and backing gap is {gap * 1000.0:.3f} mm, minimum is 2 mm"]
+    return []
+
+
 def main() -> int:
     problems: list[str] = []
     if not BODY.exists() or not WHEEL.exists():
@@ -255,6 +407,9 @@ def main() -> int:
         problems += primitive_problems(glb, label)
         problems += finite_problems(glb, label)
         problems += texture_problems(glb, label)
+        problems += normal_map_problems(glb, label)
+        if label == "sedan.glb":
+            problems += plate_separation_problems(glb)
         flip_count, flip_issues = flip_problems(glb, label)
         problems += flip_issues
         print(f"flipped-face pairs in {label}: {flip_count}")
