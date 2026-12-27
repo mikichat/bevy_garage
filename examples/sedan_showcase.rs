@@ -1,6 +1,6 @@
-// 새 세단 본체·바퀴 GLB를 일곱 시점에서 찍어 target 폴더에 저장하고 스스로 끝내는 예제
+// 새 세단 본체·바퀴 GLB를 열 시점에서 찍어 target 폴더에 저장하고 스스로 끝내는 예제
 //! Sedan showcase: drops `sedan.glb` and four `sedan_wheel.glb` wheels at the
-//! mounts read from `CarSpec::default()`, saves seven screenshots into `target/`,
+//! mounts read from `CarSpec::default()`, saves ten screenshots into `target/`,
 //! and exits.
 //!
 //!     cargo run --example sedan_showcase
@@ -13,13 +13,14 @@ use bevy::{
 };
 use bevy_garage::fps_limit::{FpsLimitPlugin, TEST_FPS};
 use bevy_garage_car::CarSpec;
-use bevy_garage_light::light_start_system;
+use bevy_garage_light::{add_environment_lighting_to_cameras, light_start_system};
 use std::f32::consts::FRAC_PI_2;
 
 const CAR_SCENE: &str = "sedan.glb#Scene0";
 const WHEEL_SCENE: &str = "sedan_wheel.glb#Scene0";
 
-const SETTLE_SECS: f32 = 2.0;
+/// Long enough for the render pipelines of every material to compile.
+const SETTLE_SECS: f32 = 6.0;
 const SHOT_GAP_SECS: f32 = 0.8;
 const CAMERA_FOV: f32 = 0.6;
 
@@ -38,13 +39,16 @@ struct ShowAssets {
 /// One screenshot: camera transform, front steering angle in degrees, output path.
 type Shot = (fn() -> Transform, f32, &'static str);
 
-const SHOTS: [Shot; 7] = [
+const SHOTS: [Shot; 10] = [
     (front_three_quarter_camera, 0.0, "target/sedan_front_3q.png"),
     (rear_three_quarter_camera, 0.0, "target/sedan_rear_3q.png"),
     (side_camera, 0.0, "target/sedan_side.png"),
     (front_close_camera, 0.0, "target/sedan_front_close.png"),
     (wheel_close_camera, 0.0, "target/sedan_wheel_close.png"),
     (driver_camera, 0.0, "target/sedan_driver.png"),
+    (headlight_camera, 0.0, "target/sedan_headlight.png"),
+    (belt_line_camera, 0.0, "target/sedan_belt_line.png"),
+    (cabin_camera, 0.0, "target/sedan_cabin.png"),
     (
         steered_front_camera,
         39.0,
@@ -84,7 +88,10 @@ fn main() {
         FpsLimitPlugin(TEST_FPS),
     ))
     .add_systems(Startup, (light_start_system, setup_scene))
-    .add_systems(Update, showcase_system);
+    .add_systems(
+        Update,
+        (add_environment_lighting_to_cameras, showcase_system),
+    );
     app.run();
 }
 
@@ -228,4 +235,16 @@ fn driver_camera() -> Transform {
 
 fn steered_front_camera() -> Transform {
     Transform::from_xyz(4.0, 2.0, 5.1).looking_at(Vec3::new(-0.1, 0.40, 0.6), Vec3::Y)
+}
+
+fn headlight_camera() -> Transform {
+    Transform::from_xyz(1.5, 0.95, 3.6).looking_at(Vec3::new(0.72, 0.68, 2.1), Vec3::Y)
+}
+
+fn belt_line_camera() -> Transform {
+    Transform::from_xyz(2.4, 1.5, -0.6).looking_at(Vec3::new(0.85, 0.95, 0.1), Vec3::Y)
+}
+
+fn cabin_camera() -> Transform {
+    Transform::from_xyz(-0.55, 1.28, -0.75).looking_at(Vec3::new(0.35, 0.75, 0.55), Vec3::Y)
 }

@@ -24,10 +24,10 @@ BODY_OUT = ROOT / "assets" / "sedan.glb"
 WHEEL_OUT = ROOT / "assets" / "sedan_wheel.glb"
 
 GROUND_SHIFT = -0.41
-SEAT_SHIFT = np.array([0.0, -0.03, 0.10], dtype=np.float64)
+SEAT_SHIFT = np.array([0.0, -0.09, 0.14], dtype=np.float64)
 DRIVER_SEAT_MIN = np.array([0.10, -10.0, -0.65])
 DRIVER_SEAT_MAX = np.array([0.65, 10.0, 0.06])
-STEERING_CENTER_TARGET = np.array([0.37, 0.39, 0.21])
+STEERING_CENTER_TARGET = np.array([0.37, 0.42, 0.16])
 CALIPER_CENTERS_TARGET = {
     "caliper_FL": np.array([0.80, -0.065, 1.49]),
     "caliper_FR": np.array([-0.80, -0.065, 1.49]),
@@ -90,16 +90,16 @@ def paint_normal_image(size: int = 512) -> Image.Image:
     x, y = np.meshgrid(grid, grid)
     height = np.zeros((size, size), dtype=np.float64)
     for _ in range(42):
-        fx = int(rng.integers(2, 81))
-        fy = int(rng.integers(2, 81))
-        amplitude = float(rng.uniform(0.12, 1.0) / math.sqrt(fx * fx + fy * fy))
+        fx = int(rng.integers(2, 19))
+        fy = int(rng.integers(2, 19))
+        amplitude = float(rng.uniform(0.0007, 0.0021))
         phase = float(rng.uniform(0.0, math.tau))
         height += amplitude * np.sin(math.tau * (fx * x + fy * y) + phase)
     flakes = rng.random((size, size))
     rolled = sum(np.roll(np.roll(flakes, dy, axis=0), dx, axis=1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)) / 9.0
-    height += 0.035 * (rolled - 0.5)
+    height += 0.0008 * (rolled - 0.5)
     dy, dx = np.gradient(height)
-    normal = np.stack([-dx * 36.0, -dy * 36.0, np.ones_like(height)], axis=2)
+    normal = np.stack([-dx * 4.5, -dy * 4.5, np.ones_like(height)], axis=2)
     normal /= np.linalg.norm(normal, axis=2, keepdims=True)
     return Image.fromarray(((normal * 0.5 + 0.5) * 255).astype(np.uint8), "RGB")
 
@@ -180,6 +180,11 @@ def set_texture(material: dict, slot: str, texture_index: int, scale: float | No
         material["emissiveTexture"] = entry
 
 
+def set_specular(material: dict, factor: float) -> None:
+    """Bevy 0.20은 KHR_materials_specular.specularFactor를 reflectance=factor*0.5로 읽는다."""
+    material.setdefault("extensions", {})["KHR_materials_specular"] = {"specularFactor": factor}
+
+
 def wheel_names() -> tuple[tuple[str, str, float], ...]:
     return (
         ("Bolt", "sedan_wheel_bolt", 0.35),
@@ -217,31 +222,30 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
     materials: dict[str, int] = {}
     material("sedan_paint", "Paint_Blue", "Paint_Blue", roughnessFactor=0.17, metallicFactor=0.75)
     paint = out.gltf["materials"][materials["sedan_paint"]]
-    paint["extensions"] = {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.025}}
-    set_texture(paint, "normal", textures["paint_normal"], 0.38)
+    paint["extensions"] = {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.03}}
+    set_texture(paint, "normal", textures["paint_normal"], 0.16)
 
-    material("sedan_dark_trim", "Gap", "Gap", baseColorFactor=[0.021, 0.021, 0.023, 1.0], roughnessFactor=0.84, metallicFactor=0.0)
+    material("sedan_dark_trim", "Gap", "Gap", baseColorFactor=[0.016, 0.017, 0.019, 1.0], roughnessFactor=0.92, metallicFactor=0.0)
     material("sedan_chassis_metal", "Steel", "Steel", baseColorFactor=[0.20, 0.22, 0.24, 1.0], roughnessFactor=0.46, metallicFactor=0.88)
     material("sedan_piano", "Piano", "Gap", roughnessFactor=0.07, metallicFactor=0.12)
     material("sedan_plastic", "Plastic", "Gap", roughnessFactor=0.60, metallicFactor=0.0)
-    material("sedan_chrome", "Chrome", "Chrome", roughnessFactor=0.05, metallicFactor=1.0)
-    material("sedan_glass_front", "Glass", "Glass", baseColorFactor=[0.04, 0.05, 0.06, 0.10], roughnessFactor=0.015, metallicFactor=0.05)
-    material("sedan_glass_side", "Glass", "Glass", baseColorFactor=[0.04, 0.05, 0.06, 0.25], roughnessFactor=0.02, metallicFactor=0.05)
-    material("sedan_glass_rear", "Glass", "Glass", baseColorFactor=[0.03, 0.04, 0.05, 0.34], roughnessFactor=0.02, metallicFactor=0.05)
+    material("sedan_chrome", "Chrome", "Chrome", baseColorFactor=[0.86, 0.89, 0.94, 1.0], roughnessFactor=0.07, metallicFactor=1.0)
+    material("sedan_glass_front", "Glass", "Glass", baseColorFactor=[0.010, 0.012, 0.015, 0.08], roughnessFactor=0.015, metallicFactor=0.0)
+    material("sedan_glass_side", "Glass", "Glass", baseColorFactor=[0.010, 0.012, 0.015, 0.18], roughnessFactor=0.020, metallicFactor=0.0)
+    material("sedan_glass_rear", "Glass", "Glass", baseColorFactor=[0.008, 0.010, 0.013, 0.24], roughnessFactor=0.020, metallicFactor=0.0)
     for name in ("sedan_glass_front", "sedan_glass_side", "sedan_glass_rear"):
         item = out.gltf["materials"][materials[name]]
         item["alphaMode"] = "BLEND"
         item["doubleSided"] = True
     material("sedan_frit", "Frit", "Gap", roughnessFactor=0.24, metallicFactor=0.0)
-    material("sedan_lens", "Lens", "Glass", baseColorFactor=[0.92, 0.96, 1.0, 0.24], roughnessFactor=0.035, metallicFactor=0.0)
+    material("sedan_lens", "Lens", "Glass", baseColorFactor=[0.010, 0.012, 0.015, 0.08], roughnessFactor=0.020, metallicFactor=0.0)
     material("sedan_lens_red", "Lens_Red", "Lens", baseColorFactor=[0.42, 0.02, 0.03, 0.36], roughnessFactor=0.05, metallicFactor=0.0)
     for name in ("sedan_lens", "sedan_lens_red"):
         item = out.gltf["materials"][materials[name]]
         item["alphaMode"] = "BLEND"
         item["doubleSided"] = True
-    set_texture(out.gltf["materials"][materials["sedan_lens"]], "baseColor", textures["head_lens"])
     set_texture(out.gltf["materials"][materials["sedan_lens_red"]], "baseColor", textures["tail_lens"])
-    material("sedan_lamp_housing", "Lamp_Black", "Gap", baseColorFactor=[0.018, 0.020, 0.023, 1.0], roughnessFactor=0.28, metallicFactor=0.35)
+    material("sedan_lamp_housing", "Lamp_Black", "Gap", baseColorFactor=[0.012, 0.014, 0.016, 1.0], roughnessFactor=0.60, metallicFactor=0.10)
     material("sedan_head", "LED", "LED", baseColorFactor=[1.0, 0.99, 0.94, 1.0], roughnessFactor=0.16, metallicFactor=0.0)
     material("sedan_tail", "LED_Red", "LED_Red", baseColorFactor=[0.75, 0.03, 0.03, 1.0], roughnessFactor=0.22, metallicFactor=0.0)
     material("sedan_brake", "LED_Red", "LED_Red", baseColorFactor=[0.86, 0.03, 0.03, 1.0], roughnessFactor=0.20, metallicFactor=0.0)
@@ -262,10 +266,15 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
     for name in ("sedan_tail", "sedan_brake"):
         set_texture(out.gltf["materials"][materials[name]], "baseColor", textures["tail_lens"])
         set_texture(out.gltf["materials"][materials[name]], "emissive", textures["tail_lens"])
-    material("sedan_projector", "Projector", "Chrome", roughnessFactor=0.025, metallicFactor=0.60)
+    material("sedan_projector", "Projector", "Chrome", baseColorFactor=[0.075, 0.085, 0.098, 1.0], roughnessFactor=0.08, metallicFactor=1.0)
     material("sedan_reflector", "Reflector", "Lens_Red", baseColorFactor=[0.42, 0.03, 0.03, 1.0], roughnessFactor=0.24, metallicFactor=0.0)
-    material("sedan_grille", "Mesh_Square", "Plastic", roughnessFactor=0.45, metallicFactor=0.35)
-    material("sedan_mirror", "Mirror", "Chrome", roughnessFactor=0.035, metallicFactor=1.0)
+    material("sedan_grille", "Mesh_Square", "Plastic", baseColorFactor=[0.10, 0.11, 0.12, 1.0], roughnessFactor=0.08, metallicFactor=1.0)
+    grille = out.gltf["materials"][materials["sedan_grille"]]
+    grille["alphaMode"] = "MASK"
+    # 낮은 mip에서도 구멍 커버리지가 마스크를 유지하도록 컷오프를 낮춘다.
+    grille["alphaCutoff"] = 0.15
+    grille["doubleSided"] = True
+    material("sedan_mirror", "Mirror", "Chrome", baseColorFactor=[0.88, 0.91, 0.95, 1.0], roughnessFactor=0.05, metallicFactor=1.0)
     material("sedan_plate", "Plate", "Plastic", baseColorFactor=[1.0, 1.0, 1.0, 1.0], roughnessFactor=0.42, metallicFactor=0.0)
     set_texture(out.gltf["materials"][materials["sedan_plate"]], "baseColor", textures["plate"])
     material("sedan_trim", "Trim", "Plastic", roughnessFactor=0.72, metallicFactor=0.0)
@@ -281,6 +290,29 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
     material("sedan_belt_red", "Belt_Red", "Belt", roughnessFactor=0.60, metallicFactor=0.0)
     material("sedan_pedal", "Pedal", "Steel", roughnessFactor=0.38, metallicFactor=0.90)
     material("sedan_caliper", "Caliper_Grey", "Steel", baseColorFactor=[0.48, 0.045, 0.05, 1.0], roughnessFactor=0.34, metallicFactor=0.70)
+    # 원본 노멀 맵은 Bevy 기준으로 지나치게 세므로 공통으로 눈에 안 띄는 세기로 낮춘다.
+    for material_index in materials.values():
+        item = out.gltf["materials"][material_index]
+        if "normalTexture" in item:
+            item["normalTexture"]["scale"] = 0.045
+    out.gltf["materials"][materials["sedan_paint"]]["normalTexture"]["scale"] = 0.16
+    for name, factor in (
+        ("sedan_dark_trim", 0.20),
+        ("sedan_chassis_metal", 0.22),
+        ("sedan_grille", 0.15),
+        ("sedan_chrome", 1.0),
+        ("sedan_mirror", 1.0),
+        ("sedan_lens", 1.0),
+        ("sedan_glass_front", 1.0),
+        ("sedan_glass_side", 1.0),
+        ("sedan_glass_rear", 1.0),
+        ("sedan_lamp_housing", 0.15),
+    ):
+        set_specular(out.gltf["materials"][materials[name]], factor)
+    # LED 지오메트리가 가는 점선이므로 텍스처 줄무늬 없이 이어진 균일 띠로 만든다.
+    head = out.gltf["materials"][materials["sedan_head"]]
+    head["pbrMetallicRoughness"].pop("baseColorTexture", None)
+    head.pop("emissiveTexture", None)
     return materials
 
 
@@ -294,11 +326,21 @@ def build_wheel_materials(out: GlbBuilder, source_materials: dict[str, dict]) ->
     for old, new, rough in wheel_names():
         item = copy.deepcopy(source_materials[old])
         item["name"] = new
-        item.setdefault("pbrMetallicRoughness", {})["roughnessFactor"] = rough
+        pbr = item.setdefault("pbrMetallicRoughness", {})
+        pbr["roughnessFactor"] = rough
+        if new in ("sedan_tyre", "sedan_tread", "sedan_sidewall"):
+            pbr["baseColorFactor"] = [0.045, 0.047, 0.050, 1.0]
+            pbr["metallicFactor"] = 0.0
+            set_specular(item, 0.15)
         materials[old] = out.add_material(item)
     set_texture(out.gltf["materials"][materials["Sidewall"]], "baseColor", sidewall)
     set_texture(out.gltf["materials"][materials["Disc"]], "baseColor", disc_base_index)
-    set_texture(out.gltf["materials"][materials["Disc"]], "normal", disc_normal_index, 0.55)
+    set_texture(out.gltf["materials"][materials["Disc"]], "normal", disc_normal_index, 0.045)
+    for material_index in materials.values():
+        item = out.gltf["materials"][material_index]
+        if "normalTexture" in item:
+            item["normalTexture"]["scale"] = 0.045
+    out.gltf["materials"][materials["Disc"]]["normalTexture"]["scale"] = 0.018
     return materials
 
 
@@ -360,10 +402,12 @@ def plate_uv(positions: np.ndarray) -> np.ndarray:
     front = positions[:, 2] > 0.0
     front_positions = positions[front]
     rear_positions = positions[~front]
-    front_height = max(float(front_positions[:, 1].max() - front_positions[:, 1].min()), 1.0e-9)
-    rear_height = max(float(rear_positions[:, 1].max() - rear_positions[:, 1].min()), 1.0e-9)
-    v[front] = (front_positions[:, 1].max() - front_positions[:, 1]) / front_height
-    v[~front] = (rear_positions[:, 1].max() - rear_positions[:, 1]) / rear_height
+    if len(front_positions):
+        front_height = max(float(front_positions[:, 1].max() - front_positions[:, 1].min()), 1.0e-9)
+        v[front] = (front_positions[:, 1].max() - front_positions[:, 1]) / front_height
+    if len(rear_positions):
+        rear_height = max(float(rear_positions[:, 1].max() - rear_positions[:, 1].min()), 1.0e-9)
+        v[~front] = (rear_positions[:, 1].max() - rear_positions[:, 1]) / rear_height
     return np.column_stack([u, v]).astype(np.float32)
 
 
@@ -421,20 +465,20 @@ def ambient_occlusion(source_material: str, positions: np.ndarray) -> np.ndarray
     gray = np.ones(len(positions), dtype=np.float32)
     y = positions[:, 1]
     if source_material == "Gap":
-        gray.fill(0.58)
+        gray.fill(0.65)
     elif source_material == "Arch":
         gray.fill(0.76)
         centers = ((0.8, 1.49), (-0.8, 1.49), (0.8, -1.49), (-0.8, -1.49))
         for cx, cz in centers:
             distance = np.sqrt((positions[:, 0] - cx) ** 2 + (positions[:, 2] - cz) ** 2)
             near = (distance < 0.55) & (y < 0.78)
-            gray[near] = np.minimum(gray[near], 0.44 + 0.55 * distance[near] / 0.55)
+            gray[near] = np.minimum(gray[near], 0.65 + 0.12 * distance[near] / 0.55)
     elif source_material in ("Under", "Chassis", "Exhaust", "Cast", "Pad", "Bolt", "Steel", "Spring", "Damper"):
-        gray[:] = np.clip(0.74 - (y - 0.15) * 0.90, 0.44, 0.78)
+        gray[:] = np.clip(0.80 - (y - 0.15) * 0.45, 0.65, 0.80)
     elif source_material in ("Mesh_Square", "Grille_Frame"):
-        gray[:] = np.clip(0.70 - (0.42 - y) * 0.70, 0.48, 0.72)
+        gray[:] = np.clip(0.76 - (0.42 - y) * 0.30, 0.65, 0.78)
     elif source_material == "Carpet":
-        gray[:] = np.clip(0.82 - (y - 0.19) * 0.65, 0.58, 0.82)
+        gray[:] = np.clip(0.84 - (y - 0.19) * 0.35, 0.65, 0.84)
     else:
         gray.fill(0.68)
     color = np.repeat(gray[:, None], 4, axis=1)
@@ -534,7 +578,7 @@ BODY_ALIAS = {
     "Lamp_Amber": "sedan_signal_l",
     "Projector": "sedan_projector",
     "Reflector": "sedan_reflector",
-    "Grille_Frame": "sedan_dark_trim",
+    "Grille_Frame": "sedan_chrome",
     "Mesh_Square": "sedan_grille",
     "Mirror": "sedan_mirror",
     "Mirror_Case": "sedan_dark_trim",
@@ -618,6 +662,152 @@ def cylinder_record(material: str, center: np.ndarray, radius: float, z0: float,
         translation=np.zeros(3),
         linear=np.eye(3),
         colors=colors,
+    )
+
+
+def patch_paint_record(record: Prepared) -> Prepared:
+    """도장을 삼각형 단위 패치로 투영하고, 경계 정점은 복제하되 노멀은 유지한다."""
+    positions = record.positions.astype(np.float64)
+    normals = record.normals.astype(np.float64)
+    triangles = record.triangles.astype(np.int32)
+    face_normals = np.cross(
+        positions[triangles[:, 1]] - positions[triangles[:, 0]],
+        positions[triangles[:, 2]] - positions[triangles[:, 0]],
+    )
+    face_normals /= np.maximum(np.linalg.norm(face_normals, axis=1, keepdims=True), 1.0e-15)
+    axes = np.argmax(np.abs(face_normals), axis=1)
+    welded: dict[tuple, int] = {}
+    new_positions = []
+    new_normals = []
+    new_uvs = []
+    new_tangents = []
+    new_triangles = []
+    uv_scale = 0.8
+    axis_vectors = {
+        0: (np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0])),
+        1: (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),
+        2: (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])),
+    }
+    for triangle in triangles:
+        axis = int(axes[len(new_triangles)])
+        vertex_indices = []
+        for old_index in triangle:
+            position = positions[old_index]
+            normal = normals[old_index]
+            # 같은 패치 안의 공유 정점은 다시 잇는다. 패치가 다르면 경계에서 복제된다.
+            key = (axis, tuple(np.round(position, 6)), tuple(np.round(normal, 5)))
+            if key not in welded:
+                welded[key] = len(new_positions)
+                world_u, world_v = axis_vectors[axis]
+                tangent = world_u - normal * np.dot(normal, world_u)
+                length = np.linalg.norm(tangent)
+                if length < 1.0e-8:
+                    tangent = np.cross(normal, world_v)
+                    length = np.linalg.norm(tangent)
+                tangent /= max(length, 1.0e-12)
+                bitangent = np.cross(normal, tangent)
+                handedness = 1.0 if np.dot(bitangent, world_v) >= 0.0 else -1.0
+                new_positions.append(position)
+                new_normals.append(normal)
+                new_tangents.append(np.concatenate([tangent, [handedness]]))
+                new_uvs.append([0.0, 0.0])
+            vertex_indices.append(welded[key])
+        new_triangles.append(vertex_indices)
+
+    new_positions = np.asarray(new_positions, dtype=np.float64)
+    new_normals = np.asarray(new_normals, dtype=np.float64)
+    new_tangents = np.asarray(new_tangents, dtype=np.float64)
+    new_uvs = np.asarray(new_uvs, dtype=np.float64)
+    all_axes = np.asarray([key[0] for key in welded], dtype=np.int32)
+    # 원본 법선은 절대 평균하거나 다시 계산하지 않는다. 판 경계의 의도된 꺾임을 유지한다.
+    for vertex_index, axis in enumerate(all_axes):
+        world_u, world_v = axis_vectors[int(axis)]
+        tangent = world_u - new_normals[vertex_index] * np.dot(new_normals[vertex_index], world_u)
+        length = np.linalg.norm(tangent)
+        if length < 1.0e-8:
+            tangent = np.cross(new_normals[vertex_index], world_v)
+            length = np.linalg.norm(tangent)
+        tangent /= max(float(length), 1.0e-12)
+        bitangent = np.cross(new_normals[vertex_index], tangent)
+        handedness = 1.0 if np.dot(bitangent, world_v) >= 0.0 else -1.0
+        new_tangents[vertex_index] = np.concatenate([tangent, [handedness]])
+    for axis in range(3):
+        selected = all_axes == axis
+        if not selected.any():
+            continue
+        selected_positions = new_positions[selected]
+        minimum = selected_positions.min(axis=0)
+        if axis == 0:
+            new_uvs[selected, 0] = (selected_positions[:, 2] - minimum[2]) * uv_scale + 0.001
+            new_uvs[selected, 1] = (selected_positions[:, 1] - minimum[1]) * uv_scale + 0.001
+        elif axis == 1:
+            new_uvs[selected, 0] = (selected_positions[:, 2] - minimum[2]) * uv_scale + 0.001
+            new_uvs[selected, 1] = (selected_positions[:, 0] - minimum[0]) * uv_scale + 0.001
+        else:
+            new_uvs[selected, 0] = (selected_positions[:, 0] - minimum[0]) * uv_scale + 0.001
+            new_uvs[selected, 1] = (selected_positions[:, 1] - minimum[1]) * uv_scale + 0.001
+    return Prepared(
+        positions=new_positions.astype(np.float32),
+        normals=new_normals.astype(np.float32),
+        triangles=np.asarray(new_triangles, dtype=np.int32),
+        material=record.material,
+        source_material=record.source_material,
+        translation=record.translation,
+        linear=record.linear,
+        uv=new_uvs.astype(np.float32),
+        tangent=new_tangents.astype(np.float32),
+        colors=record.colors,
+    )
+
+
+def split_tangent_seams(record: Prepared) -> Prepared:
+    """UV/탄젠트 부호가 바뀌는 곳만 정점을 복제하고 매끈한 노멀은 유지한다."""
+    if record.uv is None or record.tangent is None:
+        return record
+    positions = record.positions.astype(np.float64)
+    normals = record.normals.astype(np.float64)
+    uvs = record.uv.astype(np.float64)
+    tangents = record.tangent.astype(np.float64)
+    welded = {}
+    new_positions = []
+    new_normals = []
+    new_uvs = []
+    new_tangents = []
+    new_triangles = []
+    for triangle in record.triangles:
+        # 한 삼각형 안에서 w가 섞이지 않게, 경계 삼각형은 자신의 부호로 세 정점을 복제한다.
+        triangle_signs = np.rint(tangents[triangle, 3])
+        chosen_sign = 1.0 if float(np.sum(triangle_signs >= 0.0)) >= len(triangle) / 2.0 else -1.0
+        result = []
+        for old_index in triangle:
+            corner_tangent = tangents[old_index].copy()
+            corner_tangent[3] = chosen_sign
+            key = (
+                tuple(np.round(positions[old_index], 6)),
+                tuple(np.round(normals[old_index], 5)),
+                tuple(np.round(uvs[old_index], 6)),
+                tuple(np.round(corner_tangent, 6)),
+            )
+            if key not in welded:
+                welded[key] = len(new_positions)
+                new_positions.append(positions[old_index])
+                new_normals.append(normals[old_index])
+                new_uvs.append(uvs[old_index])
+                new_tangents.append(tangents[old_index])
+                new_tangents[-1] = corner_tangent
+            result.append(welded[key])
+        new_triangles.append(result)
+    return Prepared(
+        positions=np.asarray(new_positions, dtype=np.float32),
+        normals=np.asarray(new_normals, dtype=np.float32),
+        triangles=np.asarray(new_triangles, dtype=np.int32),
+        material=record.material,
+        source_material=record.source_material,
+        translation=record.translation,
+        linear=record.linear,
+        uv=np.asarray(new_uvs, dtype=np.float32),
+        tangent=np.asarray(new_tangents, dtype=np.float32),
+        colors=record.colors,
     )
 
 
@@ -777,6 +967,32 @@ def build_body(source: Glb) -> GlbBuilder:
                 records.append(extract_record(source, prim, material, old_name, [0.0, GROUND_SHIFT, 0.0], triangle_mask=mask, make_uv=True))
             continue
 
+        if old_name == "Plate":
+            front = centroids[:, 2] > 0.0
+            records.append(
+                extract_record(
+                    source,
+                    prim,
+                    "sedan_plate",
+                    old_name,
+                    [0.0, GROUND_SHIFT, 0.002],
+                    triangle_mask=front,
+                    make_uv=True,
+                )
+            )
+            records.append(
+                extract_record(
+                    source,
+                    prim,
+                    "sedan_plate",
+                    old_name,
+                    [0.0, GROUND_SHIFT, 0.0],
+                    triangle_mask=~front,
+                    make_uv=True,
+                )
+            )
+            continue
+
         material = BODY_ALIAS[old_name]
         records.append(
             extract_record(
@@ -791,6 +1007,8 @@ def build_body(source: Glb) -> GlbBuilder:
         )
 
     records.append(cylinder_record("sedan_dark_trim", STEERING_CENTER_TARGET, 0.031, 0.195, 0.305))
+    records = [patch_paint_record(record) if record.material == "sedan_paint" else record for record in records]
+    records = [split_tangent_seams(record) if record.material in UV_MATERIALS else record for record in records]
 
     body_prims_out = normalize_and_emit(records, out, materials)
     body_mesh = out.add_mesh(body_prims_out, "sedan_body_mesh")
@@ -857,6 +1075,7 @@ def build_wheel(source: Glb) -> tuple[GlbBuilder, int]:
                 make_uv=True,
             )
         )
+    records = [split_tangent_seams(record) if record.material in UV_MATERIALS else record for record in records]
     material_index = {new: materials[old] for old, new, _ in wheel_names()}
     prims = normalize_and_emit(records, out, material_index)
     mesh = out.add_mesh(prims, "sedan_wheel_mesh")
