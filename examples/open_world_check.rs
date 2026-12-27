@@ -21,7 +21,7 @@ use bevy::{
     input::InputSystems,
     prelude::*,
     render::view::screenshot::{save_to_disk, Screenshot},
-    window::{Window, WindowPlugin, WindowResolution},
+    window::{Window, WindowFocused, WindowPlugin, WindowResolution},
 };
 use bevy_garage::{
     fps_limit::{FpsLimitPlugin, TEST_FPS},
@@ -85,9 +85,15 @@ fn main() {
     ));
     app.add_plugins(FpsLimitPlugin(TEST_FPS));
     open_world_app(&mut app)
-        .add_systems(PreUpdate, drive_player.after(InputSystems))
+        .add_systems(PreUpdate, (ignore_focus, drive_player.after(InputSystems)))
         .add_systems(Last, observe_world);
     app.run();
+}
+
+/// The game releases the pedals when its window loses focus. This check drives by
+/// itself, so another window in front must not stop the car.
+fn ignore_focus(mut events: ResMut<Messages<WindowFocused>>) {
+    events.clear();
 }
 
 /// Lane reference for the player spawn: the straight lane starting at the
