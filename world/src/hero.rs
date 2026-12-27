@@ -1,10 +1,11 @@
 // 실사 주캐릭터 GLB를 도보 플레이어 도형 자리에 붙이고, 걸음 상태로 관절 자세를 계산하는 모듈
+use bevy::camera::visibility::NoFrustumCulling;
 use bevy::{prelude::*, world_serialization::WorldInstanceReady};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 use crate::npc_models::subtree;
-use crate::player::{player_on_foot_system, FootAnimation, FootRig};
+use crate::player::{enter_exit_car_system, player_on_foot_system, FootAnimation, FootRig};
 
 /// 주캐릭터 GLB 경로. 파일이 없거나 아직 읽는 중이면 도형 모델이 그대로 보인다.
 pub const HERO_SCENE: &str = "hero/hero.glb#Scene0";
@@ -72,8 +73,10 @@ const AIR_ELBOW: f32 = -0.3;
 /// 한 프레임에 이 이상 움직이면 순간이동으로 보고 걸음 위상에 넣지 않는다 (m).
 const MAX_STEP_PER_FRAME: f32 = 1.0;
 
-/// 주캐릭터 관절이 준비된 뒤에도 도형을 남기는 시간 (s). GLB의 알파 재질(머리카락, 눈썹, 눈)은 처음 그릴 때 준비 시간이 걸려, 그동안 빠져 보인다.
-const HERO_SHAPE_HOLD_SECS: f32 = 1.0;
+/// 미리 그리는 주인공 씬을 두는 높이 (m). 땅속이라 카메라에 보이지 않는다.
+const PREWARM_DEPTH_Y: f32 = -100.;
+/// 미리 그린 주인공 씬을 실제로 그린 뒤 지우기까지 두는 프레임 수.
+const PREWARM_DRAW_FRAMES: u32 = 2;
 
 /// 주캐릭터 GLB 핸들. 시작할 때 한 번 읽어 둔다. 이 자원이 없으면 도형 모델만 쓴다.
 #[derive(Resource, Clone)]
@@ -92,6 +95,26 @@ impl HeroAssets {
             scene: server.load(path.to_string()),
         }
     }
+}
+
+/// 미리 그리기 상태. 게임당 한 번만 주인공 씬을 땅속에 만들어 그려 두고 지운다.
+#[derive(Resource, Default)]
+struct HeroPrewarm {
+    /// 미리 그리는 씬 루트. 지운 뒤에는 None.
+    scene: Option<Entity>,
+    /// 한 번 그리고 지웠으면 true. 다시 만들지 않는다.
+    done: bool,
+}
+
+/// 미리 그리는 중인 주인공 씬 루트.
+#[derive(Component, Default)]
+struct HeroPrewarmScene {
+    /// 씬 인스턴스가 만들어졌으면 true.
+    ready: bool,
+    /// 메시에 NoFrustumCulling을 붙이고 재질을 조정했으면 true.
+    prepared: bool,
+    /// 준비를 마친 뒤 렌더에 보낸 프레임 수.
+    drawn_frames: u32,
 }
 
 /// 주기 값. 걸음 종류(걷기, 뛰기)와 `run_blend`로 정한다.
@@ -551,8 +574,6 @@ pub struct HeroRig {
     /// 준비되면 숨길 도형 묶음 (`FootRig::visual_root`).
     shape_root: Entity,
     joints: Option<HeroJoints>,
-    /// 관절이 준비된 뒤 흐른 시간 (s). 도형은 `HERO_SHAPE_HOLD_SECS`가 지나야 숨는다.
-    ready_secs: f32,
 }
 
 impl HeroRig {
@@ -625,6 +646,27 @@ fn material_name_of(primitive: &str) -> &str {
     primitive.rsplit('.').next().unwrap_or(primitive)
 }
 
+/// 주인공 씬 엔티티들의 재질을 조정한다. 실제 캐릭터와 미리 그리기가 같은 조정을 쓴다.
+fn tune_scene_materials(
+    scene: &[Entity],
+    names: &Query<&Name>,
+    mesh_materials: &Query<&MeshMaterial3d<StandardMaterial>>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    for &entity in scene {
+        let (Ok(handle), Ok(name)) = (mesh_materials.get(entity), names.get(entity)) else {
+            continue;
+        };
+        if let Some(mut material) = materials.get_mut(handle.0.id()) {
+            tune_material(
+                &HERO_MATERIAL_TUNING,
+                material_name_of(name.as_str()),
+                &mut material,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn on_hero_ready(
     ready: On<WorldInstanceReady>,
@@ -634,6 +676,7 @@ fn on_hero_ready(
     transforms: Query<&Transform>,
     mesh_materials: Query<&MeshMaterial3d<StandardMaterial>>,
     mut rigs: Query<&mut HeroRig>,
+    mut visibility: Query<&mut Visibility>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let Ok(parent) = parents.get(ready.entity) else {
@@ -658,19 +701,11 @@ fn on_hero_ready(
     });
     if rig.joints.is_none() {
         eprintln!("hero model scene has no complete rig (pelvis, upper_leg_L etc.)");
+    } else {
+        // 관절이 준비되는 순간 같은 프레임에 도형을 숨긴다.
+        set_visible(&mut visibility, rig.shape_root, false);
     }
-    for &entity in &scene {
-        let (Ok(handle), Ok(name)) = (mesh_materials.get(entity), names.get(entity)) else {
-            continue;
-        };
-        if let Some(mut material) = materials.get_mut(handle.0.id()) {
-            tune_material(
-                &HERO_MATERIAL_TUNING,
-                material_name_of(name.as_str()),
-                &mut material,
-            );
-        }
-    }
+    tune_scene_materials(&scene, &names, &mesh_materials, &mut materials);
 }
 
 fn set_visible(visibility: &mut Query<&mut Visibility>, entity: Entity, on: bool) {
@@ -701,11 +736,17 @@ fn load_hero_assets(
 fn attach_hero_models(
     mut commands: Commands,
     assets: Option<Res<HeroAssets>>,
+    server: Option<Res<AssetServer>>,
     feet: Query<(Entity, &FootRig, &Transform), Without<HeroRig>>,
+    mut visibility: Query<&mut Visibility>,
 ) {
     let Some(assets) = assets else {
         return;
     };
+    // 모델이 이미 읽혀 있으면 첫 프레임부터 도형을 숨긴다. 아직 읽는 중이면 도형을 예비로 보여 준다.
+    let loaded = server
+        .as_ref()
+        .is_some_and(|server| server.is_loaded_with_dependencies(assets.scene.id()));
     for (entity, rig, transform) in &feet {
         commands
             .spawn((
@@ -716,10 +757,12 @@ fn attach_hero_models(
                 ChildOf(entity),
             ))
             .observe(on_hero_ready);
+        if loaded {
+            set_visible(&mut visibility, rig.visual_root, false);
+        }
         commands.entity(entity).insert((
             HeroRig {
                 shape_root: rig.visual_root,
-                ready_secs: 0.,
                 joints: None,
             },
             HeroGait::new(transform.translation),
@@ -735,44 +778,113 @@ fn sync_local_hero_gait(mut feet: Query<(&FootAnimation, &Transform, &mut HeroGa
     }
 }
 
-/// 관절이 준비된 주캐릭터에 자세를 쓰고, 잠시 뒤 도형을 숨긴다. 준비되지 않으면 도형이 그대로 보인다.
+/// 관절이 준비된 주캐릭터에 자세를 쓰고 도형을 숨긴다. 준비되지 않으면 도형이 그대로 보인다.
 fn drive_hero_models(
     time: Res<Time>,
-    mut heroes: Query<(&mut HeroRig, &HeroGait)>,
+    heroes: Query<(&HeroRig, &HeroGait)>,
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
 ) {
     let t = time.elapsed_secs();
-    let dt = time.delta_secs();
-    for (mut rig, gait) in &mut heroes {
+    for (rig, gait) in &heroes {
         let Some(joints) = rig.joints else {
             continue;
         };
-        rig.ready_secs += dt;
         let pose = hero_pose(gait, &joints.dims, t);
         joints.write_pose(&mut transforms, &pose);
-        set_visible(
-            &mut visibility,
-            rig.shape_root,
-            rig.ready_secs < HERO_SHAPE_HOLD_SECS,
-        );
+        set_visible(&mut visibility, rig.shape_root, false);
     }
+}
+
+/// 미리 그리는 주인공 씬이 만들어지면 준비됐다고 표시한다.
+fn on_prewarm_ready(ready: On<WorldInstanceReady>, mut scenes: Query<&mut HeroPrewarmScene>) {
+    if let Ok(mut scene) = scenes.get_mut(ready.entity) {
+        scene.ready = true;
+    }
+}
+
+/// GLB가 읽히면 주인공 씬을 한 번 땅속에 만들어 메시마다 NoFrustumCulling을 붙이고 재질을 조정해
+/// 그려 둔 뒤 지운다. 실제 캐릭터가 처음 보일 때 머리카락 등의 파이프라인이 이미 준비돼 있다.
+#[allow(clippy::too_many_arguments)]
+fn prewarm_hero_scene(
+    mut commands: Commands,
+    assets: Option<Res<HeroAssets>>,
+    server: Option<Res<AssetServer>>,
+    mut prewarm: ResMut<HeroPrewarm>,
+    mut scenes: Query<&mut HeroPrewarmScene>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    meshes: Query<(), With<Mesh3d>>,
+    mesh_materials: Query<&MeshMaterial3d<StandardMaterial>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    if let Some(entity) = prewarm.scene {
+        let Ok(mut scene) = scenes.get_mut(entity) else {
+            prewarm.scene = None;
+            prewarm.done = true;
+            return;
+        };
+        if !scene.ready {
+            return;
+        }
+        if !scene.prepared {
+            let nodes = subtree(entity, &children);
+            for &node in &nodes {
+                if meshes.contains(node) {
+                    commands.entity(node).insert(NoFrustumCulling);
+                }
+            }
+            tune_scene_materials(&nodes, &names, &mesh_materials, &mut materials);
+            scene.prepared = true;
+            return;
+        }
+        scene.drawn_frames += 1;
+        if scene.drawn_frames >= PREWARM_DRAW_FRAMES {
+            commands.entity(entity).despawn();
+            prewarm.scene = None;
+            prewarm.done = true;
+        }
+        return;
+    }
+    if prewarm.done {
+        return;
+    }
+    let (Some(assets), Some(server)) = (assets, server) else {
+        return;
+    };
+    if !server.is_loaded_with_dependencies(assets.scene.id()) {
+        return;
+    }
+    let entity = commands
+        .spawn((
+            Name::new("hero-prewarm"),
+            WorldAssetRoot(assets.scene.clone()),
+            Transform::from_xyz(0., PREWARM_DEPTH_Y, 0.),
+            Visibility::Inherited,
+            HeroPrewarmScene::default(),
+        ))
+        .observe(on_prewarm_ready)
+        .id();
+    prewarm.scene = Some(entity);
 }
 
 pub struct HeroPlugin;
 
 impl Plugin for HeroPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load_hero_assets).add_systems(
-            Update,
-            (
-                attach_hero_models,
-                sync_local_hero_gait.after(player_on_foot_system),
-                drive_hero_models
-                    .after(attach_hero_models)
-                    .after(sync_local_hero_gait),
-            ),
-        );
+        app.init_resource::<HeroPrewarm>()
+            .add_systems(Startup, load_hero_assets)
+            .add_systems(
+                Update,
+                (
+                    prewarm_hero_scene,
+                    attach_hero_models.after(enter_exit_car_system),
+                    sync_local_hero_gait.after(player_on_foot_system),
+                    drive_hero_models
+                        .after(attach_hero_models)
+                        .after(sync_local_hero_gait),
+                ),
+            );
     }
 }
 
@@ -1273,14 +1385,14 @@ mod tests {
         assert!(world.get::<HeroRig>(visual).is_none());
         assert_eq!(shape_visibility(&world, visual), Visibility::Inherited);
 
-        // 자원이 있어도 아직 읽는 중이면 도형이 남는다.
+        // 자원이 있어도 아직 읽는 중이면 관절이 준비되기 전까지 도형이 예비로 남는다.
         let (mut world, visual) = foot_world(true);
         world.run_system_once(attach_hero_models).expect("attach");
         world.run_system_once(drive_hero_models).expect("drive");
         assert!(world.get::<HeroRig>(visual).is_some());
         assert_eq!(shape_visibility(&world, visual), Visibility::Inherited);
 
-        // 관절이 준비되면 도형이 숨고 주캐릭터 자세가 쓰인다.
+        // 관절이 준비된 첫 갱신에서 바로 도형이 숨고 주캐릭터 자세가 쓰인다.
         let map = legs_only(&mut world);
         let joints = resolve_joints(|name| map.get(name).copied()).expect("rig");
         world.get_mut::<HeroRig>(visual).expect("rig").joints = Some(joints);
@@ -1289,20 +1401,80 @@ mod tests {
             .expect("gait")
             .set_gait(0.5, 1., 0., 0.);
         world.run_system_once(drive_hero_models).expect("drive");
-        // 관절이 준비된 뒤 잠시는 도형이 남고, 시간이 지나면 숨는다.
-        assert_eq!(shape_visibility(&world, visual), Visibility::Inherited);
-        world
-            .resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_secs_f32(0.5));
-        world.run_system_once(drive_hero_models).expect("drive");
-        assert_eq!(shape_visibility(&world, visual), Visibility::Inherited);
-        world
-            .resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_secs_f32(0.6));
-        world.run_system_once(drive_hero_models).expect("drive");
         assert_eq!(shape_visibility(&world, visual), Visibility::Hidden);
         let thigh = world.get::<Transform>(map["upper_leg_L"].entity).unwrap();
         assert!(thigh.rotation.angle_between(Quat::IDENTITY) > 0.01);
+    }
+
+    #[test]
+    fn prewarm_scene_is_drawn_then_removed_once() {
+        // HeroAssets나 AssetServer가 없으면 아무 일도 하지 않는다.
+        for with_assets in [false, true] {
+            let (mut world, _) = foot_world(with_assets);
+            world.init_resource::<HeroPrewarm>();
+            world.run_system_once(prewarm_hero_scene).expect("prewarm");
+            assert_eq!(world.query::<&HeroPrewarmScene>().iter(&world).count(), 0);
+            let state = world.resource::<HeroPrewarm>();
+            assert!(state.scene.is_none());
+            assert!(!state.done);
+        }
+
+        // 미리 그리는 씬이 준비되면 메시마다 NoFrustumCulling을 붙이고 재질을 조정한다.
+        let (mut world, _) = foot_world(true);
+        world.init_resource::<HeroPrewarm>();
+        let hair = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let root = world
+            .spawn((
+                Name::new("hero-prewarm"),
+                HeroPrewarmScene::default(),
+                Transform::from_xyz(0., PREWARM_DEPTH_Y, 0.),
+            ))
+            .id();
+        let mesh = world
+            .spawn((
+                Name::new("head.hair"),
+                Mesh3d(Handle::default()),
+                MeshMaterial3d(hair.clone()),
+                ChildOf(root),
+            ))
+            .id();
+        world.resource_mut::<HeroPrewarm>().scene = Some(root);
+        world.get_mut::<HeroPrewarmScene>(root).unwrap().ready = true;
+
+        world.run_system_once(prewarm_hero_scene).expect("prewarm");
+        assert!(world.get::<NoFrustumCulling>(mesh).is_some());
+        let material = world.resource::<Assets<StandardMaterial>>();
+        let material = material.get(hair.id()).unwrap();
+        assert_eq!(material.alpha_mode, HERO_MATERIAL_TUNING.hair_alpha);
+        assert_eq!(material.perceptual_roughness, HERO_MATERIAL_TUNING.hair_roughness);
+        assert!(world.get_mut::<HeroPrewarmScene>(root).unwrap().prepared);
+        // 준비한 뒤에도 아직 지우지 않았고, 새로 만들지도 않는다.
+        let prewarms = world
+            .query::<&Name>()
+            .iter(&world)
+            .filter(|n| n.as_str() == "hero-prewarm")
+            .count();
+        assert_eq!(prewarms, 1);
+
+        // 실제로 그린 프레임만큼 두었다가 지운다.
+        for _ in 0..PREWARM_DRAW_FRAMES {
+            world.run_system_once(prewarm_hero_scene).expect("prewarm");
+        }
+        assert!(world.get::<HeroPrewarmScene>(root).is_none());
+        let state = world.resource::<HeroPrewarm>();
+        assert!(state.done);
+        assert!(state.scene.is_none());
+
+        // 한 번 지운 뒤에는 다시 돌려도 만들지 않는다.
+        world.run_system_once(prewarm_hero_scene).expect("prewarm");
+        let prewarms = world
+            .query::<&Name>()
+            .iter(&world)
+            .filter(|n| n.as_str() == "hero-prewarm")
+            .count();
+        assert_eq!(prewarms, 0);
     }
 
     #[test]
