@@ -271,3 +271,8 @@ renet 2.0.1은 `slice_index >= num_slices`인 조각 패킷에 패닉한다(`src
 - 사용자가 배포 뒤 작업 폴더를 자동으로 지우라고 했다. 공개는 `installer/build.sh` 뒤에 `installer/publish.sh`로 한다. `gh release create`를 직접 쓰면 정리가 돌지 않으니 그때는 `installer/cleanup_worktrees.sh <태그>`를 따로 실행한다.
 - 기준은 "main에 합침"이 아니라 "배포 태그에 들어감"이다. 합쳤지만 배포하지 않은 작업은 되돌아볼 일이 있어 남긴다.
 - 커밋하지 않은 파일, 일하는 에이전트, 폴더 안 링크가 있으면 지우지 않고 이유를 적는다. `target` 안의 비교 그림과 시험 모델은 함께 지워지므로, 남길 것은 커밋하거나 본 저장소의 `target`으로 옮긴다.
+
+## 0.1.2 공개 검사 (2026-12-27)
+
+- 예제 exe를 `cargo run` 없이 직접 실행할 때는 `BEVY_ASSET_ROOT`에 저장소 경로를 넣는다. 없으면 모델을 못 읽어 `npc_showcase`가 60초 뒤 상태 1로 끝난다. 같은 상태로 돌린 `open_world_check`는 청크 경계 2회로 FAIL이었고, 경로를 넣은 뒤에는 2회 모두 PASS였다.
+- 60fps 제한에서 `open_world_perf`는 평균 59.73fps, 작업 시간 평균 4.32 ms, p95 6.15 ms, p99 35.80 ms였다.
