@@ -446,16 +446,27 @@ fn handle_enter_result(
     let Some(pending) = parked.pending_enter.remove(&id) else {
         return;
     };
+    // Exiting puts `ParkedCar` back on the car, so its presence means the player
+    // already stepped out (or moved to another car) while the request was in flight.
+    let car_parked = cars
+        .get(pending.entity)
+        .map(|(_, _, has_parked, _, _)| has_parked.is_some())
+        .unwrap_or(false);
     let was_removed = parked.removed_while_pending.remove(&id);
     if accepted {
         if pending.remote {
             parked.remote.remove(&id);
             if let Ok(mut entity_commands) = commands.get_entity(pending.entity) {
                 entity_commands.remove::<NetParked>();
-                entity_commands.insert(CollisionGroups::new(
-                    CAR_TRAINING_GROUP,
-                    STATIC_GROUP,
-                ));
+                // If the player already got out, the server dropped the car but our
+                // copy is still parked: keep it as a static obstacle so the re-park
+                // registration can take over.
+                let groups = if car_parked {
+                    CollisionGroups::new(STATIC_GROUP, Group::ALL)
+                } else {
+                    CollisionGroups::new(CAR_TRAINING_GROUP, STATIC_GROUP)
+                };
+                entity_commands.insert(groups);
             }
         } else {
             parked.local.remove(&pending.entity);
@@ -532,7 +543,9 @@ fn handle_enter_result(
     }
 
     if let Some(transform) = foot_transform {
-        spawn_foot_sideways(commands, foot_assets, meshes, materials, &transform);
+        if !car_parked {
+            spawn_foot_sideways(commands, foot_assets, meshes, materials, &transform);
+        }
     }
 }
 
@@ -1006,7 +1019,7 @@ mod physics_tests {
     use bevy::world_serialization::WorldAsset;
     use bevy_garage_car::{aero_system, esp_system};
     use bevy_garage_net::PARKED_CAR_KINDS;
-    use bevy_garage_world::{enter_exit_car_system, HijackRequest};
+    use bevy_garage_world::{enter_exit_car_system, FootCharacter, HijackRequest};
     use bevy_rapier3d::plugin::{NoUserData, RapierPhysicsPlugin, WriteRapierContext};
     use bevy_rapier3d::prelude::{Collider, Friction, RigidBody, TimestepMode};
     use std::time::Duration;
@@ -1068,9 +1081,9 @@ mod physics_tests {
         .add_systems(
             Update,
             (
+                enter_exit_car_system,
                 parked_message_system,
                 spawn_remote_parked_system,
-                enter_exit_car_system,
                 sync_local_parked_system,
                 aero_system,
                 esp_system,
@@ -1130,7 +1143,7 @@ mod physics_tests {
         app.update();
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .clear();
+            .reset_all();
     }
 
     /// Peak planar and vertical motion over `frames` frames, measured against the
@@ -1199,4 +1212,249 @@ mod physics_tests {
             app.update();
         }
     }
+
+    fn push_enter_result(app: &mut App, id: ParkedCarId, accepted: bool) {
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::ParkedCarEnterResult { id, accepted });
+    }
+
+    fn tap_f(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+    }
+
+    fn count_with<T: Component>(app: &mut App) -> usize {
+        let mut query = app.world_mut().query_filtered::<Entity, With<T>>();
+        query.iter(app.world()).count()
+    }
+
+    fn foot_entities(app: &mut App) -> Vec<Entity> {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<Entity, (With<Player>, With<FootCharacter>)>();
+        query.iter(app.world()).collect()
+    }
+
+    fn groups(app: &App, entity: Entity) -> CollisionGroups {
+        *app.world()
+            .entity(entity)
+            .get::<CollisionGroups>()
+            .expect("collision groups")
+    }
+
+    const DRIVING_GROUPS: CollisionGroups =
+        CollisionGroups::new(CAR_TRAINING_GROUP, STATIC_GROUP);
+    const PARKED_GROUPS: CollisionGroups = CollisionGroups::new(STATIC_GROUP, Group::ALL);
+
+    /// Boards the solo parked car after it settles, leaving an enter request pending.
+    fn board_settled(app: &mut App, kind: u8) -> Entity {
+        let car = spawn_parked(app, kind);
+        app.update();
+        run(app, PARK_FRAMES);
+        board(app, car);
+        assert!(app
+            .world()
+            .resource::<ParkedCars>()
+            .pending_enter
+            .contains_key(&CAR_ID));
+        car
+    }
+
+    fn assert_parked_car(app: &App, car: Entity) {
+        let entity = app.world().entity(car);
+        assert!(entity.get::<Player>().is_none(), "parked car keeps Player");
+        assert!(entity.get::<ParkedCar>().is_some(), "parked car lost ParkedCar");
+        assert_eq!(groups(app, car), PARKED_GROUPS);
+    }
+
+    fn assert_driving_car(app: &App, car: Entity) {
+        let entity = app.world().entity(car);
+        assert!(entity.get::<Player>().is_some(), "driven car lacks Player");
+        assert!(entity.get::<ParkedCar>().is_none(), "driven car keeps ParkedCar");
+        assert_eq!(groups(app, car), DRIVING_GROUPS);
+    }
+
+    #[test]
+    fn rejected_enter_after_exit_repark_without_duplicate_character() {
+        let mut app = physics_app();
+        let car = board_settled(&mut app, 0);
+        assert_driving_car(&app, car);
+        tap_f(&mut app);
+        assert_parked_car(&app, car);
+        let foot_before = foot_entities(&mut app);
+        assert_eq!(foot_before.len(), 1);
+
+        push_enter_result(&mut app, CAR_ID, false);
+        app.update();
+
+        assert_eq!(count_with::<Player>(&mut app), 1);
+        assert_eq!(count_with::<FootCharacter>(&mut app), 1);
+        assert_eq!(foot_entities(&mut app), foot_before);
+        assert_parked_car(&app, car);
+        let parked = app.world().resource::<ParkedCars>();
+        assert_eq!(parked.remote.get(&CAR_ID).and_then(|e| e.entity), Some(car));
+        assert!(!parked.pending_enter.contains_key(&CAR_ID));
+    }
+
+    #[test]
+    fn rejected_enter_after_exit_and_removal_keeps_single_character() {
+        let mut app = physics_app();
+        let car = board_settled(&mut app, 0);
+        tap_f(&mut app);
+        assert_parked_car(&app, car);
+        let foot_before = foot_entities(&mut app);
+        assert_eq!(foot_before.len(), 1);
+
+        app.world_mut().resource_mut::<NetInbox>().0.extend([
+            ServerMessage::ParkedCarRemoved { id: CAR_ID },
+            ServerMessage::ParkedCarEnterResult {
+                id: CAR_ID,
+                accepted: false,
+            },
+        ]);
+        app.update();
+
+        assert_eq!(count_with::<Player>(&mut app), 1);
+        assert_eq!(count_with::<FootCharacter>(&mut app), 1);
+        assert_eq!(foot_entities(&mut app), foot_before);
+        assert!(app.world().get_entity(car).is_err());
+        let parked = app.world().resource::<ParkedCars>();
+        assert!(!parked.remote.contains_key(&CAR_ID));
+        assert!(!parked.pending_enter.contains_key(&CAR_ID));
+    }
+
+    #[test]
+    fn rejected_enter_after_switching_to_other_car_does_not_spawn_character() {
+        let mut app = physics_app();
+        let car = board_settled(&mut app, 0);
+        tap_f(&mut app);
+        assert_parked_car(&app, car);
+
+        // A second server parked car 8 m away.
+        let other_id: ParkedCarId = CAR_ID + 1;
+        app.world_mut()
+            .resource_mut::<NetInbox>()
+            .0
+            .push(ServerMessage::ParkedCarAdded {
+                car: ParkedCarState {
+                    id: other_id,
+                    kind: 0,
+                    color: 1,
+                    xz_cm: [800, 0],
+                    yaw: 0,
+                },
+            });
+        app.update();
+        let other = app
+            .world()
+            .resource::<ParkedCars>()
+            .remote[&other_id]
+            .entity
+            .expect("second parked car");
+
+        // Walk the foot character over to the second car and board it.
+        let other_tf = *app.world().entity(other).get::<Transform>().unwrap();
+        let foot = foot_entities(&mut app)[0];
+        app.world_mut()
+            .entity_mut(foot)
+            .get_mut::<Transform>()
+            .unwrap()
+            .translation = foot_exit_transform(&other_tf).translation;
+        tap_f(&mut app);
+        assert_eq!(count_with::<Player>(&mut app), 1);
+        assert_eq!(count_with::<FootCharacter>(&mut app), 0);
+        assert_parked_car(&app, car);
+        assert_driving_car(&app, other);
+
+        push_enter_result(&mut app, CAR_ID, false);
+        app.update();
+
+        assert_eq!(count_with::<Player>(&mut app), 1);
+        assert_eq!(count_with::<FootCharacter>(&mut app), 0);
+        assert_parked_car(&app, car);
+        assert_driving_car(&app, other);
+        let parked = app.world().resource::<ParkedCars>();
+        assert_eq!(parked.remote.get(&CAR_ID).and_then(|e| e.entity), Some(car));
+        assert!(!parked.pending_enter.contains_key(&CAR_ID));
+    }
+
+    #[test]
+    fn rejected_enter_after_reboarding_same_car_returns_to_foot() {
+        let mut app = physics_app();
+        let car = board_settled(&mut app, 0);
+        tap_f(&mut app);
+        assert_parked_car(&app, car);
+        assert_eq!(foot_entities(&mut app).len(), 1);
+
+        tap_f(&mut app);
+        assert_driving_car(&app, car);
+        assert_eq!(count_with::<Player>(&mut app), 1);
+        assert_eq!(count_with::<FootCharacter>(&mut app), 0);
+
+        push_enter_result(&mut app, CAR_ID, false);
+        app.update();
+
+        assert_eq!(count_with::<Player>(&mut app), 1);
+        assert_eq!(count_with::<FootCharacter>(&mut app), 1);
+        assert_parked_car(&app, car);
+        let parked = app.world().resource::<ParkedCars>();
+        assert_eq!(parked.remote.get(&CAR_ID).and_then(|e| e.entity), Some(car));
+        assert!(!parked.pending_enter.contains_key(&CAR_ID));
+    }
+
+    #[test]
+    fn accepted_enter_after_exit_repark_registers_without_driving_groups() {
+        let mut app = physics_app();
+        let car = board_settled(&mut app, 0);
+        tap_f(&mut app);
+        assert_parked_car(&app, car);
+        let foot_before = foot_entities(&mut app);
+
+        push_enter_result(&mut app, CAR_ID, true);
+        app.update();
+
+        assert_eq!(count_with::<Player>(&mut app), 1);
+        assert_eq!(count_with::<FootCharacter>(&mut app), 1);
+        assert_eq!(foot_entities(&mut app), foot_before);
+        assert_parked_car(&app, car);
+        assert!(app.world().entity(car).get::<NetParked>().is_none());
+        let parked = app.world().resource::<ParkedCars>();
+        assert!(!parked.remote.contains_key(&CAR_ID));
+        assert!(!parked.local_by_id.contains_key(&CAR_ID));
+        assert!(!parked.pending_enter.contains_key(&CAR_ID));
+        let track = parked.local.get(&car).expect("re-registered parked car");
+        let request_id = track.request_id.expect("ParkCar request id");
+        assert_eq!(parked.by_request.get(&request_id), Some(&car));
+    }
+
+    #[test]
+    fn exit_and_rejected_enter_in_same_frame_keep_single_character() {
+        let mut app = physics_app();
+        let car = board_settled(&mut app, 0);
+        assert_driving_car(&app, car);
+
+        push_enter_result(&mut app, CAR_ID, false);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyF);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset_all();
+
+        assert_eq!(count_with::<Player>(&mut app), 1);
+        assert_eq!(count_with::<FootCharacter>(&mut app), 1);
+        assert_parked_car(&app, car);
+        let parked = app.world().resource::<ParkedCars>();
+        assert_eq!(parked.remote.get(&CAR_ID).and_then(|e| e.entity), Some(car));
+        assert!(!parked.pending_enter.contains_key(&CAR_ID));
+    }
+
 }
