@@ -125,6 +125,15 @@ type WheelQuery<'w, 's> = Query<
     Without<Car>,
 >;
 
+/// 조향 감도가 절반이 되는 기준 속도(m/s).
+const STEERING_GAIN_SPEED: f32 = 10.0;
+
+/// 속도(m/s)에 따른 조향 감도. 정지에서 1, 10 m/s에서 0.5이고 속도가 커질수록 계속 줄어든다.
+/// 고속에서는 `speed² * steering_gain(speed)`가 100에 가까워져, 끝까지 조향했을 때의 횡가속 요구가 더 커지지 않는다.
+pub fn steering_gain(speed: f32) -> f32 {
+    1. / (1. + (speed / STEERING_GAIN_SPEED).powi(2))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn esp_system(
     time: Res<Time>,
@@ -202,10 +211,6 @@ pub fn esp_system(
                 x => 0.7 + 0.3 * (1. - x),
             },
         };
-        let steering_speed_x: f32 = match linvel / spec.max_steering_speed {
-            x if x >= 1. => 0.,
-            x => (1. - x).powi(2),
-        };
         let pedal = if moving_forward {
             if braking {
                 -car.brake
@@ -234,7 +239,7 @@ pub fn esp_system(
 
         torque *= dir;
 
-        let angle: f32 = spec.wheel_max_angle * steering * (0.1 + 0.9 * steering_speed_x);
+        let angle: f32 = spec.wheel_max_angle * steering * steering_gain(linvel);
         let quat = -Quat::from_axis_angle(Vec3::Y, -angle);
         let torque_vec = Vec3::new(0., torque, 0.);
         let steering_torque_vec = quat.mul_vec3(torque_vec);
@@ -293,6 +298,53 @@ pub fn esp_system(
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steering_gain_is_one_at_rest_and_half_at_ten_mps() {
+        assert_eq!(steering_gain(0.), 1.);
+        assert!((steering_gain(10.) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn steering_gain_decreases_continuously_over_0_to_90_mps() {
+        for v in 0..90 {
+            let low = steering_gain(v as f32);
+            let high = steering_gain((v + 1) as f32);
+            assert!(
+                high < low,
+                "gain({}) {} >= gain({}) {}",
+                v + 1,
+                high,
+                v,
+                low
+            );
+        }
+    }
+
+    #[test]
+    fn race_car_max_angle_at_100_kmh_is_at_most_6_degrees() {
+        let speed = 100. * 1000. / 3600.;
+        let angle = CarSpec::default().wheel_max_angle * steering_gain(speed);
+        let degrees = angle.to_degrees();
+        assert!(degrees <= 6., "100 km/h max steering angle {degrees}° > 6°");
+    }
+
+    #[test]
+    fn speed_squared_times_gain_does_not_exceed_100() {
+        for half_mps in 0..=600 {
+            let v = half_mps as f32 * 0.5;
+            let demand = v * v * steering_gain(v);
+            assert!(
+                demand <= 100.,
+                "v {v} m/s: v² * gain = {demand} > 100"
+            );
         }
     }
 }
