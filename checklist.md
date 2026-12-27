@@ -246,3 +246,10 @@
 - [x] 버전 0.1.2와 릴리스 안내 문구
 - [x] 공개 전 검사: 테스트 466개 통과, clippy 경고 0, `open_world_check` 2회 PASS, 새 차 화면 43장 확인
 - [x] 설치 파일 빌드, 메뉴 화면 확인, `installer/publish.sh`로 공개. 내려받은 파일의 SHA-256 일치 확인
+
+## 18. 속도에 따라 둔감해지는 조향 (2026-12-27)
+
+- [ ] 조향식 `1 / (1 + (v/10)²)` 적용과 단위 시험 (steer-core, Codex)
+- [ ] 속도별 조향 반응 측정 시험, 옛 식 기준값 (steer-measure, Codex)
+- [ ] 영향 범위 조사 (steer-survey, Haiku, 읽기 전용)
+- [ ] 병합, 전후 비교, 전체 시험, `open_world_check`, 푸시
