@@ -1,5 +1,5 @@
 // 실사 주캐릭터 GLB를 도보 플레이어 도형 자리에 붙이고, 걸음 상태로 관절 자세를 계산하는 모듈
-use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
 use bevy::{prelude::*, world_serialization::WorldInstanceReady};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
@@ -884,6 +884,12 @@ impl Plugin for HeroPlugin {
                         .after(attach_hero_models)
                         .after(sync_local_hero_gait),
                 ),
+            )
+            // Update에서 attach보다 늦게 만들어진 캐릭터도 가시성 전파 전에 같은 프레임에 붙인다.
+            // 명령은 before 의존성 때문에 전파 전에 반영된다. Without<HeroRig>라 두 번 붙지 않는다.
+            .add_systems(
+                PostUpdate,
+                attach_hero_models.before(VisibilitySystems::VisibilityPropagate),
             );
     }
 }
@@ -1490,5 +1496,93 @@ mod tests {
             .filter(|n| n.as_str() == "hero-scene")
             .count();
         assert_eq!(scenes, 0);
+    }
+
+    #[test]
+    fn character_spawned_after_update_attach_hides_shape_in_post_update() {
+        use bevy::asset::{handle_internal_asset_events, AssetPlugin};
+        use bevy::camera::visibility::VisibilityPlugin;
+        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+        use bevy::world_serialization::WorldAsset;
+        use bevy::MinimalPlugins;
+
+        // PostUpdate의 attach와 VisibilityPropagate가 실제 플러그인 구성으로 도는 앱을 만든다.
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            VisibilityPlugin,
+            HeroPlugin,
+        ))
+        .init_asset::<WorldAsset>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+        app.finish();
+
+        // GLB를 이미 읽은 상태를 만든다. 빈 월드 에셋을 넣고 자산 이벤트를 처리하면 읽힘 상태가 된다.
+        let server = app.world().resource::<AssetServer>().clone();
+        let scene = server.add(WorldAsset::new(World::new()));
+        app.world_mut()
+            .run_system_once(handle_internal_asset_events)
+            .expect("process loaded asset");
+        assert!(server.is_loaded_with_dependencies(scene.id()));
+        app.insert_resource(HeroAssets { scene });
+
+        // Update의 attach_hero_models가 먼저 지나가고, 그때는 발 캐릭터가 없다.
+        app.world_mut().run_schedule(Update);
+        assert_eq!(app.world_mut().query::<&HeroRig>().iter(app.world()).count(), 0);
+
+        // attach가 지나간 뒤에 캐릭터가 만들어진다. 다른 Update 시스템이 만든 원격 캐릭터와 같다.
+        let character = app
+            .world_mut()
+            .run_system_once(
+                |mut commands: Commands,
+                 mut meshes: ResMut<Assets<Mesh>>,
+                 mut materials: ResMut<Assets<StandardMaterial>>| {
+                    spawn_foot_character_visual(
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                        Transform::IDENTITY,
+                        None,
+                    )
+                },
+            )
+            .expect("spawn character");
+        assert!(app.world().get::<HeroRig>(character).is_none());
+
+        // 같은 프레임의 PostUpdate에서 가시성 전파 전에 붙어 도형이 숨는다.
+        app.world_mut().run_schedule(PostUpdate);
+        let world = app.world_mut();
+        let rig = *world.get::<HeroRig>(character).expect("rig attached in PostUpdate");
+        assert!(!rig.is_ready());
+        let shape = rig.shape_root;
+        assert_eq!(world.get::<Visibility>(shape), Some(&Visibility::Hidden));
+        assert!(
+            !world
+                .get::<InheritedVisibility>(shape)
+                .expect("shape inherited visibility")
+                .get(),
+            "visibility propagation must see the hidden shape in the same frame"
+        );
+        assert_eq!(world.query::<&HeroRig>().iter(world).count(), 1);
+        let scenes = world
+            .query::<&Name>()
+            .iter(world)
+            .filter(|name| name.as_str() == "hero-scene")
+            .count();
+        assert_eq!(scenes, 1);
+
+        // 다음 프레임에 Update와 PostUpdate의 두 등록이 다시 돌아도 Without<HeroRig>라 하나만 남는다.
+        world.run_schedule(Update);
+        world.run_schedule(PostUpdate);
+        assert_eq!(world.query::<&HeroRig>().iter(world).count(), 1);
+        let scenes = world
+            .query::<&Name>()
+            .iter(world)
+            .filter(|name| name.as_str() == "hero-scene")
+            .count();
+        assert_eq!(scenes, 1);
     }
 }
