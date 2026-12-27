@@ -278,9 +278,10 @@
 
 - [x] 모델 손질과 GLB 생성: `tools/sedan`, `assets/sedan.glb`, `assets/sedan_wheel.glb` (sedan-model, Codex)
 - [x] 세단 크기·무게·가속과 새 GLB 연결: `car/src` (sedan-drive, Codex)
-- [ ] 최고 속도를 바르게 다시 재고 200~220 km/h에 맞추기 (sedan-drive, Codex)
+- [x] 최고 속도를 바르게 다시 재고 200~220 km/h에 맞추기 (sedan-drive, Codex)
 - [x] 도장·크롬·유리에 하늘이 비치는 환경 반사 (sedan-light, Codex)
-- [ ] 브레이크등·방향지시등, 운전대 회전, 앉은 운전자: `world/src/player_car.rs` (sedan-cabin, Codex)
+- [x] 브레이크등·방향지시등, 운전대 회전, 앉은 운전자: `world/src/player_car.rs`, `world/src/driver_pose.rs` (sedan-cabin, Codex. 자세와 등 밝기는 지휘자가 다시 만듦)
 - [x] 경주차 치수·이름을 가정한 곳 조사 (Haiku, 읽기 전용)
 - [x] 앉은 자세에 필요한 뼈대·좌석 좌표 조사 (Haiku, 읽기 전용)
-- [ ] 병합, 전체 시험, clippy, `open_world_check`, 화면 확인, 푸시
+- [x] 병합, 전체 시험, clippy, `open_world_check`, `hero_exit_check`, 화면 확인, 푸시
+- [ ] 새 버전 배포 (사용자 지시가 있을 때)
