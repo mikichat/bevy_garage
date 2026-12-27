@@ -248,7 +248,7 @@ pub enum NpcSimBody {
 /// A parked car left by a player, as an obstacle for server-side traffic.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NpcSimParkedCar {
-    /// `None` is the default race car; otherwise one of `VehicleKind::ALL`.
+    /// `None` is the default player sedan; otherwise one of `VehicleKind::ALL`.
     pub kind: Option<VehicleKind>,
     pub color_index: usize,
     /// Ground point under the car center.
@@ -392,7 +392,7 @@ impl NpcSim {
                 entity.insert((kind, VehicleColor(parked.color_index)));
             }
             None => {
-                // Traffic uses CarSpec's half extents for the default race car.
+                // Traffic uses CarSpec's half extents for the default sedan.
                 entity.insert(CarSpec::default());
             }
         }

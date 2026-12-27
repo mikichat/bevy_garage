@@ -90,16 +90,16 @@ def paint_normal_image(size: int = 512) -> Image.Image:
     x, y = np.meshgrid(grid, grid)
     height = np.zeros((size, size), dtype=np.float64)
     for _ in range(42):
-        fx = int(rng.integers(2, 81))
-        fy = int(rng.integers(2, 81))
-        amplitude = float(rng.uniform(0.12, 1.0) / math.sqrt(fx * fx + fy * fy))
+        fx = int(rng.integers(2, 19))
+        fy = int(rng.integers(2, 19))
+        amplitude = float(rng.uniform(0.0007, 0.0021))
         phase = float(rng.uniform(0.0, math.tau))
         height += amplitude * np.sin(math.tau * (fx * x + fy * y) + phase)
     flakes = rng.random((size, size))
     rolled = sum(np.roll(np.roll(flakes, dy, axis=0), dx, axis=1) for dy in (-1, 0, 1) for dx in (-1, 0, 1)) / 9.0
-    height += 0.035 * (rolled - 0.5)
+    height += 0.0008 * (rolled - 0.5)
     dy, dx = np.gradient(height)
-    normal = np.stack([-dx * 36.0, -dy * 36.0, np.ones_like(height)], axis=2)
+    normal = np.stack([-dx * 4.5, -dy * 4.5, np.ones_like(height)], axis=2)
     normal /= np.linalg.norm(normal, axis=2, keepdims=True)
     return Image.fromarray(((normal * 0.5 + 0.5) * 255).astype(np.uint8), "RGB")
 
@@ -281,6 +281,12 @@ def build_body_materials(out: GlbBuilder, source_materials: dict[str, dict]) -> 
     material("sedan_belt_red", "Belt_Red", "Belt", roughnessFactor=0.60, metallicFactor=0.0)
     material("sedan_pedal", "Pedal", "Steel", roughnessFactor=0.38, metallicFactor=0.90)
     material("sedan_caliper", "Caliper_Grey", "Steel", baseColorFactor=[0.48, 0.045, 0.05, 1.0], roughnessFactor=0.34, metallicFactor=0.70)
+    # 원본 노멀 맵은 Bevy 기준으로 지나치게 세므로 공통으로 눈에 안 띄는 세기로 낮춘다.
+    for material_index in materials.values():
+        item = out.gltf["materials"][material_index]
+        if "normalTexture" in item:
+            item["normalTexture"]["scale"] = 0.045
+    out.gltf["materials"][materials["sedan_paint"]]["normalTexture"]["scale"] = 0.32
     return materials
 
 
@@ -298,7 +304,12 @@ def build_wheel_materials(out: GlbBuilder, source_materials: dict[str, dict]) ->
         materials[old] = out.add_material(item)
     set_texture(out.gltf["materials"][materials["Sidewall"]], "baseColor", sidewall)
     set_texture(out.gltf["materials"][materials["Disc"]], "baseColor", disc_base_index)
-    set_texture(out.gltf["materials"][materials["Disc"]], "normal", disc_normal_index, 0.55)
+    set_texture(out.gltf["materials"][materials["Disc"]], "normal", disc_normal_index, 0.045)
+    for material_index in materials.values():
+        item = out.gltf["materials"][material_index]
+        if "normalTexture" in item:
+            item["normalTexture"]["scale"] = 0.045
+    out.gltf["materials"][materials["Disc"]]["normalTexture"]["scale"] = 0.018
     return materials
 
 
@@ -360,10 +371,12 @@ def plate_uv(positions: np.ndarray) -> np.ndarray:
     front = positions[:, 2] > 0.0
     front_positions = positions[front]
     rear_positions = positions[~front]
-    front_height = max(float(front_positions[:, 1].max() - front_positions[:, 1].min()), 1.0e-9)
-    rear_height = max(float(rear_positions[:, 1].max() - rear_positions[:, 1].min()), 1.0e-9)
-    v[front] = (front_positions[:, 1].max() - front_positions[:, 1]) / front_height
-    v[~front] = (rear_positions[:, 1].max() - rear_positions[:, 1]) / rear_height
+    if len(front_positions):
+        front_height = max(float(front_positions[:, 1].max() - front_positions[:, 1].min()), 1.0e-9)
+        v[front] = (front_positions[:, 1].max() - front_positions[:, 1]) / front_height
+    if len(rear_positions):
+        rear_height = max(float(rear_positions[:, 1].max() - rear_positions[:, 1].min()), 1.0e-9)
+        v[~front] = (rear_positions[:, 1].max() - rear_positions[:, 1]) / rear_height
     return np.column_stack([u, v]).astype(np.float32)
 
 
@@ -621,6 +634,140 @@ def cylinder_record(material: str, center: np.ndarray, radius: float, z0: float,
     )
 
 
+def patch_paint_record(record: Prepared) -> Prepared:
+    """도장을 삼각형 단위 패치로 투영하고, 경계 정점은 복제하되 노멀은 유지한다."""
+    positions = record.positions.astype(np.float64)
+    normals = record.normals.astype(np.float64)
+    triangles = record.triangles.astype(np.int32)
+    face_normals = np.cross(
+        positions[triangles[:, 1]] - positions[triangles[:, 0]],
+        positions[triangles[:, 2]] - positions[triangles[:, 0]],
+    )
+    face_normals /= np.maximum(np.linalg.norm(face_normals, axis=1, keepdims=True), 1.0e-15)
+    axes = np.argmax(np.abs(face_normals), axis=1)
+    welded: dict[tuple, int] = {}
+    new_positions = []
+    new_normals = []
+    new_uvs = []
+    new_tangents = []
+    new_triangles = []
+    uv_scale = 0.8
+    axis_vectors = {
+        0: (np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0])),
+        1: (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),
+        2: (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])),
+    }
+    for triangle in triangles:
+        axis = int(axes[len(new_triangles)])
+        vertex_indices = []
+        for old_index in triangle:
+            position = positions[old_index]
+            normal = normals[old_index]
+            # 같은 패치 안의 공유 정점은 다시 잇는다. 패치가 다르면 경계에서 복제된다.
+            key = (axis, tuple(np.round(position, 6)), tuple(np.round(normal, 5)))
+            if key not in welded:
+                welded[key] = len(new_positions)
+                world_u, world_v = axis_vectors[axis]
+                tangent = world_u - normal * np.dot(normal, world_u)
+                length = np.linalg.norm(tangent)
+                if length < 1.0e-8:
+                    tangent = np.cross(normal, world_v)
+                    length = np.linalg.norm(tangent)
+                tangent /= max(length, 1.0e-12)
+                bitangent = np.cross(normal, tangent)
+                handedness = 1.0 if np.dot(bitangent, world_v) >= 0.0 else -1.0
+                new_positions.append(position)
+                new_normals.append(normal)
+                new_tangents.append(np.concatenate([tangent, [handedness]]))
+                new_uvs.append([0.0, 0.0])
+            vertex_indices.append(welded[key])
+        new_triangles.append(vertex_indices)
+
+    new_positions = np.asarray(new_positions, dtype=np.float64)
+    new_normals = np.asarray(new_normals, dtype=np.float64)
+    new_tangents = np.asarray(new_tangents, dtype=np.float64)
+    new_uvs = np.asarray(new_uvs, dtype=np.float64)
+    all_axes = np.asarray([key[0] for key in welded], dtype=np.int32)
+    for axis in range(3):
+        selected = all_axes == axis
+        if not selected.any():
+            continue
+        selected_positions = new_positions[selected]
+        minimum = selected_positions.min(axis=0)
+        if axis == 0:
+            new_uvs[selected, 0] = (selected_positions[:, 2] - minimum[2]) * uv_scale + 0.001
+            new_uvs[selected, 1] = (selected_positions[:, 1] - minimum[1]) * uv_scale + 0.001
+        elif axis == 1:
+            new_uvs[selected, 0] = (selected_positions[:, 2] - minimum[2]) * uv_scale + 0.001
+            new_uvs[selected, 1] = (selected_positions[:, 0] - minimum[0]) * uv_scale + 0.001
+        else:
+            new_uvs[selected, 0] = (selected_positions[:, 0] - minimum[0]) * uv_scale + 0.001
+            new_uvs[selected, 1] = (selected_positions[:, 1] - minimum[1]) * uv_scale + 0.001
+    return Prepared(
+        positions=new_positions.astype(np.float32),
+        normals=new_normals.astype(np.float32),
+        triangles=np.asarray(new_triangles, dtype=np.int32),
+        material=record.material,
+        source_material=record.source_material,
+        translation=record.translation,
+        linear=record.linear,
+        uv=new_uvs.astype(np.float32),
+        tangent=new_tangents.astype(np.float32),
+        colors=record.colors,
+    )
+
+
+def split_tangent_seams(record: Prepared) -> Prepared:
+    """UV/탄젠트 부호가 바뀌는 곳만 정점을 복제하고 매끈한 노멀은 유지한다."""
+    if record.uv is None or record.tangent is None:
+        return record
+    positions = record.positions.astype(np.float64)
+    normals = record.normals.astype(np.float64)
+    uvs = record.uv.astype(np.float64)
+    tangents = record.tangent.astype(np.float64)
+    welded = {}
+    new_positions = []
+    new_normals = []
+    new_uvs = []
+    new_tangents = []
+    new_triangles = []
+    for triangle in record.triangles:
+        # 한 삼각형 안에서 w가 섞이지 않게, 경계 삼각형은 자신의 부호로 세 정점을 복제한다.
+        triangle_signs = np.rint(tangents[triangle, 3])
+        chosen_sign = 1.0 if float(np.sum(triangle_signs >= 0.0)) >= len(triangle) / 2.0 else -1.0
+        result = []
+        for old_index in triangle:
+            corner_tangent = tangents[old_index].copy()
+            corner_tangent[3] = chosen_sign
+            key = (
+                tuple(np.round(positions[old_index], 6)),
+                tuple(np.round(normals[old_index], 5)),
+                tuple(np.round(uvs[old_index], 6)),
+                tuple(np.round(corner_tangent, 6)),
+            )
+            if key not in welded:
+                welded[key] = len(new_positions)
+                new_positions.append(positions[old_index])
+                new_normals.append(normals[old_index])
+                new_uvs.append(uvs[old_index])
+                new_tangents.append(tangents[old_index])
+                new_tangents[-1] = corner_tangent
+            result.append(welded[key])
+        new_triangles.append(result)
+    return Prepared(
+        positions=np.asarray(new_positions, dtype=np.float32),
+        normals=np.asarray(new_normals, dtype=np.float32),
+        triangles=np.asarray(new_triangles, dtype=np.int32),
+        material=record.material,
+        source_material=record.source_material,
+        translation=record.translation,
+        linear=record.linear,
+        uv=np.asarray(new_uvs, dtype=np.float32),
+        tangent=np.asarray(new_tangents, dtype=np.float32),
+        colors=record.colors,
+    )
+
+
 def normalize_and_emit(records: list[Prepared], builder: GlbBuilder, material_index: dict[str, int]) -> list[dict]:
     groups: dict[str, list[Prepared]] = {}
     for record in records:
@@ -777,6 +924,32 @@ def build_body(source: Glb) -> GlbBuilder:
                 records.append(extract_record(source, prim, material, old_name, [0.0, GROUND_SHIFT, 0.0], triangle_mask=mask, make_uv=True))
             continue
 
+        if old_name == "Plate":
+            front = centroids[:, 2] > 0.0
+            records.append(
+                extract_record(
+                    source,
+                    prim,
+                    "sedan_plate",
+                    old_name,
+                    [0.0, GROUND_SHIFT, 0.002],
+                    triangle_mask=front,
+                    make_uv=True,
+                )
+            )
+            records.append(
+                extract_record(
+                    source,
+                    prim,
+                    "sedan_plate",
+                    old_name,
+                    [0.0, GROUND_SHIFT, 0.0],
+                    triangle_mask=~front,
+                    make_uv=True,
+                )
+            )
+            continue
+
         material = BODY_ALIAS[old_name]
         records.append(
             extract_record(
@@ -791,6 +964,8 @@ def build_body(source: Glb) -> GlbBuilder:
         )
 
     records.append(cylinder_record("sedan_dark_trim", STEERING_CENTER_TARGET, 0.031, 0.195, 0.305))
+    records = [patch_paint_record(record) if record.material == "sedan_paint" else record for record in records]
+    records = [split_tangent_seams(record) if record.material in UV_MATERIALS else record for record in records]
 
     body_prims_out = normalize_and_emit(records, out, materials)
     body_mesh = out.add_mesh(body_prims_out, "sedan_body_mesh")
@@ -857,6 +1032,7 @@ def build_wheel(source: Glb) -> tuple[GlbBuilder, int]:
                 make_uv=True,
             )
         )
+    records = [split_tangent_seams(record) if record.material in UV_MATERIALS else record for record in records]
     material_index = {new: materials[old] for old, new, _ in wheel_names()}
     prims = normalize_and_emit(records, out, material_index)
     mesh = out.add_mesh(prims, "sedan_wheel_mesh")

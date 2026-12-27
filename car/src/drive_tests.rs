@@ -1,17 +1,17 @@
-// 경주차 정지 이동 회귀 테스트와 구동 지표 측정 출력
+// 기본 세단 정지 이동 회귀 테스트와 구동 지표 측정 출력
 use crate::drive_harness::{idle_drift, measure, steering_by_speed, Rig, STEERING_SPEEDS};
 use crate::CarSpec;
 use crate::{coasting_rolling_force, Car};
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::{ActiveEvents, Collider, ColliderMassProperties, RigidBody, Velocity};
 
-const RACE_CAR_MASS: f32 = 1000.0;
+const SEDAN_MASS: f32 = crate::SEDAN_CAR_MASS;
 /// 착지 후 안정화 시간(s). 경주차는 0.5 s 안에 착지하고, 정지 유지가 1 s 판정과 0.5 s 램프로 걸리는 시간을 더 둔다.
 const SETTLE_S: f32 = 3.0;
 
 #[test]
-fn parked_race_car_stays_put_for_60s_without_input() {
-    let drift = idle_drift(CarSpec::default(), RACE_CAR_MASS, SETTLE_S);
+fn parked_sedan_stays_put_for_60s_without_input() {
+    let drift = idle_drift(CarSpec::default(), SEDAN_MASS, SETTLE_S);
     assert!(
         drift.displacement <= 0.05,
         "입력 없이 60 s 순이동 {:.4} m",
@@ -31,7 +31,7 @@ fn parked_race_car_stays_put_for_60s_without_input() {
 
 #[test]
 fn pressing_gas_on_held_car_releases_hold_at_once() {
-    let mut rig = Rig::new(CarSpec::default(), RACE_CAR_MASS);
+    let mut rig = Rig::new(CarSpec::default(), SEDAN_MASS);
     rig.run(SETTLE_S);
     assert!(rig.holding(), "정지 유지가 걸리지 않았다");
     rig.set_input(1.0, 0.0, 0.0);
@@ -44,7 +44,7 @@ fn pressing_gas_on_held_car_releases_hold_at_once() {
 
 #[test]
 fn heavy_body_hitting_held_car_releases_hold_and_moves_it() {
-    let mut rig = Rig::new(CarSpec::default(), RACE_CAR_MASS);
+    let mut rig = Rig::new(CarSpec::default(), SEDAN_MASS);
     rig.run(SETTLE_S);
     assert!(rig.holding(), "정지 유지가 걸리지 않았다");
     rig.app.world_mut().spawn((
@@ -121,8 +121,8 @@ fn coasting_car_gets_rolling_force_opposing_its_velocity() {
 }
 
 #[test]
-fn race_car_pushed_at_2mps_keeps_rolling_for_5s() {
-    let mut rig = Rig::new(CarSpec::default(), RACE_CAR_MASS);
+fn sedan_pushed_at_2mps_keeps_rolling_for_5s() {
+    let mut rig = Rig::new(CarSpec::default(), SEDAN_MASS);
     rig.run(1.0);
     rig.set_velocity(Vec3::Z * 2.0);
     let start = rig.pos_xz();
@@ -133,32 +133,79 @@ fn race_car_pushed_at_2mps_keeps_rolling_for_5s() {
 
 #[test]
 #[ignore = "구동 지표 중앙값 측정 출력용(착지 뒤 시작 시점 5회). --ignored --nocapture로 실행"]
-fn print_race_car_drive_metrics() {
-    let settles = [1.0f32, 1.25, 1.5, 1.75, 2.0];
+fn print_sedan_drive_metrics() {
+    // 최고 속도 시험이 150 s 시뮬레이션인 관계로 3개 시작 조건의 중앙값을 쓴다.
+    let settles = [2.0f32, 3.0, 4.0];
     let runs: Vec<_> = settles
         .iter()
-        .map(|&s| measure(CarSpec::default, RACE_CAR_MASS, s))
+        .map(|&s| measure(CarSpec::default, SEDAN_MASS, s))
         .collect();
     for (i, m) in runs.iter().enumerate() {
-        eprintln!("RUN race {} {}", i, m.summary());
+        eprintln!("RUN sedan {} {}", i, m.summary());
     }
     eprintln!(
-        "MEDIAN race {}",
+        "MEDIAN sedan {}",
         crate::drive_harness::median_metrics(&runs).summary()
     );
 }
 
 #[test]
 #[ignore = "가속 시간 중앙값 측정 출력용(시작 조건 5회)"]
-fn print_race_accel_median() {
+fn print_sedan_accel_medians() {
     let settles = [1.0f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0];
     let mut times: Vec<f32> = settles
         .iter()
-        .map(|&settle| crate::drive_harness::accel_0_20(CarSpec::default(), RACE_CAR_MASS, settle))
+        .map(|&settle| crate::drive_harness::accel_0_20(CarSpec::default(), SEDAN_MASS, settle))
         .collect();
     eprintln!("ACCEL_RUNS {times:?}");
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     eprintln!("ACCEL_MEDIAN {:.4}", times[times.len() / 2]);
+}
+
+#[test]
+#[ignore = "0→100 km/h 시간 중앙값 측정 출력용. --ignored --nocapture로 실행"]
+fn print_sedan_accel_0_100_kmh_median() {
+    let settles = [1.0f32, 2.0, 3.0];
+    let mut times: Vec<f32> = settles
+        .iter()
+        .map(
+            |&settle| crate::drive_harness::accel_0_100_kmh(CarSpec::default(), SEDAN_MASS, settle),
+        )
+        .collect();
+    eprintln!("ACCEL_0_100_RUNS {times:?}");
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    eprintln!("ACCEL_0_100_MEDIAN {:.4}", times[times.len() / 2]);
+}
+
+/// 바꾸기 전 경주차 값으로 옛 성능을 다시 잰다. 기본값이 아니라 명시적 옛 spec을 쓴다.
+#[test]
+#[ignore = "옛 경주차 기준 지표 비교 출력용. --ignored --nocapture로 실행"]
+fn print_legacy_race_drive_metrics() {
+    let metrics = measure(
+        || CarSpec::with_body(1.0, 0.35, 2.2, 0.35, 0.34, 300. * 1000. / 3600., 1200.),
+        1000.0,
+        SETTLE_S,
+    );
+    eprintln!("LEGACY_RACE {}", metrics.summary());
+}
+
+/// 새 목표 중 측정이 안정적인 0→100 km/h와 엔진 제한 설정을 잠근다.
+#[test]
+fn sedan_acceleration_and_speed_limit_meet_targets() {
+    let spec = CarSpec::default();
+    let target_100 = 100. * 1000. / 3600.;
+    assert!(
+        spec.max_speed >= 215. * 1000. / 3600.
+            && spec.max_speed <= 225. * 1000. / 3600.,
+        "max_speed {:.3} m/s는 220 km/h ±5 km/h여야 한다",
+        spec.max_speed
+    );
+    let accel = crate::drive_harness::accel_0_100_kmh(spec, SEDAN_MASS, SETTLE_S);
+    assert!(
+        (7.0..=9.0).contains(&accel),
+        "0→{:.1} m/s 시간 {accel:.3} s는 8 s ±1 s여야 한다",
+        target_100
+    );
 }
 
 #[test]
@@ -168,7 +215,7 @@ fn print_steering_by_speed() {
         "STEER  target  avg_speed  yaw_rate_deg_s  lat_accel  max_slip_deg  max_tilt_deg  yaw_0_3s_deg"
     );
     for &target in &STEERING_SPEEDS {
-        let m = steering_by_speed(CarSpec::default(), RACE_CAR_MASS, SETTLE_S, target);
+        let m = steering_by_speed(CarSpec::default(), SEDAN_MASS, SETTLE_S, target);
         eprintln!(
             "STEER  {:6.1}  {:9.3}  {:14.3}  {:9.3}  {:12.3}  {:12.3}  {:12.3}",
             target,
@@ -182,14 +229,39 @@ fn print_steering_by_speed() {
     }
 }
 
+/// 옛 경주차 spec의 같은 속도 조향 반응을 비교 출력한다.
 #[test]
-fn race_car_steering_yaw_0_3s_shrinks_with_speed_without_rolling_over() {
+#[ignore = "옛 경주차 속도별 조향 반응 비교 출력용. --ignored --nocapture로 실행"]
+fn print_legacy_steering_by_speed() {
+    let legacy = || {
+        CarSpec::with_body(1.0, 0.35, 2.2, 0.35, 0.34, 300. * 1000. / 3600., 1200.)
+    };
+    eprintln!(
+        "LEGACY_STEER  target  avg_speed  yaw_rate_deg_s  lat_accel  max_slip_deg  max_tilt_deg  yaw_0_3s_deg"
+    );
+    for &target in &STEERING_SPEEDS {
+        let m = steering_by_speed(legacy(), 1000.0, SETTLE_S, target);
+        eprintln!(
+            "LEGACY_STEER  {:6.1}  {:9.3}  {:14.3}  {:9.3}  {:12.3}  {:12.3}  {:12.3}",
+            target,
+            m.avg_speed,
+            m.yaw_rate_deg_s,
+            m.lateral_accel,
+            m.max_slip_deg,
+            m.max_tilt_deg,
+            m.yaw_0_3s_deg
+        );
+    }
+}
+
+#[test]
+fn sedan_steering_yaw_0_3s_shrinks_with_speed_without_rolling_over() {
     let measured: Vec<_> = STEERING_SPEEDS
         .iter()
         .map(|&target| {
             (
                 target,
-                steering_by_speed(CarSpec::default(), RACE_CAR_MASS, SETTLE_S, target),
+                steering_by_speed(CarSpec::default(), SEDAN_MASS, SETTLE_S, target),
             )
         })
         .collect();

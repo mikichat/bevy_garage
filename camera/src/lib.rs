@@ -194,21 +194,22 @@ pub enum CameraFollowView {
 }
 fn follow_props_by_mode(mode: &CameraFollowView) -> (Vec3, Vec3) {
     let look_from = match mode {
-        CameraFollowView::Windshield => Vec3::new(0., -0.85, 0.26),
-        CameraFollowView::Driver => Vec3::new(0., 0.47, -0.402),
+        // 세단 차체 원점 기준: 운전석은 왼쪽(+X), 유리 바로 뒤에 둔다.
+        CameraFollowView::Windshield => Vec3::new(0.38, 0.58, 0.30),
+        CameraFollowView::Driver => Vec3::new(0.38, 0.68, -0.30),
         CameraFollowView::Near => Vec3::new(0., 2., -5.),
         CameraFollowView::Mid => Vec3::new(0., 3., -10.),
         CameraFollowView::Far => Vec3::new(0., 5., -20.),
-        CameraFollowView::FrontWheel => Vec3::new(-2.5, -0.2, 2.),
+        CameraFollowView::FrontWheel => Vec3::new(-2.1, -0.1, 2.35),
         CameraFollowView::Chase => Vec3::new(0., 7., -11.),
     };
     let look_at = match mode {
-        CameraFollowView::Windshield => Vec3::new(0., 0., 0.), // TODO
-        CameraFollowView::Driver => Vec3::new(0., 0.47, 0.),
+        CameraFollowView::Windshield => Vec3::new(0.38, 0.55, 1.60),
+        CameraFollowView::Driver => Vec3::new(0.38, 0.65, 1.00),
         CameraFollowView::Near => Vec3::new(0., 1.5, 0.),
         CameraFollowView::Mid => Vec3::new(0., 2., 0.),
         CameraFollowView::Far => Vec3::new(0., 3., 0.),
-        CameraFollowView::FrontWheel => Vec3::new(0., -0.2, 1.),
+        CameraFollowView::FrontWheel => Vec3::new(-0.8, -0.12, 1.49),
         CameraFollowView::Chase => Vec3::new(0., -0.5, 10.),
     };
     (look_from, look_at)

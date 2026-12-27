@@ -97,42 +97,30 @@ impl CarSpec {
 
 impl Default for CarSpec {
     fn default() -> Self {
-        let ride_height = RIDE_HEIGHT;
-        let wheel_radius: f32 = 0.35;
-        let wheel_width: f32 = 0.34;
-
-        let size = CarSize {
-            hw: 1.,
-            hh: 0.35,
-            hl: 2.2,
-        };
-
-        let shift = Vec3::new(
-            size.hw - wheel_width / 2. - 0.1,
-            -size.hh + wheel_radius - ride_height,
-            size.hl - wheel_radius - 0.5,
+        // 일반 세단: 충돌 상자 반폭 0.95 m, 반높이 0.35 m, 반길이 2.45 m.
+        // GLB 바퀴 규약과 맞추기 위해 바퀴 위치는 기본 여유 식 대신 고정 축 배치를 쓴다.
+        let mut spec = Self::with_body(
+            0.95,
+            0.35,
+            2.45,
+            0.345,
+            0.26,
+            220. * 1000. / 3600.,
+            680.,
         );
-
-        let anchors: [(Vec3, bool, bool); 4] = [
-            (Vec3::new(shift.x, shift.y, shift.z), true, false), // front right
-            (Vec3::new(-shift.x, shift.y, shift.z), true, true), // front left
-            (Vec3::new(shift.x, shift.y, -shift.z), false, false), // rear right
-            (Vec3::new(-shift.x, shift.y, -shift.z), false, true), // rear left
-        ];
-
-        Self {
-            size,
-            max_speed: 300. * 1000. / 3600.,
-            wheel_max_torque: 1200.,
-            wheel_max_angle: FRAC_PI_4,
-            wheel_radius,
-            wheel_width,
-            wheel_mount: anchors.map(|a| WheelMount {
-                anchor: a.0,
-                front: a.1,
-                left: a.2,
-            }),
-        }
+        spec.wheel_max_angle = 39.0f32.to_radians();
+        spec.wheel_mount = [
+            Vec3::new(0.8, -0.065, 1.49),
+            Vec3::new(-0.8, -0.065, 1.49),
+            Vec3::new(0.8, -0.065, -1.49),
+            Vec3::new(-0.8, -0.065, -1.49),
+        ]
+        .map(|anchor| WheelMount {
+            anchor,
+            front: anchor.z > 0.,
+            left: anchor.x < 0.,
+        });
+        spec
     }
 }
 
@@ -166,13 +154,39 @@ mod tests {
         assert_eq!(custom.wheel_width, default.wheel_width);
         assert_eq!(custom.max_speed, default.max_speed);
         assert_eq!(custom.wheel_max_torque, default.wheel_max_torque);
-        assert_eq!(custom.wheel_max_angle, default.wheel_max_angle);
-        for (a, b) in custom.wheel_mount.iter().zip(default.wheel_mount.iter()) {
-            assert_eq!(a.anchor, b.anchor);
-            assert_eq!(a.front, b.front);
-            assert_eq!(a.left, b.left);
-        }
         assert_eq!(custom.ground_offset(), default.ground_offset());
+    }
+
+    /// GLB·물리 규약과 성능 설정값을 한 곳에서 잠근다.
+    #[test]
+    fn sedan_default_matches_convention_and_performance_targets() {
+        let spec = CarSpec::default();
+        assert_eq!(spec.size.hw, 0.95);
+        assert_eq!(spec.size.hh, 0.35);
+        assert_eq!(spec.size.hl, 2.45);
+        assert_eq!(spec.wheel_radius, 0.345);
+        assert_eq!(spec.wheel_width, 0.26);
+        let mounts: Vec<(Vec3, bool, bool)> = spec
+            .wheel_mount
+            .iter()
+            .map(|m| (m.anchor, m.front, m.left))
+            .collect();
+        assert_eq!(
+            mounts,
+            vec![
+                (Vec3::new(0.8, -0.065, 1.49), true, false),
+                (Vec3::new(-0.8, -0.065, 1.49), true, true),
+                (Vec3::new(0.8, -0.065, -1.49), false, false),
+                (Vec3::new(-0.8, -0.065, -1.49), false, true),
+            ]
+        );
+        assert_eq!(spec.ground_offset(), 0.41);
+        assert!(
+            (spec.wheel_max_angle - 39.0f32.to_radians()).abs() < 1e-6,
+            "최대 조향각은 39도"
+        );
+        // max_speed는 esp_system의 토크 감쇠 파라미터이고, 실제 종단 속도는
+        // drive_tests의 세단 성능 회귀 시험이 잠근다.
     }
 
     #[test]

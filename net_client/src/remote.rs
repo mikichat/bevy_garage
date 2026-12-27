@@ -274,7 +274,8 @@ fn attach_remote_visual(
                 );
             }
         }
-        Body::RaceCar => attach_race_car_visual(commands, root, car_res),
+        // The wire keeps Body::RaceCar for compatibility; it now draws the default sedan.
+        Body::RaceCar => attach_default_sedan_visual(commands, root, car_res),
         Body::Vehicle { kind, color } => {
             let kind = VehicleKind::ALL
                 .get(kind as usize)
@@ -301,9 +302,9 @@ fn attach_remote_visual(
     }
 }
 
-fn attach_race_car_visual(commands: &mut Commands, root: Entity, car_res: Option<&CarRes>) {
+fn attach_default_sedan_visual(commands: &mut Commands, root: Entity, car_res: Option<&CarRes>) {
     let Some(car_res) = car_res else {
-        eprintln!("net_client: CarRes unavailable; remote race car has no visual");
+        eprintln!("net_client: CarRes unavailable; remote default sedan has no visual");
         return;
     };
     match &car_res.car_scene {
@@ -312,13 +313,13 @@ fn attach_race_car_visual(commands: &mut Commands, root: Entity, car_res: Option
                 .entity(root)
                 .insert((WorldAssetRoot(scene.clone()), SedanRemote));
         }
-        None => eprintln!("net_client: race car scene not loaded; remote body is invisible"),
+        None => eprintln!("net_client: sedan scene not loaded; remote body is invisible"),
     }
     let Some(wheel_scene) = &car_res.wheel_scene else {
-        eprintln!("net_client: wheel scene not loaded; remote race car wheels are invisible");
+        eprintln!("net_client: wheel scene not loaded; remote sedan wheels are invisible");
         return;
     };
-    // Same mount layout and wheel scene scale as the physical default race car.
+    // Same mount layout and wheel scene scale as the physical default sedan.
     let spec = CarSpec::default();
     let diameter = spec.wheel_radius * 2.;
     for mount in &spec.wheel_mount {
