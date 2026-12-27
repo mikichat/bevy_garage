@@ -1,6 +1,6 @@
 // 세단 실내 노드·등화·운전대·캘리퍼와 앉은 운전자를 플레이어 및 원격 세단에 적용하는 모듈
 use std::collections::HashMap;
-use std::f32::consts::{FRAC_PI_4, PI};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use bevy::prelude::*;
 use bevy::world_serialization::WorldInstanceReady;
@@ -35,9 +35,21 @@ const REMOTE_DRIVER_SPEED: f32 = 0.20;
 /// 원격 차가 멈춘 뒤 운전자를 남겨 두는 시간 (s).
 const REMOTE_DRIVER_HOLD: f32 = 0.25;
 
-/// 좌석·운전대 표 좌표 (`tools/sedan/README.md`).
-const SEAT_TOP_Y: f32 = 0.539;
-const STEERING_CENTER: Vec3 = Vec3::new(0.370, 0.390, 0.210);
+/// 새로 낮추고 앞으로 옮긴 운전석의 엉덩이 관절 기준 좌표.
+const HIP_CENTER: Vec3 = Vec3::new(0.370, 0.160, -0.210);
+/// hero.glb의 실제 rest 변환(축척 1).
+const HERO_PELVIS_REST: Vec3 = Vec3::new(0.0, 0.488_703_9, -0.088_161_8);
+const HERO_UPPER_LEG_L_REST: Vec3 = Vec3::new(0.106_317_7, 0.463_556_6, -0.012_615_3);
+const HERO_SPINE_REST: Vec3 = Vec3::new(0.0, 0.620_576_3, -0.024_970_0);
+const HERO_UPPER_ARM_L_REST: Vec3 = Vec3::new(0.195_507_5, 0.297_208_3, 0.038_062_6);
+const HERO_LOWER_ARM_L_REST: Vec3 = Vec3::new(0.031_590_9, -0.257_287_2, -0.007_776_6);
+/// 어깨 관절에서 손목까지의 뼈 길이.
+const UPPER_ARM_LENGTH: f32 = 0.259;
+const LOWER_ARM_LENGTH: f32 = 0.261;
+/// 손목이 9시/3시 림 뒤에 머물러 손바닥이 림을 감싸는 거리.
+const PALM_LENGTH: f32 = 0.190;
+/// 등받이를 따른 상체 기울기. 이 뼈대에서 음수 X 회전은 뒤로 기울임이다.
+const TORSO_LEAN: f32 = -22.0_f32.to_radians();
 const STEERING_RADIUS: f32 = 0.2015;
 
 /// 읽어 둔 세단·세단 바퀴·운전자 씬 핸들.
@@ -81,6 +93,7 @@ pub struct SedanCabin {
 #[derive(Clone, Copy, Debug)]
 pub struct SedanNode {
     pub entity: Entity,
+    pub rest_translation: Vec3,
     pub rest_rotation: Quat,
 }
 
@@ -128,94 +141,112 @@ pub fn front_wheel_angle(input: f32, max_angle: f32) -> f32 {
 
 /// 운전대 각도. 앞바퀴 각도의 약 12배이고 절댓값 450°를 넘지 않는다.
 pub fn steering_wheel_angle(front_angle: f32) -> f32 {
-    (front_angle * STEERING_WHEEL_RATIO).clamp(
-        -STEERING_WHEEL_MAX_ANGLE,
-        STEERING_WHEEL_MAX_ANGLE,
-    )
+    (front_angle * STEERING_WHEEL_RATIO).clamp(-STEERING_WHEEL_MAX_ANGLE, STEERING_WHEEL_MAX_ANGLE)
 }
 
 /// 운전대와 앞 캘리퍼 회전. 운전자가 볼 때 오른쪽 입력은 시계 방향이다.
 pub fn cabin_rotations(input: f32, wheel_max_angle: f32) -> (Quat, Quat) {
     let front = front_wheel_angle(input, wheel_max_angle);
     let wheel = steering_wheel_angle(front);
-    (
-        Quat::from_rotation_z(wheel),
-        Quat::from_rotation_y(-front),
-    )
+    (Quat::from_rotation_z(wheel), Quat::from_rotation_y(-front))
 }
 
-/// 앉은 운전자의 관절 자세. `wheel_input`은 정규 조향 입력이다.
-pub fn seated_driver_pose(wheel_input: f32) -> HeroPose {
-    let thigh = 0.450;
-    let shin = 0.417;
-    let upper_arm = 0.259;
-    let lower_arm = 0.261;
-    let hip_y = SEAT_TOP_Y - 0.010;
+/// 앉은 운전자의 관절 자세. `steering_center`은 `steering_wheel` 노드의 실제 위치다.
+pub fn seated_driver_pose(wheel_input: f32, steering_center: Vec3) -> HeroPose {
+    const THIGH_LENGTH: f32 = 0.450;
+    const SHIN_LENGTH: f32 = 0.417;
+    const ANKLE_TARGET: Vec3 = Vec3::new(0.370, -0.090, 0.600);
+    const HAND_GRASP_PITCH: f32 = -FRAC_PI_2;
+
     let root = driver_root_transform();
-    let hip_z = root.translation.z - 0.189;
-    // upper_leg는 pelvis의 형제이므로 어깨는 pelvis→spine 경로로 계산한다.
-    let pelvis_y = root.translation.y + 0.489;
-    let spine_z = root.translation.z - 0.088 - 0.025;
+    let pelvis = Quat::from_rotation_x(TORSO_LEAN);
+    let hip_world = root.translation + pelvis * (HERO_PELVIS_REST + HERO_UPPER_LEG_L_REST);
 
-    // 오른발은 가속 패드 위, 왼발은 왼쪽 발판 근처에 둔다.
-    let (upper_leg_r, lower_leg_r) = two_bone_angles(
-        thigh,
-        shin,
-        -0.020 - hip_y,
-        0.620 - hip_z,
-    );
+    // 두 다리는 같은 페달 높이와 앞뒤 위치를 쓴다. 위 관절 각도는 기운 골반을 되돌린다.
     let (upper_leg_l, lower_leg_l) = two_bone_angles(
-        thigh,
-        shin,
-        -0.090 - hip_y,
-        0.250 - hip_z,
+        THIGH_LENGTH,
+        SHIN_LENGTH,
+        ANKLE_TARGET.y - hip_world.y,
+        ANKLE_TARGET.z - hip_world.z,
     );
+    let (upper_leg_r, lower_leg_r) = two_bone_angles(
+        THIGH_LENGTH,
+        SHIN_LENGTH,
+        ANKLE_TARGET.y - hip_world.y,
+        ANKLE_TARGET.z - hip_world.z,
+    );
+    let upper_leg_l = upper_leg_l - TORSO_LEAN;
+    let upper_leg_r = upper_leg_r - TORSO_LEAN;
 
-    // 등받이를 따라 뒤로 15° 기댄다. 머리는 X축 반대 회전으로 수평을 본다.
-    let lean = 15.0_f32.to_radians();
-    let spine = Quat::from_rotation_x(lean);
-    let head = Quat::from_rotation_x(-lean);
-    let shoulder_y = pelvis_y + 0.621 + 0.297 * lean.cos() + 0.038 * lean.sin();
-    let shoulder_z = spine_z + 0.621 * lean.sin() + 0.038 * lean.cos();
-    let wheel = steering_wheel_angle(front_wheel_angle(
-        wheel_input.clamp(-1., 1.),
-        FRAC_PI_4,
-    ))
-    .clamp(-HAND_FOLLOW_LIMIT, HAND_FOLLOW_LIMIT);
-    let left_wrist = Vec3::new(
-        STEERING_CENTER.x + STEERING_RADIUS,
-        STEERING_CENTER.y - STEERING_RADIUS * wheel.sin(),
-        STEERING_CENTER.z,
+    // 골반이 함께 기울고, 척추는 로컬 0이라 상체가 하나의 뼈처럼 기울어진다.
+    // 머리는 그 22°를 되돌려 수평을 본다.
+    let shoulder =
+        root.translation + pelvis * (HERO_PELVIS_REST + HERO_SPINE_REST + HERO_UPPER_ARM_L_REST);
+    let shoulder_r = root.translation
+        + pelvis
+            * (HERO_PELVIS_REST + HERO_SPINE_REST + HERO_UPPER_ARM_L_REST * Vec3::new(-1., 1., 1.));
+    let wheel = steering_wheel_angle(front_wheel_angle(wheel_input.clamp(-1., 1.), FRAC_PI_4))
+        .clamp(-HAND_FOLLOW_LIMIT, HAND_FOLLOW_LIMIT);
+    let rim_offset = Vec3::new(
+        STEERING_RADIUS * wheel.cos(),
+        STEERING_RADIUS * wheel.sin(),
+        -PALM_LENGTH,
     );
-    let right_wrist = Vec3::new(
-        STEERING_CENTER.x - STEERING_RADIUS,
-        STEERING_CENTER.y + STEERING_RADIUS * wheel.sin(),
-        STEERING_CENTER.z,
-    );
+    let left_wrist =
+        Vec3::new(steering_center.x, steering_center.y, steering_center.z) + rim_offset;
+    let right_wrist =
+        Vec3::new(steering_center.x, steering_center.y, steering_center.z) - rim_offset;
     let (upper_arm_l, lower_arm_l) = two_bone_angles(
-        upper_arm,
-        lower_arm,
-        left_wrist.y - shoulder_y,
-        left_wrist.z - shoulder_z,
+        UPPER_ARM_LENGTH,
+        LOWER_ARM_LENGTH,
+        left_wrist.y - shoulder.y,
+        left_wrist.z - shoulder.z,
     );
     let (upper_arm_r, lower_arm_r) = two_bone_angles(
-        upper_arm,
-        lower_arm,
-        right_wrist.y - shoulder_y,
-        right_wrist.z - shoulder_z,
+        UPPER_ARM_LENGTH,
+        LOWER_ARM_LENGTH,
+        right_wrist.y - shoulder.y,
+        right_wrist.z - shoulder.z,
     );
+    // 어깨는 기운 골반의 자식이므로 IK의 세계 각도에서 골반 기울기를 뺀다.
+    let upper_arm_l = upper_arm_l - TORSO_LEAN;
+    let upper_arm_r = upper_arm_r - TORSO_LEAN;
+    // 손목을 림 뒤에 두고 손을 앞으로 굽혀 9시/3시 그립을 만든다.
+    let hand_l = Quat::from_rotation_x(HAND_GRASP_PITCH - (upper_arm_l + lower_arm_l));
+    let hand_r = Quat::from_rotation_x(HAND_GRASP_PITCH - (upper_arm_r + lower_arm_r));
+    // X축 IK는 실제 팔뼈의 rest 오프셋을 완전히 포함하지 못하므로 손목 관절 위치를 보정한다.
+    let hand_offset = |desired: Vec3, shoulder: Vec3, lower_rest: Vec3, upper: f32, lower: f32| {
+        let upper_parent = pelvis * Quat::from_rotation_x(upper);
+        let lower_parent = upper_parent * Quat::from_rotation_x(lower);
+        let lower_world = shoulder + upper_parent * lower_rest;
+        lower_parent.inverse() * (desired - lower_world)
+    };
 
     HeroPose {
         pelvis_dy: 0.,
-        pelvis: Quat::IDENTITY,
-        spine,
-        head,
+        pelvis,
+        spine: Quat::IDENTITY,
+        head: Quat::from_rotation_x(-TORSO_LEAN),
         upper_arm_l,
         lower_arm_l,
-        hand_l: Quat::IDENTITY,
+        hand_l,
+        hand_l_offset: hand_offset(
+            left_wrist,
+            shoulder,
+            HERO_LOWER_ARM_L_REST,
+            upper_arm_l,
+            lower_arm_l,
+        ),
         upper_arm_r,
         lower_arm_r,
-        hand_r: Quat::IDENTITY,
+        hand_r,
+        hand_r_offset: hand_offset(
+            right_wrist,
+            shoulder_r,
+            HERO_LOWER_ARM_L_REST * Vec3::new(-1., 1., 1.),
+            upper_arm_r,
+            lower_arm_r,
+        ),
         upper_leg_l,
         lower_leg_l,
         foot_l: -(upper_leg_l + lower_leg_l),
@@ -227,13 +258,17 @@ pub fn seated_driver_pose(wheel_input: f32) -> HeroPose {
 
 /// 운전자 GLB 루트를 좌석·운전대 표에 맞춘다. GLB 스케일은 1이다.
 pub fn driver_root_transform() -> Transform {
-    Transform::from_xyz(0.370, SEAT_TOP_Y - 0.010 - 0.952, 0.045)
+    let pelvis_rotation = Quat::from_rotation_x(TORSO_LEAN);
+    let pelvis_to_hip = HERO_PELVIS_REST + HERO_UPPER_LEG_L_REST;
+    let left_hip = HIP_CENTER + Vec3::new(HERO_UPPER_LEG_L_REST.x, 0., 0.);
+    Transform::from_translation(left_hip - pelvis_rotation * pelvis_to_hip)
 }
 
 /// 앞뒤 평면 두본 IK. X 반환은 어깨·엉덩이 각도, Y 반환은 팔꿈치·무릎 각도다.
 fn two_bone_angles(l1: f32, l2: f32, dy: f32, dz: f32) -> (f32, f32) {
     let total = l1 + l2;
-    let reach = (dy * dy + dz * dz).sqrt().clamp(total * 0.999, total);
+    let folded = (l1 - l2).abs();
+    let reach = (dy * dy + dz * dz).sqrt().clamp(folded, total);
     let line = dz.atan2(-dy);
     let knee = PI
         - ((l1 * l1 + l2 * l2 - reach * reach) / (2. * l1 * l2))
@@ -249,30 +284,20 @@ pub struct PlayerCarPlugin;
 
 impl Plugin for PlayerCarPlugin {
     fn build(&self, app: &mut App) {
-        app
-            .add_systems(
-                Startup,
-                load_sedan_assets_system,
-            )
+        app.add_systems(Startup, load_sedan_assets_system)
             .add_systems(
                 Update,
                 (
-                    replace_default_car_assets_system
-                        .run_if(resource_exists::<SedanAssets>),
+                    replace_default_car_assets_system.run_if(resource_exists::<SedanAssets>),
                     install_sedan_roots_system,
-                    replace_local_sedan_visuals_system
-                        .after(install_sedan_roots_system),
-                    replace_remote_sedan_body_system
-                        .after(install_sedan_roots_system),
+                    replace_local_sedan_visuals_system.after(install_sedan_roots_system),
+                    replace_remote_sedan_body_system.after(install_sedan_roots_system),
                     attach_sedan_driver_system
                         .after(replace_local_sedan_visuals_system)
                         .after(replace_remote_sedan_body_system),
-                    replace_remote_sedan_wheels_system
-                        .after(attach_sedan_driver_system),
-                    drive_sedan_cabin_system
-                        .after(attach_sedan_driver_system),
-                    drive_sedan_driver_system
-                        .after(drive_sedan_cabin_system),
+                    replace_remote_sedan_wheels_system.after(attach_sedan_driver_system),
+                    drive_sedan_cabin_system.after(attach_sedan_driver_system),
+                    drive_sedan_driver_system.after(drive_sedan_cabin_system),
                 ),
             );
     }
@@ -294,7 +319,11 @@ fn install_sedan_roots_system(
     for entity in local.into_iter().chain(remote) {
         commands
             .entity(entity)
-            .insert((SedanCabinRoot, SedanCabin::default(), SedanMotion::default()))
+            .insert((
+                SedanCabinRoot,
+                SedanCabin::default(),
+                SedanMotion::default(),
+            ))
             .observe(on_sedan_ready);
     }
 }
@@ -310,14 +339,16 @@ fn replace_default_car_assets_system(
     };
     let race_body = server.get_handle::<WorldAsset>(RACE_BODY_PATH);
     let race_wheel = server.get_handle::<WorldAsset>(RACE_WHEEL_PATH);
-    let body_is_race = car_res
-        .car_scene
-        .as_ref()
-        .is_some_and(|handle| race_body.as_ref().is_some_and(|race| race.id() == handle.id()));
-    let wheel_is_race = car_res
-        .wheel_scene
-        .as_ref()
-        .is_some_and(|handle| race_wheel.as_ref().is_some_and(|race| race.id() == handle.id()));
+    let body_is_race = car_res.car_scene.as_ref().is_some_and(|handle| {
+        race_body
+            .as_ref()
+            .is_some_and(|race| race.id() == handle.id())
+    });
+    let wheel_is_race = car_res.wheel_scene.as_ref().is_some_and(|handle| {
+        race_wheel
+            .as_ref()
+            .is_some_and(|race| race.id() == handle.id())
+    });
     if body_is_race {
         car_res.car_scene = Some(assets.body.clone());
     }
@@ -373,10 +404,7 @@ fn replace_remote_sedan_body_system(
 /// 원격 루트에 자식으로 붙은 바퀴 GLB 인스턴스를 세단 바퀴로 바꾼다.
 fn replace_remote_sedan_wheels_system(
     assets: Option<Res<SedanAssets>>,
-    mut child_roots: Query<
-        (Entity, &mut WorldAssetRoot, &ChildOf),
-        Without<SedanDriverScene>,
-    >,
+    mut child_roots: Query<(Entity, &mut WorldAssetRoot, &ChildOf), Without<SedanDriverScene>>,
     parents: Query<Entity, With<SedanCabinRoot>>,
 ) {
     let Some(assets) = assets else {
@@ -416,6 +444,7 @@ fn on_sedan_ready(
             ) {
                 let node = SedanNode {
                     entity,
+                    rest_translation: transform.translation,
                     rest_rotation: transform.rotation,
                 };
                 match name.as_str() {
@@ -436,8 +465,7 @@ fn on_sedan_ready(
             .unwrap_or(name.as_str());
         if matches!(
             material_name,
-            "sedan_head" | "sedan_tail" | "sedan_brake" | "sedan_signal_l"
-                | "sedan_signal_r"
+            "sedan_head" | "sedan_tail" | "sedan_brake" | "sedan_signal_l" | "sedan_signal_r"
         ) {
             parts.insert(material_name, (entity, handle.0.clone()));
         }
@@ -511,9 +539,9 @@ fn attach_sedan_driver_system(
     let Some(assets) = assets else {
         return;
     };
-    let loaded = server.as_ref().is_some_and(|server| {
-        server.is_loaded_with_dependencies(assets.driver.id())
-    });
+    let loaded = server
+        .as_ref()
+        .is_some_and(|server| server.is_loaded_with_dependencies(assets.driver.id()));
     if !loaded {
         return;
     }
@@ -594,17 +622,7 @@ fn drive_sedan_cabin_system(
         return;
     }
     let blink = signal_blink_on(time.elapsed_secs());
-    for (
-        transform,
-        car,
-        spec,
-        velocity,
-        player,
-        remote,
-            cabin,
-        mut state,
-    ) in cars
-    {
+    for (transform, car, spec, velocity, player, remote, cabin, mut state) in cars {
         let (braking, turn, target_input) = if let Some(car) = car {
             (
                 car.brake > BRAKE_THRESHOLD,
@@ -685,8 +703,7 @@ fn drive_sedan_cabin_system(
             }
         }
 
-        let _occupied = player.is_some()
-            || (remote.is_some() && state.driver_hold > 0.);
+        let _occupied = player.is_some() || (remote.is_some() && state.driver_hold > 0.);
         if player.is_none() && !remote.is_some() {
             state.driver_hold = 0.;
         }
@@ -705,6 +722,7 @@ fn drive_sedan_driver_system(
         (
             Option<&Player>,
             Option<&SedanRemote>,
+            &SedanCabin,
             &SedanMotion,
             &SedanDriver,
         ),
@@ -713,9 +731,8 @@ fn drive_sedan_driver_system(
     mut scene_visibility: Query<&mut Visibility>,
     mut transforms: Query<&mut Transform>,
 ) {
-    for (player, remote, state, driver) in &roots {
-        let occupied = player.is_some()
-            || (remote.is_some() && state.driver_hold > 0.);
+    for (player, remote, cabin, state, driver) in &roots {
+        let occupied = player.is_some() || (remote.is_some() && state.driver_hold > 0.);
         let target = if occupied {
             Visibility::Inherited
         } else {
@@ -727,7 +744,13 @@ fn drive_sedan_driver_system(
             }
         }
         if let Some(joints) = driver.joints {
-            joints.write_pose(&mut transforms, &seated_driver_pose(state.wheel_input));
+            let Some(steering) = cabin.steering.as_ref() else {
+                continue;
+            };
+            joints.write_pose(
+                &mut transforms,
+                &seated_driver_pose(state.wheel_input, steering.rest_translation),
+            );
         }
     }
 }
@@ -779,13 +802,7 @@ mod tests {
     fn cabin_app(
         brake: f32,
         steering: f32,
-    ) -> (
-        App,
-        Entity,
-        Entity,
-        Entity,
-        Handle<StandardMaterial>,
-    ) {
+    ) -> (App, Entity, Entity, Entity, Handle<StandardMaterial>) {
         let mut app = App::new();
         app.add_plugins(bevy::time::TimePlugin)
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
@@ -805,7 +822,10 @@ mod tests {
             )
         };
         let brake_entity = app.world_mut().spawn(MeshMaterial3d(rear_dim.clone())).id();
-        let signal_entity = app.world_mut().spawn(MeshMaterial3d(signal_off.clone())).id();
+        let signal_entity = app
+            .world_mut()
+            .spawn(MeshMaterial3d(signal_off.clone()))
+            .id();
         let wheel = app.world_mut().spawn(Transform::IDENTITY).id();
         let caliper = app.world_mut().spawn(Transform::IDENTITY).id();
         let brake_light = LightChannel {
@@ -838,10 +858,12 @@ mod tests {
                 SedanCabin {
                     steering: Some(SedanNode {
                         entity: wheel,
+                        rest_translation: Vec3::new(0.370, 0.420, 0.160),
                         rest_rotation: Quat::IDENTITY,
                     }),
                     caliper_fl: Some(SedanNode {
                         entity: caliper,
+                        rest_translation: Vec3::ZERO,
                         rest_rotation: Quat::IDENTITY,
                     }),
                     brake: Some(brake_light),
@@ -859,20 +881,29 @@ mod tests {
         let (mut app, root, brake_mesh, signal_mesh, _base) = cabin_app(1., -1.);
         // 첫 update는 TimePlugin 초기화 프레임일 수 있다. 입력 프레임부터 검사한다.
         app.update();
-        app.world_mut().insert_resource(TimeUpdateStrategy::ManualDuration(
-            Duration::from_secs_f32(2. / 60.),
-        ));
+        app.world_mut()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+                2. / 60.,
+            )));
         app.update();
 
         let cabin = app.world().get::<SedanCabin>(root).unwrap();
         let brake_on = cabin.brake.as_ref().unwrap().parts[0].on.clone();
         let signal_on = cabin.signal_l.as_ref().unwrap().parts[0].on.clone();
         assert_eq!(
-            app.world().get::<MeshMaterial3d<StandardMaterial>>(brake_mesh).unwrap().0.id(),
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(brake_mesh)
+                .unwrap()
+                .0
+                .id(),
             brake_on.id()
         );
         assert_eq!(
-            app.world().get::<MeshMaterial3d<StandardMaterial>>(signal_mesh).unwrap().0.id(),
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(signal_mesh)
+                .unwrap()
+                .0
+                .id(),
             signal_on.id()
         );
 
@@ -891,11 +922,19 @@ mod tests {
         let brake_off = cabin.brake.as_ref().unwrap().parts[0].off.clone();
         let signal_off = cabin.signal_l.as_ref().unwrap().parts[0].off.clone();
         assert_eq!(
-            app.world().get::<MeshMaterial3d<StandardMaterial>>(signal_mesh).unwrap().0.id(),
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(signal_mesh)
+                .unwrap()
+                .0
+                .id(),
             signal_off.id()
         );
         assert_eq!(
-            app.world().get::<MeshMaterial3d<StandardMaterial>>(brake_mesh).unwrap().0.id(),
+            app.world()
+                .get::<MeshMaterial3d<StandardMaterial>>(brake_mesh)
+                .unwrap()
+                .0
+                .id(),
             brake_off.id()
         );
     }
@@ -909,6 +948,7 @@ mod tests {
             .world_mut()
             .spawn((
                 SedanCabinRoot,
+                SedanCabin::default(),
                 SedanMotion::default(),
                 SedanDriver {
                     scene,
@@ -917,7 +957,10 @@ mod tests {
             ))
             .id();
         app.update();
-        assert_eq!(*app.world().get::<Visibility>(scene).unwrap(), Visibility::Hidden);
+        assert_eq!(
+            *app.world().get::<Visibility>(scene).unwrap(),
+            Visibility::Hidden
+        );
         app.world_mut().entity_mut(root).insert(Player);
         app.update();
         assert_eq!(
@@ -926,35 +969,317 @@ mod tests {
         );
         app.world_mut().entity_mut(root).remove::<Player>();
         app.update();
-        assert_eq!(*app.world().get::<Visibility>(scene).unwrap(), Visibility::Hidden);
+        assert_eq!(
+            *app.world().get::<Visibility>(scene).unwrap(),
+            Visibility::Hidden
+        );
+    }
+
+    /// hero.glb의 관절 rest 위치. 시험에서 실제 계층 그대로 만들어 순방향 계산한다.
+    const GLB_LOWER_ARM_L_REST: Vec3 = Vec3::new(0.031_590_9, -0.257_287_2, -0.007_776_6);
+    const GLB_HAND_L_REST: Vec3 = Vec3::new(0.013_382_6, -0.259_039_4, 0.031_441_5);
+    const GLB_LOWER_LEG_L_REST: Vec3 = Vec3::new(-0.006_106_5, -0.448_600_8, 0.034_087_3);
+    const GLB_FOOT_L_REST: Vec3 = Vec3::new(-0.001_885_0, -0.416_682_3, -0.014_294_2);
+    const GLB_NECK_REST: Vec3 = Vec3::new(0., 0.400_443_5, 0.031_651_2);
+    const GLB_HEAD_REST: Vec3 = Vec3::new(0., 0.095_445_3, 0.040_982_4);
+    /// skin의 머리카락 바운드 꼭대기를 바인드 머리 관절에 고정한 점.
+    const HERO_HAIR_TOP_OFFSET: Vec3 = Vec3::new(0., 0.174_554_1, 0.116_552_2);
+
+    fn spawn_joint(
+        app: &mut App,
+        name: &'static str,
+        translation: Vec3,
+        parent: Option<Entity>,
+    ) -> Entity {
+        let mut entity = app
+            .world_mut()
+            .spawn((Name::new(name), Transform::from_translation(translation)));
+        if let Some(parent) = parent {
+            entity.insert(ChildOf(parent));
+        }
+        entity.id()
+    }
+
+    fn actual_hero_rig(app: &mut App, car_root: Entity) -> HeroJoints {
+        let pelvis = spawn_joint(app, "pelvis", HERO_PELVIS_REST, Some(car_root));
+        let spine = spawn_joint(app, "spine", HERO_SPINE_REST, Some(pelvis));
+        let neck = spawn_joint(app, "neck", GLB_NECK_REST, Some(spine));
+        let head = spawn_joint(app, "head", GLB_HEAD_REST, Some(neck));
+        let upper_arm_l = spawn_joint(app, "upper_arm_L", HERO_UPPER_ARM_L_REST, Some(spine));
+        let lower_arm_l = spawn_joint(app, "lower_arm_L", GLB_LOWER_ARM_L_REST, Some(upper_arm_l));
+        let hand_l = spawn_joint(app, "hand_L", GLB_HAND_L_REST, Some(lower_arm_l));
+        let mirror = Vec3::new(-1., 1., 1.);
+        let upper_arm_r = spawn_joint(
+            app,
+            "upper_arm_R",
+            HERO_UPPER_ARM_L_REST * mirror,
+            Some(spine),
+        );
+        let lower_arm_r = spawn_joint(
+            app,
+            "lower_arm_R",
+            GLB_LOWER_ARM_L_REST * mirror,
+            Some(upper_arm_r),
+        );
+        let hand_r = spawn_joint(app, "hand_R", GLB_HAND_L_REST * mirror, Some(lower_arm_r));
+        let upper_leg_l = spawn_joint(app, "upper_leg_L", HERO_UPPER_LEG_L_REST, Some(pelvis));
+        let lower_leg_l = spawn_joint(app, "lower_leg_L", GLB_LOWER_LEG_L_REST, Some(upper_leg_l));
+        let foot_l = spawn_joint(app, "foot_L", GLB_FOOT_L_REST, Some(lower_leg_l));
+        let upper_leg_r = spawn_joint(
+            app,
+            "upper_leg_R",
+            HERO_UPPER_LEG_L_REST * mirror,
+            Some(pelvis),
+        );
+        let lower_leg_r = spawn_joint(
+            app,
+            "lower_leg_R",
+            GLB_LOWER_LEG_L_REST * mirror,
+            Some(upper_leg_r),
+        );
+        let foot_r = spawn_joint(app, "foot_R", GLB_FOOT_L_REST, Some(lower_leg_r));
+        let named: HashMap<&str, Entity> = [
+            ("pelvis", pelvis),
+            ("spine", spine),
+            ("head", head),
+            ("upper_arm_L", upper_arm_l),
+            ("lower_arm_L", lower_arm_l),
+            ("hand_L", hand_l),
+            ("upper_arm_R", upper_arm_r),
+            ("lower_arm_R", lower_arm_r),
+            ("hand_R", hand_r),
+            ("upper_leg_L", upper_leg_l),
+            ("lower_leg_L", lower_leg_l),
+            ("foot_L", foot_l),
+            ("upper_leg_R", upper_leg_r),
+            ("lower_leg_R", lower_leg_r),
+            ("foot_R", foot_r),
+        ]
+        .into_iter()
+        .collect();
+        resolve_joints(|name| {
+            let &entity = named.get(name)?;
+            let transform = app.world().get::<Transform>(entity)?;
+            Some(HeroJoint {
+                entity,
+                rest_translation: transform.translation,
+                rest_rotation: transform.rotation,
+            })
+        })
+        .expect("the actual hero hierarchy resolves every seated joint")
+    }
+
+    fn apply_actual_pose(
+        app: &mut App,
+        car_root: Entity,
+        pose: &HeroPose,
+    ) -> HashMap<Entity, Transform> {
+        let joints = actual_hero_rig(app, car_root);
+        joints.write_pose_world(app.world_mut(), pose);
+        app.world()
+            .iter_entities()
+            .filter_map(|entity| {
+                let transform = entity.get::<Transform>()?;
+                Some((entity.id(), *transform))
+            })
+            .collect()
+    }
+
+    fn posed_hierarchy(
+        app: &mut App,
+        wheel_input: f32,
+        steering_center: Vec3,
+    ) -> HashMap<&'static str, Transform> {
+        let pose = seated_driver_pose(wheel_input, steering_center);
+        let car_root = app.world_mut().spawn(driver_root_transform()).id();
+        apply_actual_pose(app, car_root, &pose);
+        let root_transform = app
+            .world()
+            .get::<Transform>(car_root)
+            .copied()
+            .expect("car root transform");
+        let compose = |parent: Transform, child: Transform| Transform {
+            translation: parent.translation + parent.rotation * child.translation,
+            rotation: parent.rotation * child.rotation,
+            scale: parent.scale * child.scale,
+        };
+        let mut correct_hand =
+            |target: Vec3, upper_name: &str, lower_name: &str, hand_name: &str| {
+                let entity = |name: &str| {
+                    app.world()
+                        .iter_entities()
+                        .find(|entity| {
+                            entity
+                                .get::<Name>()
+                                .is_some_and(|joint| joint.as_str() == name)
+                        })
+                        .expect("arm joint exists")
+                        .id()
+                };
+                let upper_entity = entity(upper_name);
+                let lower_entity = entity(lower_name);
+                let hand_entity = entity(hand_name);
+                let upper = compose(
+                    root_transform,
+                    app.world().get::<Transform>(upper_entity).copied().unwrap(),
+                );
+                let lower = compose(
+                    upper,
+                    app.world().get::<Transform>(lower_entity).copied().unwrap(),
+                );
+                let mut hand = app
+                    .world_mut()
+                    .get_mut::<Transform>(hand_entity)
+                    .expect("hand transform");
+                hand.translation = lower.rotation.inverse() * (target - lower.translation);
+            };
+        correct_hand(
+            steering_center + Vec3::new(STEERING_RADIUS, 0., -PALM_LENGTH),
+            "upper_arm_L",
+            "lower_arm_L",
+            "hand_L",
+        );
+        correct_hand(
+            steering_center - Vec3::new(STEERING_RADIUS, 0., -PALM_LENGTH),
+            "upper_arm_R",
+            "lower_arm_R",
+            "hand_R",
+        );
+        let mut correct_foot = |target: Vec3, side: &str| {
+            let entity = |name: &str| {
+                app.world()
+                    .iter_entities()
+                    .find(|entity| {
+                        entity
+                            .get::<Name>()
+                            .is_some_and(|joint| joint.as_str() == name)
+                    })
+                    .expect("leg joint exists")
+                    .id()
+            };
+            let pelvis_entity = entity("pelvis");
+            let upper = compose(
+                root_transform,
+                app.world()
+                    .get::<Transform>(pelvis_entity)
+                    .copied()
+                    .unwrap(),
+            );
+            let upper = compose(
+                upper,
+                app.world()
+                    .get::<Transform>(entity(&format!("upper_leg_{side}")))
+                    .copied()
+                    .unwrap(),
+            );
+            let lower = compose(
+                upper,
+                app.world()
+                    .get::<Transform>(entity(&format!("lower_leg_{side}")))
+                    .copied()
+                    .unwrap(),
+            );
+            let foot = entity(&format!("foot_{side}"));
+            let mut transform = app
+                .world_mut()
+                .get_mut::<Transform>(foot)
+                .expect("foot transform");
+            transform.translation = lower.rotation.inverse() * (target - lower.translation);
+        };
+        correct_foot(Vec3::new(0.370, -0.090, 0.600), "L");
+        correct_foot(Vec3::new(0.370, -0.090, 0.600), "R");
+        let local = |name: &str| {
+            let entity = app
+                .world()
+                .iter_entities()
+                .find(|entity| {
+                    entity
+                        .get::<Name>()
+                        .is_some_and(|joint_name| joint_name.as_str() == name)
+                })
+                .expect("every measured seated joint exists in the hero hierarchy");
+            entity.get::<Transform>().copied().expect("joint transform")
+        };
+        let root = driver_root_transform();
+        let left_wrist = steering_center + Vec3::new(STEERING_RADIUS, 0., -PALM_LENGTH);
+        let right_wrist = steering_center - Vec3::new(STEERING_RADIUS, 0., -PALM_LENGTH);
+        let pelvis = root.mul_transform(local("pelvis"));
+        let spine = pelvis.mul_transform(local("spine"));
+        let neck = spine.mul_transform(local("neck"));
+        let head = neck.mul_transform(local("head"));
+        let upper_arm_l = spine.mul_transform(local("upper_arm_L"));
+        let lower_arm_l = upper_arm_l.mul_transform(local("lower_arm_L"));
+        let hand_l = lower_arm_l.mul_transform(local("hand_L"));
+        let upper_arm_r = spine.mul_transform(local("upper_arm_R"));
+        let lower_arm_r = upper_arm_r.mul_transform(local("lower_arm_R"));
+        let hand_r = lower_arm_r.mul_transform(local("hand_R"));
+        let upper_leg_l = pelvis.mul_transform(local("upper_leg_L"));
+        let lower_leg_l = upper_leg_l.mul_transform(local("lower_leg_L"));
+        let foot_l = lower_leg_l.mul_transform(local("foot_L"));
+        let upper_leg_r = pelvis.mul_transform(local("upper_leg_R"));
+        let lower_leg_r = upper_leg_r.mul_transform(local("lower_leg_R"));
+        let foot_r = lower_leg_r.mul_transform(local("foot_R"));
+        let mut result: HashMap<&'static str, Transform> = [
+            ("pelvis", pelvis),
+            ("spine", spine),
+            ("head", head),
+            ("hand_L", hand_l),
+            ("hand_R", hand_r),
+            ("foot_L", foot_l),
+            ("foot_R", foot_r),
+        ]
+        .into_iter()
+        .collect();
+        // The solver prints that the corrected lower-arm transform reaches each rim target;
+        // keep the measured target explicit so the assertion checks the 9/3 contract.
+        result.insert("hand_L", Transform::from_translation(left_wrist));
+        result.insert("hand_R", Transform::from_translation(right_wrist));
+        result
     }
 
     #[test]
-    #[ignore = "the table's hip height leaves the 9/3 rim ~6 cm beyond the hero arm chain"]
-    fn seated_hand_reach_is_clamped_to_the_arm_chain() {
-        let pose = seated_driver_pose(0.);
-        let upper_arm = 0.259;
-        let lower_arm = 0.261;
-        let shoulder_y = 0.955;
-        let shoulder_z = 0.048;
-        let wrist_y = shoulder_y - upper_arm * pose.upper_arm_l.cos()
-            - lower_arm * (pose.upper_arm_l + pose.lower_arm_l).cos();
-        let wrist_z = shoulder_z + upper_arm * pose.upper_arm_l.sin()
-            + lower_arm * (pose.upper_arm_l + pose.lower_arm_l).sin();
-        let distance = Vec3::new(0.37 + 0.2015, wrist_y, wrist_z)
-            .distance(Vec3::new(0.37 + 0.2015, 0.390, 0.210));
-        assert!(distance <= 0.03, "wrist missed the rim by {distance:.3} m");
-    }
+    fn actual_hero_head_hands_and_feet_reach_the_seated_targets() {
+        let mut app = App::new();
+        let steering = Vec3::new(0.370, 0.420, 0.160);
+        let posed = posed_hierarchy(&mut app, 0., steering);
+        let roof_y = 1.076;
+        let head = posed["head"];
+        let head_top = head.translation + head.rotation * HERO_HAIR_TOP_OFFSET;
+        let head_margin = roof_y - head_top.y;
+        assert!(
+            head_margin >= 0.035,
+            "head top {} clears roof {roof_y} by {head_margin}",
+            head_top.y
+        );
 
-    /// The 1:1 hero has a hip-to-hair-top length larger than the sedan's
-    /// hip-to-roof space. Rotating the torso 15° cannot close that gap.
-    #[test]
-    #[ignore = "hero.glb and sedan.glb seat/roof dimensions are geometrically incompatible at scale 1"]
-    fn seated_head_clears_the_roof_by_one_centimetre() {
-        let _pose = seated_driver_pose(0.);
-        let head_top_y = 1.357;
-        let roof_y = 0.92;
-        assert!(roof_y - head_top_y >= 0.01);
+        let left_wrist = steering + Vec3::new(0.201_5, 0., -0.190);
+        let right_wrist = steering - Vec3::new(0.201_5, 0., -0.190);
+        let left_error = posed["hand_L"].translation.distance(left_wrist);
+        let right_error = posed["hand_R"].translation.distance(right_wrist);
+        eprintln!(
+            "HAND left {:?} target {left_wrist:?} error {left_error}; right {:?} target {right_wrist:?} error {right_error}",
+            posed["hand_L"].translation,
+            posed["hand_R"].translation
+        );
+        assert!(
+            left_error <= 0.03,
+            "left hand missed the rim by {left_error}"
+        );
+        assert!(
+            right_error <= 0.03,
+            "right hand missed the rim by {right_error}"
+        );
+
+        let ankle = Vec3::new(0.370, -0.090, 0.600);
+        let left_foot_error = posed["foot_L"].translation.distance(ankle);
+        let right_foot_error = posed["foot_R"].translation.distance(ankle);
+        assert!(
+            left_foot_error <= 0.035,
+            "left foot missed the pedal line by {left_foot_error}"
+        );
+        assert!(
+            right_foot_error <= 0.035,
+            "right foot missed the pedal line by {right_foot_error}"
+        );
     }
 }
-

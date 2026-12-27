@@ -404,9 +404,12 @@ pub struct HeroPose {
     pub upper_arm_l: f32,
     pub lower_arm_l: f32,
     pub hand_l: Quat,
+    /// 앉은 자세가 손목 관절 위치를 보정할 때만 쓴다.
+    pub hand_l_offset: Vec3,
     pub upper_arm_r: f32,
     pub lower_arm_r: f32,
     pub hand_r: Quat,
+    pub hand_r_offset: Vec3,
     pub upper_leg_l: f32,
     pub lower_leg_l: f32,
     pub foot_l: f32,
@@ -460,9 +463,11 @@ pub fn hero_pose(gait: &HeroGait, d: &HeroDims, time: f32) -> HeroPose {
         upper_arm_l: mix(arm_l, AIR_ARM),
         lower_arm_l: mix(elbow, AIR_ELBOW),
         hand_l: Quat::IDENTITY,
+        hand_l_offset: Vec3::ZERO,
         upper_arm_r: mix(arm_r, AIR_ARM),
         lower_arm_r: mix(elbow, AIR_ELBOW),
         hand_r: Quat::IDENTITY,
+        hand_r_offset: Vec3::ZERO,
         upper_leg_l: mix(left.hip, AIR_HIP),
         lower_leg_l: mix(left.knee, AIR_KNEE),
         foot_l: mix(ankle_l, air_ankle),
@@ -557,9 +562,15 @@ impl HeroJoints {
             }
         }
         let hand_rotations = [(self.hand_l, pose.hand_l), (self.hand_r, pose.hand_r)];
-        for (joint, rotation) in hand_rotations {
+        let hand_offsets = [pose.hand_l_offset, pose.hand_r_offset];
+        for ((joint, rotation), offset) in hand_rotations.into_iter().zip(hand_offsets) {
             if let Some(joint) = joint {
                 write_joint(transforms, &joint, rotation, 0.);
+                if offset != Vec3::ZERO {
+                    if let Ok(mut transform) = transforms.get_mut(joint.entity) {
+                        transform.translation = joint.rest_translation + offset;
+                    }
+                }
             }
         }
         let angles = [
@@ -577,6 +588,47 @@ impl HeroJoints {
         for (joint, angle) in angles {
             if let Some(joint) = joint {
                 write_joint(transforms, &joint, Quat::from_rotation_x(angle), 0.);
+            }
+        }
+    }
+
+    /// `World`만 있는 시험·도구에서도 같은 자세를 쓸 수 있게 한다.
+    pub fn write_pose_world(&self, world: &mut World, pose: &HeroPose) {
+        let mut write = |joint: &HeroJoint, rotation: Quat, lift: f32, offset: Vec3| {
+            if let Some(mut transform) = world.get_mut::<Transform>(joint.entity) {
+                transform.translation = joint.rest_translation + Vec3::Y * lift + offset;
+                transform.rotation = joint.rest_rotation * rotation;
+            }
+        };
+        write(&self.pelvis, pose.pelvis, pose.pelvis_dy, Vec3::ZERO);
+        for (joint, rotation) in [(self.spine, pose.spine), (self.head, pose.head)] {
+            if let Some(joint) = joint {
+                write(&joint, rotation, 0., Vec3::ZERO);
+            }
+        }
+        for (joint, angle) in [
+            (self.upper_arm_l, pose.upper_arm_l),
+            (self.lower_arm_l, pose.lower_arm_l),
+            (self.upper_arm_r, pose.upper_arm_r),
+            (self.lower_arm_r, pose.lower_arm_r),
+            (Some(self.upper_leg_l), pose.upper_leg_l),
+            (Some(self.lower_leg_l), pose.lower_leg_l),
+            (self.foot_l, pose.foot_l),
+            (Some(self.upper_leg_r), pose.upper_leg_r),
+            (Some(self.lower_leg_r), pose.lower_leg_r),
+            (self.foot_r, pose.foot_r),
+        ] {
+            if let Some(joint) = joint {
+                write(&joint, Quat::from_rotation_x(angle), 0., Vec3::ZERO);
+            }
+        }
+        let hand_offsets = [pose.hand_l_offset, pose.hand_r_offset];
+        for ((joint, rotation), offset) in [(self.hand_l, pose.hand_l), (self.hand_r, pose.hand_r)]
+            .into_iter()
+            .zip(hand_offsets)
+        {
+            if let Some(joint) = joint {
+                write(&joint, rotation, 0., offset);
             }
         }
     }
@@ -1468,7 +1520,10 @@ mod tests {
         let material = world.resource::<Assets<StandardMaterial>>();
         let material = material.get(hair.id()).unwrap();
         assert_eq!(material.alpha_mode, HERO_MATERIAL_TUNING.hair_alpha);
-        assert_eq!(material.perceptual_roughness, HERO_MATERIAL_TUNING.hair_roughness);
+        assert_eq!(
+            material.perceptual_roughness,
+            HERO_MATERIAL_TUNING.hair_roughness
+        );
         assert!(world.get_mut::<HeroPrewarmScene>(root).unwrap().prepared);
         // 준비한 뒤에도 아직 지우지 않았고, 새로 만들지도 않는다.
         let prewarms = world
@@ -1545,7 +1600,13 @@ mod tests {
 
         // Update의 attach_hero_models가 먼저 지나가고, 그때는 발 캐릭터가 없다.
         app.world_mut().run_schedule(Update);
-        assert_eq!(app.world_mut().query::<&HeroRig>().iter(app.world()).count(), 0);
+        assert_eq!(
+            app.world_mut()
+                .query::<&HeroRig>()
+                .iter(app.world())
+                .count(),
+            0
+        );
 
         // attach가 지나간 뒤에 캐릭터가 만들어진다. 다른 Update 시스템이 만든 원격 캐릭터와 같다.
         let character = app
@@ -1569,7 +1630,9 @@ mod tests {
         // 같은 프레임의 PostUpdate에서 가시성 전파 전에 붙어 도형이 숨는다.
         app.world_mut().run_schedule(PostUpdate);
         let world = app.world_mut();
-        let rig = *world.get::<HeroRig>(character).expect("rig attached in PostUpdate");
+        let rig = *world
+            .get::<HeroRig>(character)
+            .expect("rig attached in PostUpdate");
         assert!(!rig.is_ready());
         let shape = rig.shape_root;
         assert_eq!(world.get::<Visibility>(shape), Some(&Visibility::Hidden));
