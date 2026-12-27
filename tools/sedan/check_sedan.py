@@ -21,6 +21,7 @@ from glb_reader import Glb  # noqa: E402
 BODY = ROOT / "assets" / "sedan.glb"
 WHEEL = ROOT / "assets" / "sedan_wheel.glb"
 LIGHTING = {"sedan_head", "sedan_tail", "sedan_brake", "sedan_signal_l", "sedan_signal_r"}
+ORIGINAL = Path("C:/Users/cmy/bevy_garage/target/sedan/dl/executive-sedan.glb")
 
 
 def primitive_problems(glb: Glb, label: str) -> list[str]:
@@ -284,6 +285,115 @@ def plate_separation_problems(glb: Glb) -> list[str]:
     return []
 
 
+def face_normal_deviation(glb: Glb, material_name: str) -> tuple[float, float] | None:
+    """도장 정점 노멀이 연결된 면노멀 평균과 얼마나 어긋나는지 잰다."""
+    material_index = next(
+        (i for i, material in enumerate(glb.gltf["materials"]) if material.get("name") == material_name),
+        None,
+    )
+    if material_index is None:
+        return None
+    angles = []
+    for mesh in glb.gltf["meshes"]:
+        for prim in mesh["primitives"]:
+            if prim.get("material") != material_index:
+                continue
+            positions = glb.accessor(prim["attributes"]["POSITION"]).astype(np.float64)
+            normals = glb.accessor(prim["attributes"]["NORMAL"]).astype(np.float64)
+            triangles = glb.accessor(prim["indices"]).reshape(-1, 3)
+            face_vectors = np.cross(
+                positions[triangles[:, 1]] - positions[triangles[:, 0]],
+                positions[triangles[:, 2]] - positions[triangles[:, 0]],
+            )
+            face_normals = face_vectors / np.maximum(np.linalg.norm(face_vectors, axis=1, keepdims=True), 1.0e-15)
+            accumulated = np.zeros_like(positions)
+            for corner in range(3):
+                np.add.at(accumulated, triangles[:, corner], face_normals)
+            groups = {}
+            for index, position in enumerate(positions):
+                groups.setdefault(tuple(np.round(position, 6)), []).append(index)
+            for indices in groups.values():
+                indices = np.asarray(indices, dtype=np.int64)
+                face_average = accumulated[indices].sum(axis=0)
+                face_average /= max(float(np.linalg.norm(face_average)), 1.0e-12)
+                cosine = np.clip(normals[indices] @ face_average, -1.0, 1.0)
+                angles.extend(np.degrees(np.arccos(cosine)).tolist())
+    if not angles:
+        return None
+    values = np.asarray(angles)
+    return float(values.mean()), float(values.max())
+
+
+def paint_normal_smoothness_problems(glb: Glb) -> list[str]:
+    problems = []
+    if ORIGINAL.exists():
+        original = face_normal_deviation(Glb(str(ORIGINAL)), "Paint_Blue")
+        if original:
+            print(f"paint vertex-normal deviation: original mean={original[0]:.4f}deg max={original[1]:.4f}deg")
+    current = face_normal_deviation(glb, "sedan_paint")
+    if current is None:
+        return ["sedan_paint has no geometry for normal smoothness check"]
+    mean, maximum = current
+    print(f"paint vertex-normal deviation: current mean={mean:.4f}deg max={maximum:.4f}deg")
+    if original and (mean > original[0] or maximum > original[1]):
+        problems.append(
+            f"paint vertex normals are not smoother than the source: current mean={mean:.4f}/max={maximum:.4f}, source mean={original[0]:.4f}/max={original[1]:.4f}"
+        )
+    return problems
+
+
+def material_problems(glb: Glb, wheel_glb: Glb) -> list[str]:
+    problems = []
+    materials = {material.get("name"): material for material in glb.gltf["materials"]}
+
+    def specular_factor(name: str) -> float | None:
+        return materials.get(name, {}).get("extensions", {}).get("KHR_materials_specular", {}).get("specularFactor")
+
+    for name, expected in (("sedan_dark_trim", 0.20), ("sedan_grille", 0.15), ("sedan_chrome", 1.0)):
+        actual = specular_factor(name)
+        if actual is None or not math.isclose(actual, expected, abs_tol=0.001):
+            problems.append(f"{name} specularFactor is {actual}, expected {expected}")
+
+    chrome = materials.get("sedan_chrome", {}).get("pbrMetallicRoughness", {})
+    if float(chrome.get("metallicFactor", 0.0)) != 1.0 or not 0.05 <= float(chrome.get("roughnessFactor", 1.0)) <= 0.10:
+        problems.append(f"sedan_chrome must be metal 1 with roughness 0.05..0.10: {chrome}")
+    grille = materials.get("sedan_grille", {})
+    if grille.get("alphaMode") != "MASK" or "baseColorTexture" not in grille.get("pbrMetallicRoughness", {}):
+        problems.append(f"sedan_grille alpha mask or base texture is missing: {grille}")
+    else:
+        texture_index = grille["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+        image_index = glb.gltf["textures"][texture_index]["source"]
+        data, _ = glb.image_bytes(image_index)
+        with Image.open(io.BytesIO(data)) as opened:
+            alpha = np.asarray(opened.convert("RGBA"))[..., 3]
+        if float((alpha < 0.5).mean()) < 0.20:
+            problems.append(f"sedan_grille texture has too few transparent texels: {float((alpha < 0.5).mean()):.4f}")
+
+    paint = materials.get("sedan_paint", {})
+    clearcoat = paint.get("extensions", {}).get("KHR_materials_clearcoat", {})
+    if not math.isclose(float(clearcoat.get("clearcoatRoughnessFactor", -1.0)), 0.03, abs_tol=0.005):
+        problems.append(f"sedan_paint clearcoatRoughnessFactor is {clearcoat}, expected about 0.03")
+    if "COLOR_0" in next(
+        prim["attributes"]
+        for mesh in glb.gltf["meshes"]
+        for prim in mesh["primitives"]
+        if prim.get("material") == next(i for i, item in enumerate(glb.gltf["materials"]) if item.get("name") == "sedan_paint")
+    ):
+        problems.append("sedan_paint unexpectedly has COLOR_0")
+
+    head = materials.get("sedan_head", {})
+    strength = float(head.get("extensions", {}).get("KHR_materials_emissive_strength", {}).get("emissiveStrength", 0.0))
+    if strength < 2.0 or "emissiveTexture" in head or "baseColorTexture" in head.get("pbrMetallicRoughness", {}):
+        problems.append(f"sedan_head must be a continuous uniform strip without sampled dashes: strength={strength}")
+
+    wheel_materials = {material.get("name"): material for material in wheel_glb.gltf["materials"]}
+    for name in ("sedan_tyre", "sedan_tread", "sedan_sidewall"):
+        pbr = wheel_materials.get(name, {}).get("pbrMetallicRoughness", {})
+        if max(map(float, pbr.get("baseColorFactor", [1, 1, 1, 1])[:3])) > 0.07 or float(pbr.get("metallicFactor", 1.0)) > 0.01:
+            problems.append(f"{name} is too bright or metallic: {pbr.get('baseColorFactor')}, metal={pbr.get('metallicFactor')}")
+    return problems
+
+
 def main() -> int:
     problems: list[str] = []
     if not BODY.exists() or not WHEEL.exists():
@@ -410,6 +520,8 @@ def main() -> int:
         problems += normal_map_problems(glb, label)
         if label == "sedan.glb":
             problems += plate_separation_problems(glb)
+            problems += paint_normal_smoothness_problems(glb)
+            problems += material_problems(glb, wheel)
         flip_count, flip_issues = flip_problems(glb, label)
         problems += flip_issues
         print(f"flipped-face pairs in {label}: {flip_count}")
