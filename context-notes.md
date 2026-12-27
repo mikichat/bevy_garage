@@ -265,3 +265,9 @@ renet 2.0.1은 `slice_index >= num_slices`인 조각 패킷에 패닉한다(`src
 - 커밋이 있던 것은 npc-3d(ca5a0e6)·car-paint(15fa51d)이고, car-press의 미커밋 수정(build_car.py shade, car_decals.py SIDE_LAMP_SKIP)은 c31e61e로 저장해 합쳤다. car-mirrors·car-wheels는 변경이 없어 병합이 no-op였다. 유리 가장자리·유리 번쩍임·미러 밑·앞 범퍼 흠은 아직 검증·수정되지 않았다.
 - npc-3d의 `smooth_pillar_widths`만 켜면 sedan 빌드가 `_clear_proud`에서 실패했다(앞 유리 윗변 7~8광선, 최대 0.07 m). 법선이 투영 축과 거의 나란해 한 라운드에 0.0002 m씩만 줄어 60회를 넘겼다. `_clear_proud`에서 |n·축| ≤ 0.2인 정점은 축 방향으로 밀도록 보완하자 6종 모두 구워졌다.
 - 다시 구운 차 GLB 12개(2026-12-25): 근거리 세단 13,781·해치백 13,305·SUV 13,449·승합차 11,808·버스 13,405·트럭 11,469, 원거리 1056~1099개. 버스 GLB 2개는 바이트가 그대로였다.
+
+## 배포 뒤 작업 폴더 자동 정리 (2026-12-27)
+
+- 사용자가 배포 뒤 작업 폴더를 자동으로 지우라고 했다. 공개는 `installer/build.sh` 뒤에 `installer/publish.sh`로 한다. `gh release create`를 직접 쓰면 정리가 돌지 않으니 그때는 `installer/cleanup_worktrees.sh <태그>`를 따로 실행한다.
+- 기준은 "main에 합침"이 아니라 "배포 태그에 들어감"이다. 합쳤지만 배포하지 않은 작업은 되돌아볼 일이 있어 남긴다.
+- 커밋하지 않은 파일, 일하는 에이전트, 폴더 안 링크가 있으면 지우지 않고 이유를 적는다. `target` 안의 비교 그림과 시험 모델은 함께 지워지므로, 남길 것은 커밋하거나 본 저장소의 `target`으로 옮긴다.

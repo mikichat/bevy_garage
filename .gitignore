@@ -26,3 +26,4 @@ screenshot.png
 /chase_cam_shot*.png
 
 __pycache__
+rustc-ice-*.txt
