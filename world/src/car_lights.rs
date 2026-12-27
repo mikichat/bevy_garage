@@ -65,7 +65,7 @@ const MAX_YAW_RATE: f32 = 6.0;
 const TURN_ANGLE_MIN: f32 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum LightVariant {
+pub enum LightVariant {
     FrontDim,
     RearDim,
     RearBright,
@@ -89,7 +89,7 @@ impl LightVariant {
 /// asset id) gets its own derived handle per kind of part and state, so cars of one GLB
 /// share handles while parts from different GLBs or atlases keep their own textures.
 #[derive(Resource, Default)]
-pub(crate) struct CarMaterialCache {
+pub struct CarMaterialCache {
     glass: HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>,
     trim: HashMap<AssetId<StandardMaterial>, Handle<StandardMaterial>>,
     variants: HashMap<(AssetId<StandardMaterial>, LightVariant), Handle<StandardMaterial>>,
@@ -142,7 +142,7 @@ impl CarMaterialCache {
         handle
     }
 
-    fn variant(
+    pub fn variant(
         &mut self,
         materials: &mut Assets<StandardMaterial>,
         base: &Handle<StandardMaterial>,
@@ -213,19 +213,19 @@ fn material_kind(entity_name: &str) -> Option<MaterialKind> {
 
 /// One mesh of a light channel with the off/on materials derived from its own source.
 #[derive(Clone, Debug)]
-struct LightPart {
-    entity: Entity,
-    off: Handle<StandardMaterial>,
-    on: Handle<StandardMaterial>,
+pub struct LightPart {
+    pub entity: Entity,
+    pub off: Handle<StandardMaterial>,
+    pub on: Handle<StandardMaterial>,
 }
 
 #[derive(Clone, Debug)]
-struct LightChannel {
-    parts: Vec<LightPart>,
+pub struct LightChannel {
+    pub parts: Vec<LightPart>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TurnSignal {
+pub enum TurnSignal {
     None,
     Left,
     Right,
@@ -246,9 +246,9 @@ pub(crate) struct CarLights {
 
 /// Speed/yaw history used to infer braking and turning from motion only.
 #[derive(Clone, Copy, Debug, Default)]
-struct MotionTracker {
+pub struct MotionTracker {
     initialized: bool,
-    speed: f32,
+    pub speed: f32,
     delayed_speed: f32,
     sample_timer: f32,
     brake_hold: f32,
@@ -258,11 +258,11 @@ struct MotionTracker {
 }
 
 impl MotionTracker {
-    fn reset(&mut self) {
+    pub fn reset(&mut self) {
         *self = Self::default();
     }
 
-    fn observe_speed(&mut self, raw_speed: f32, dt: f32) -> bool {
+    pub fn observe_speed(&mut self, raw_speed: f32, dt: f32) -> bool {
         let raw_speed = raw_speed.max(0.0);
         if !self.initialized {
             self.initialized = true;
@@ -293,7 +293,7 @@ impl MotionTracker {
 
     /// `reversing` flips the yaw sign. A reversing car's nose swings the opposite way to its
     /// wheels, so the signal follows the wheels and the path, as it does when driving forward.
-    fn observe_yaw(&mut self, yaw: f32, dt: f32, reversing: bool) -> TurnSignal {
+    pub fn observe_yaw(&mut self, yaw: f32, dt: f32, reversing: bool) -> TurnSignal {
         let mut turn = TurnSignal::None;
         if let Some(prev) = self.prev_yaw {
             let mut rate = (wrap_angle(yaw - prev) / dt).clamp(-MAX_YAW_RATE, MAX_YAW_RATE);
@@ -319,13 +319,13 @@ impl MotionTracker {
         turn
     }
 
-    fn observe_pose(&mut self, speed: f32, yaw: f32, dt: f32) -> (bool, TurnSignal) {
+    pub fn observe_pose(&mut self, speed: f32, yaw: f32, dt: f32) -> (bool, TurnSignal) {
         let braking = self.observe_speed(speed, dt);
         let turn = self.observe_yaw(yaw, dt, false);
         (braking, turn)
     }
 
-    fn observe_remote(&mut self, pos: Vec2, yaw: f32, dt: f32) -> (bool, TurnSignal) {
+    pub fn observe_remote(&mut self, pos: Vec2, yaw: f32, dt: f32) -> (bool, TurnSignal) {
         let Some(prev) = self.prev_pos else {
             self.prev_pos = Some(pos);
             self.prev_yaw = Some(yaw);
@@ -534,7 +534,7 @@ pub(crate) fn apply_car_materials(
 
 /// Builds one light channel. Every part starts in its `off` variant derived from its own
 /// source material, and keeps its own `on` variant for the blink or brake state.
-fn light_channel(
+pub fn light_channel(
     parts: &[(Entity, Handle<StandardMaterial>)],
     off: LightVariant,
     on: LightVariant,
@@ -612,7 +612,7 @@ fn legacy_paint_car_body(
     }
 }
 
-fn set_channel(
+pub fn set_channel(
     channel: &LightChannel,
     on: bool,
     mesh_materials: &mut Query<&mut MeshMaterial3d<StandardMaterial>>,

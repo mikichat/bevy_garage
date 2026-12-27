@@ -5,7 +5,8 @@ use bevy::prelude::*;
 use bevy_garage_car::{CarRes, CarSpec};
 use bevy_garage_net::{Body, PlayerId, PlayerState};
 use bevy_garage_world::{
-    spawn_foot_character_visual, spawn_vehicle_visual, SignalClockOffset, VehicleKind, VehicleModels,
+    spawn_foot_character_visual, spawn_vehicle_visual, SedanRemote, SignalClockOffset, VehicleKind,
+    VehicleModels,
 };
 
 use crate::remote_anim::{
@@ -310,7 +311,7 @@ fn attach_default_sedan_visual(commands: &mut Commands, root: Entity, car_res: O
         Some(scene) => {
             commands
                 .entity(root)
-                .insert(WorldAssetRoot(scene.clone()));
+                .insert((WorldAssetRoot(scene.clone()), SedanRemote));
         }
         None => eprintln!("net_client: sedan scene not loaded; remote body is invisible"),
     }
