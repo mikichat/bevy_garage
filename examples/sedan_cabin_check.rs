@@ -71,26 +71,24 @@ fn control_sedan(time: Res<Time>, run: Res<Run>, mut keys: ResMut<ButtonInput<Ke
         return;
     };
     match time.elapsed_secs() - ready {
-        0.0..=2.4 => set_keys(&mut keys, (true, false, false, false)),
-        2.5..=4.4 => set_keys(&mut keys, (true, false, true, false)),
-        4.5..=6.4 => set_keys(&mut keys, (true, false, false, true)),
+        0.0..=4.8 => set_keys(&mut keys, (false, false, false, false)),
+        4.8..=6.3 => set_keys(&mut keys, (false, false, true, false)),
+        6.3..=7.8 => set_keys(&mut keys, (false, false, false, true)),
         _ => set_keys(&mut keys, (false, true, true, false)),
     }
 }
 
 fn place_shot_camera(
-    mut cars: Query<(Entity, &mut Transform), With<Player>>,
+    mut cars: Query<(Entity, &Transform), With<Player>>,
     mut commands: Commands,
     mut run: ResMut<Run>,
 ) {
-    let Ok((car, mut car_transform)) = cars.single_mut() else {
+    let Ok((car, _)) = cars.single_mut() else {
         return;
     };
     if run.phase > 0 {
         return;
     }
-    // 왼쪽 밖 3m가 건물에 가리지 않도록 예제 차만 도로 중앙 쪽으로 옮긴다.
-    car_transform.translation = Vec3::new(0., car_transform.translation.y, 0.);
     commands.spawn((
         Name::new("sedan-shot-camera"),
         Camera3d::default(),
@@ -99,8 +97,8 @@ fn place_shot_camera(
             is_active: true,
             ..default()
         },
-        Transform::from_translation(Vec3::new(2.8, 1.0, -2.5))
-            .looking_at(Vec3::new(0.8, 0.7, -0.2), Vec3::Y),
+        Transform::from_translation(Vec3::new(2.3, 0.95, 0.35))
+            .looking_at(Vec3::new(0.4, 0.55, -0.1), Vec3::Y),
         ShotCamera,
         ChildOf(car),
     ));
@@ -142,7 +140,7 @@ fn shoot_and_exit(
     };
     let since = now - ready;
     if run.phase == 1 && !run.side_scheduled {
-        run.pending.push((now + 0.6, "sedan_cabin_side_outside"));
+        run.pending.push((now + 2.2, "sedan_cabin_side_outside"));
         run.side_scheduled = true;
     }
     let Ok(mut camera) = shot_camera.single_mut() else {
@@ -150,32 +148,39 @@ fn shoot_and_exit(
     };
     match (run.phase, since) {
         (1, s) if s >= 2.5 => {
-            camera.translation = Vec3::new(0.37, 1.15, 2.50);
-            camera.look_at(Vec3::new(0.37, 0.55, -0.15), Vec3::Y);
+            // 등을 끈 뒷모습. 켠 모습과 비교한다.
+            camera.translation = Vec3::new(1.3, 0.85, -3.9);
+            camera.look_at(Vec3::new(0.35, 0.42, -2.3), Vec3::Y);
+            run.pending.push((now + 0.5, "sedan_cabin_lights_off"));
+            run.phase = 9;
+        }
+        (9, s) if s >= 3.2 => {
+            camera.translation = Vec3::new(0.25, 1.05, 2.10);
+            camera.look_at(Vec3::new(0.35, 0.60, -0.15), Vec3::Y);
             run.pending.push((now + 0.6, "sedan_cabin_front_outside"));
             run.phase = 2;
         }
-        (2, s) if s >= 3.5 => {
-            camera.translation = Vec3::new(-0.75, 0.85, -0.25);
-            camera.look_at(Vec3::new(0.37, 0.72, -0.25), Vec3::Y);
+        (2, s) if s >= 4.0 => {
+            camera.translation = Vec3::new(-0.60, 0.80, 0.30);
+            camera.look_at(Vec3::new(0.37, 0.52, -0.10), Vec3::Y);
             run.pending.push((now + 0.6, "sedan_cabin_passenger_view"));
             run.phase = 3;
         }
-        (3, s) if s >= 5.0 => {
-            camera.translation = Vec3::new(0., 0.85, 3.0);
-            camera.look_at(Vec3::new(0., 0.40, 1.0), Vec3::Y);
+        (3, s) if s >= 5.2 => {
+            camera.translation = Vec3::new(0.25, 1.05, 2.10);
+            camera.look_at(Vec3::new(0.35, 0.60, -0.15), Vec3::Y);
             run.pending.push((now + 0.6, "sedan_cabin_turn_left"));
             run.phase = 4;
         }
         (4, s) if s >= 6.5 => {
-            camera.translation = Vec3::new(0., 0.85, 3.0);
-            camera.look_at(Vec3::new(0., 0.40, 1.0), Vec3::Y);
+            camera.translation = Vec3::new(0.25, 1.05, 2.10);
+            camera.look_at(Vec3::new(0.35, 0.60, -0.15), Vec3::Y);
             run.pending.push((now + 0.6, "sedan_cabin_turn_right"));
             run.phase = 5;
         }
         (5, s) if s >= 8.0 => {
-            camera.translation = Vec3::new(0., 1.20, -4.20);
-            camera.look_at(Vec3::new(0., 0.35, -0.80), Vec3::Y);
+            camera.translation = Vec3::new(1.3, 0.85, -3.9);
+            camera.look_at(Vec3::new(0.35, 0.42, -2.3), Vec3::Y);
             let next_on = if signal_blink_on(now) {
                 now
             } else {
@@ -186,8 +191,8 @@ fn shoot_and_exit(
             run.phase = 6;
         }
         (6, s) if s >= 9.5 => {
-            camera.translation = Vec3::new(0.37, 0.84, -0.03);
-            camera.look_at(Vec3::new(0.37, 0.45, 0.10), Vec3::Y);
+            camera.translation = Vec3::new(0.37, 0.845, -0.25);
+            camera.look_at(Vec3::new(0.37, 0.65, 1.00), Vec3::Y);
             run.pending.push((now + 0.6, "sedan_cabin_driver_view"));
             run.phase = 7;
         }

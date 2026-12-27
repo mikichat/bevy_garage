@@ -39,6 +39,8 @@ const TRIM_REFLECTANCE: f32 = 0.25;
 const FRONT_EMISSIVE: LinearRgba = LinearRgba::rgb(0.35, 0.32, 0.26);
 const REAR_DIM_EMISSIVE: LinearRgba = LinearRgba::rgb(0.12, 0.012, 0.008);
 const REAR_BRIGHT_EMISSIVE: LinearRgba = LinearRgba::rgb(3.2, 0.16, 0.08);
+/// Brake lamps of the player's sedan: thin LED strips behind a dark lens need more light.
+const SEDAN_BRAKE_EMISSIVE: LinearRgba = LinearRgba::rgb(14.0, 0.5, 0.25);
 /// Plain amber glow for the turn signal. It is not multiplied by the lens photo, so it stays
 /// amber instead of clipping to white.
 const SIGNAL_ON_EMISSIVE: LinearRgba = LinearRgba::rgb(1.6, 0.85, 0.03);
@@ -69,6 +71,7 @@ pub enum LightVariant {
     FrontDim,
     RearDim,
     RearBright,
+    SedanBrake,
     SignalOn,
     SignalOff,
 }
@@ -79,6 +82,7 @@ impl LightVariant {
             LightVariant::FrontDim => FRONT_EMISSIVE,
             LightVariant::RearDim => REAR_DIM_EMISSIVE,
             LightVariant::RearBright => REAR_BRIGHT_EMISSIVE,
+            LightVariant::SedanBrake => SEDAN_BRAKE_EMISSIVE,
             LightVariant::SignalOn => SIGNAL_ON_EMISSIVE,
             LightVariant::SignalOff => SIGNAL_OFF_EMISSIVE,
         }

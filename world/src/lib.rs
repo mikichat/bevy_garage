@@ -1,5 +1,6 @@
 // 오픈월드 도시의 공유 도로 그래프·청크 좌표와 하위 시스템(도로·스트리밍·교통·플레이어)을 묶는 플러그인
 pub mod car_lights;
+pub mod driver_pose;
 pub mod hero;
 pub mod hijack;
 pub mod npc;
