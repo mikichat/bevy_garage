@@ -252,7 +252,7 @@ pub fn esp_system(
             let velocity_slip = (radius_vel[0] - v.linear[2], radius_vel[2] + v.linear[0]);
             let slip_sq = (velocity_slip.0.powi(2) + velocity_slip.1.powi(2)).sqrt();
             if wheel.front {
-                let max_slip = 50.;
+                let max_slip = spec.front_slip_limit;
                 let slip_sq_x: f32 = match slip_sq / max_slip {
                     x if x >= 1. => 0.,
                     x => 1. - x,
@@ -276,7 +276,7 @@ pub fn esp_system(
 
                 j.data.as_mut().set_local_basis1(quat);
             } else {
-                let max_slip = 5.;
+                let max_slip = spec.rear_slip_limit;
                 let slip_sq_x: f32 = match slip_sq / max_slip {
                     x if x >= 1. => 0.,
                     x => 1. - x,
