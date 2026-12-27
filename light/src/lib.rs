@@ -1,19 +1,19 @@
-use bevy::light::{GlobalAmbientLight, NotShadowCaster};
+use bevy::light::NotShadowCaster;
+
+mod environment;
 use bevy::prelude::*;
+pub use environment::{
+    add_environment_lighting_to_cameras, light_environment_start_system,
+    EnvironmentLightingCubemap, AMBIENT_WITH_ENVIRONMENT, ENVIRONMENT_LIGHT_INTENSITY,
+};
 
 pub fn light_start_system(
     mut cmd: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    // In Bevy 0.20 `AmbientLight` is a per-camera override and requires a `Camera`.
-    // Spawning it standalone created a second (graphless) camera, which broke UI
-    // camera selection. Use the global ambient light resource instead.
-    cmd.insert_resource(GlobalAmbientLight {
-        color: Color::srgb_u8(210, 220, 240),
-        brightness: 80.,
-        affects_lightmapped_meshes: false,
-    });
+    light_environment_start_system(&mut cmd, &mut images);
 
     cmd.spawn((
         DirectionalLight {
