@@ -266,6 +266,8 @@ fn spawn_car_body_with_spec(
             RigidBody::Dynamic,
             Sleeping::disabled(),
             Velocity::zero(),
+            // 화면이 60 Hz 물리보다 빠를 때 단계 사이를 이어 그린다. 없으면 차가 앞뒤로 떨려 보인다.
+            TransformInterpolation::default(),
         ),
     ));
     #[cfg(feature = "graphics")]

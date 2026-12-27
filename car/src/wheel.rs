@@ -129,6 +129,8 @@ pub(crate) fn spawn_wheel_with_props(
             RigidBody::Dynamic,
             Sleeping::disabled(),
             Velocity::zero(),
+            // 차체와 같은 시점의 자세로 그린다.
+            TransformInterpolation::default(),
         ),
     ))
     .id()

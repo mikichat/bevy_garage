@@ -3,9 +3,11 @@ use crate::drive_harness::{
     idle_drift, measure, steering_by_speed, DriveExperiment, Rig, STEERING_SPEEDS,
 };
 use crate::CarSpec;
-use crate::{coasting_rolling_force, Car};
+use crate::{coasting_rolling_force, Car, CarWheels};
 use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
 use bevy_rapier3d::prelude::{ActiveEvents, Collider, ColliderMassProperties, RigidBody, Velocity};
+use std::time::Duration;
 
 const SEDAN_MASS: f32 = crate::SEDAN_CAR_MASS;
 /// 착지 후 안정화 시간(s). 경주차는 0.5 s 안에 착지하고, 정지 유지가 1 s 판정과 0.5 s 램프로 걸리는 시간을 더 둔다.
@@ -29,6 +31,48 @@ fn parked_sedan_stays_put_for_60s_without_input() {
         "속도계(3D) 최대 {:.4} m/s",
         drift.max_speed_3d
     );
+}
+
+/// 화면이 물리(60 Hz)보다 빠르면 차체와 바퀴가 멈췄다 튀지 않고 매 프레임 고르게 나아가야 한다.
+/// 어긋나면 부드럽게 따라가는 카메라에서 차가 앞뒤로 떨려 보인다.
+#[test]
+fn driven_sedan_moves_evenly_every_frame_at_144fps() {
+    const FRAME: f32 = 1.0 / 144.0;
+    let mut rig = Rig::new(CarSpec::default(), SEDAN_MASS);
+    rig.run(SETTLE_S);
+    rig.set_input(1.0, 0.0, 0.0);
+    rig.app.insert_resource(TimeUpdateStrategy::ManualDuration(
+        Duration::from_secs_f32(FRAME),
+    ));
+    for _ in 0..3 * 144 {
+        rig.step();
+    }
+    let wheels = rig.app.world().get::<CarWheels>(rig.car).unwrap().entities;
+    let z = |rig: &Rig, e: Entity| rig.app.world().get::<Transform>(e).unwrap().translation.z;
+    let mut last = [rig.car, wheels[0], wheels[2]].map(|e| (e, z(&rig, e)));
+    let mut ratios = [(f32::MAX, f32::MIN); 3];
+    let mut pitch = (f32::MAX, f32::MIN);
+    for _ in 0..144 {
+        rig.step();
+        let expected = rig.speed() * FRAME;
+        for ((entity, previous), (min, max)) in last.iter_mut().zip(&mut ratios) {
+            let now = z(&rig, *entity);
+            let ratio = (now - *previous) / expected;
+            (*min, *max) = (min.min(ratio), max.max(ratio));
+            *previous = now;
+        }
+        let forward = rig.transform().rotation * Vec3::Z;
+        let deg = forward.y.asin().to_degrees();
+        pitch = (pitch.0.min(deg), pitch.1.max(deg));
+    }
+    let speed = rig.speed();
+    eprintln!("EVEN_144 speed={speed:.2} ratios(car,front,rear)={ratios:?} pitch_deg={pitch:?}");
+    for (min, max) in ratios {
+        assert!(
+            min > 0.8 && max < 1.2,
+            "프레임당 이동이 속도×시간의 {min:.2}~{max:.2}배로 고르지 않다"
+        );
+    }
 }
 
 #[test]

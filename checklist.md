@@ -285,3 +285,10 @@
 - [x] 앉은 자세에 필요한 뼈대·좌석 좌표 조사 (Haiku, 읽기 전용)
 - [x] 병합, 전체 시험, clippy, `open_world_check`, `hero_exit_check`, 화면 확인, 푸시
 - [x] 0.1.4 설치 파일 빌드, 메뉴 화면과 세단 확인, 공개. 내려받은 파일의 SHA-256 일치, 작업 폴더 4개 자동 삭제 확인
+
+## 22. 전진할 때 차가 앞뒤로 떨려 보이는 문제 (2026-12-28)
+
+- [x] 144fps 조건에서 재현하는 시험 추가: `driven_sedan_moves_evenly_every_frame_at_144fps`
+- [x] 차체와 바퀴에 화면 보간 적용, 실제 게임에서 전후 비교
+- [x] 전체 시험 498개 통과, clippy 경고 0, `open_world_check`·`hero_exit_check` PASS, 푸시
+- [ ] 0.1.5 설치 파일 빌드·확인·공개
