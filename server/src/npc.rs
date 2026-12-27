@@ -2,6 +2,7 @@
 use std::time::Duration;
 
 use bevy::math::{Quat, Vec3};
+use bevy_garage_car::CarSpec;
 use bevy_garage_net::{
     encode, Body, NpcCarState, NpcId, NpcPedState, ParkedCarState, PlayerState, ServerMessage,
     RACE_CAR_KIND, TICK_HZ, VEHICLE_KINDS, NPC_MESSAGE_MAX_BYTES,
@@ -170,8 +171,9 @@ fn parked_half_extents(kind: u8) -> (f32, f32) {
         let dims = kind_from_index(kind).dims();
         (dims.width * 0.5, dims.half_length())
     } else {
-        // CarSpec::default() of the race car: half width 1.0 m, half length 2.2 m.
-        (1.0, 2.2)
+        // 와이어의 RACE_CAR_KIND는 기본 세단을 뜻하므로 실제 CarSpec 크기를 쓴다.
+        let spec = CarSpec::default();
+        (spec.size.hw, spec.size.hl)
     }
 }
 
@@ -391,6 +393,33 @@ mod tests {
             yaw,
             speed,
         }
+    }
+
+    /// 기본 차(와이어로는 RACE_CAR_KIND)가 세단 크기로 판정되는지 잠근다.
+    #[test]
+    fn parked_default_car_uses_sedan_half_extents() {
+        let (half_width, half_length) = parked_half_extents(RACE_CAR_KIND);
+        let spec = CarSpec::default();
+        assert_eq!(half_width, spec.size.hw);
+        assert_eq!(half_length, spec.size.hl);
+        let car = ParkedCarState {
+            id: 1,
+            kind: RACE_CAR_KIND,
+            color: 0,
+            xz_cm: [0, 0],
+            yaw: 0,
+        };
+        let reach = ENTER_RANGE + HIJACK_MOVE_MARGIN_M;
+        assert!(parked_enter_in_range([spec.size.hw + reach, 0.9, 0.0], &car));
+        assert!(!parked_enter_in_range(
+            [spec.size.hw + reach + 0.001, 0.9, 0.0],
+            &car
+        ));
+        assert!(parked_enter_in_range([0.9, 0.9, spec.size.hl + reach], &car));
+        assert!(!parked_enter_in_range(
+            [0.9, 0.9, spec.size.hl + reach + 0.001],
+            &car
+        ));
     }
 
     fn ped_pose(x: f32, y: f32, z: f32, look: u8) -> NpcPedPose {

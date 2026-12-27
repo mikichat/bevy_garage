@@ -9,8 +9,10 @@ use crate::{
     chunk_of, ChunkMember, HijackRequest, NpcCar, VehicleColor, VehicleKind, ENTER_RANGE,
 };
 
-/// Sideways offset of the exit spot from the car center (car local +X is left).
-const EXIT_OFFSET: f32 = 2.5;
+/// Sideways offset of the exit spot from the car center: sedan half width 0.95 m,
+/// with extra room so a wider hijacked bus also clears the foot-character capsule
+/// (car local +X is left).
+const EXIT_OFFSET: f32 = 2.0;
 /// Walking speed in meters per second.
 const WALK_SPEED: f32 = 4.0;
 /// Sprinting speed in meters per second while Shift is held.
@@ -312,7 +314,7 @@ fn forward_yaw(rotation: &Quat) -> f32 {
     forward.x.atan2(forward.z)
 }
 
-/// Sideways exit spot: 2.5 m along the car's local +X (left), at ground height,
+/// Sideways exit spot: 2.0 m along the car's local +X (left), at ground height,
 /// facing the car's yaw only.
 fn exit_transform(car_tf: &Transform, ground_y: f32) -> Transform {
     let left = car_tf.rotation * Vec3::X;
@@ -1256,7 +1258,7 @@ mod tests {
     fn exit_transform_places_character_on_car_left_at_ground() {
         let car = Transform::from_xyz(10., 0.47, 20.);
         let exit = exit_transform(&car, GROUND_Y);
-        assert!(approx_vec(exit.translation, Vec3::new(12.5, 0.9, 20.)));
+        assert!(approx_vec(exit.translation, Vec3::new(12.0, 0.9, 20.)));
         assert!(approx_vec(exit.rotation * Vec3::Z, Vec3::Z));
     }
 
@@ -1422,7 +1424,7 @@ mod tests {
         assert!(foot_characters(&mut app).is_empty());
 
         // Exit: Player leaves the car, the car is held stopped, and the
-        // character appears 2.5 m to the car's left at ground height.
+        // character appears 2.0 m to the car's left at ground height.
         press_f(&mut app);
         assert_eq!(player_count(&mut app), 1);
         assert!(!has_player(&app, car));
@@ -1449,7 +1451,7 @@ mod tests {
             .is_some());
         assert!(approx_vec(
             character_tf.translation,
-            Vec3::new(12.5, 0.9, 20.)
+            Vec3::new(12.0, 0.9, 20.)
         ));
         assert!(approx_vec(character_tf.rotation * Vec3::Z, Vec3::Z));
 
@@ -1461,7 +1463,7 @@ mod tests {
         assert_eq!(characters[0].0, character_entity);
         assert!(has_player(&app, character_entity));
 
-        // Re-enter: the exited character is 2.5 m from the car, within 4 m.
+        // Re-enter: the exited character is 2.0 m from the car, within 4 m.
         press_f(&mut app);
         assert_eq!(player_count(&mut app), 1);
         assert!(has_player(&app, car));
@@ -1531,9 +1533,9 @@ mod tests {
         let spawn = Transform::from_xyz(0., 0.47, 0.);
         let player_car = app.world_mut().spawn((Car::new(spawn), spawn, Player)).id();
         update_idle(&mut app);
-        press_f(&mut app); // character waits at (2.5, 0.9, 0)
+        press_f(&mut app); // character waits at (2.0, 0.9, 0)
 
-        // The first car is 2.5 m away; the second one is only 1 m away.
+        // The first car is 2 m away; the second one is 1.5 m away by centre.
         let other_tf = Transform::from_xyz(3.5, 0.47, 0.);
         let other_car = app.world_mut().spawn((Car::new(other_tf), other_tf)).id();
         press_f(&mut app);
@@ -1871,13 +1873,13 @@ mod tests {
         let spawn = Transform::from_xyz(0., 0.47, 0.);
         let player_car = app.world_mut().spawn((Car::new(spawn), spawn, Player)).id();
         update_idle(&mut app);
-        press_f(&mut app); // character waits at (2.5, 0.9, 0)
+        press_f(&mut app); // character waits at (2.0, 0.9, 0)
 
         let npc_tf = Transform::from_xyz(3.5, 0.2, 0.).with_rotation(Quat::from_rotation_y(0.75));
         let npc = app.world_mut().spawn((npc_tf, npc_car(12.5))).id();
 
         press_f(&mut app);
-        // The NPC is closer (1 m) than the physical car (2.5 m): the character
+        // The NPC's body is closer than the physical car (2 m by centre): the character
         // is despawned, no Player is inserted anywhere (hijack_system owns the
         // swap), and the physical car is left untouched.
         assert_eq!(player_count(&mut app), 0);
@@ -1901,7 +1903,7 @@ mod tests {
         let spawn = Transform::from_xyz(0., 0.47, 0.);
         let _player_car = app.world_mut().spawn((Car::new(spawn), spawn, Player)).id();
         update_idle(&mut app);
-        press_f(&mut app); // exit: character waits at (2.5, 0.9, 0)
+        press_f(&mut app); // exit: character waits at (2.0, 0.9, 0)
         let character = foot_characters(&mut app)[0].0;
 
         // Move to 6 m in front of a bus centered at the origin: 0.25 m from its bumper.
@@ -2450,7 +2452,7 @@ mod parked_physics_tests {
     use bevy::time::{TimePlugin, TimeUpdateStrategy};
     use bevy::transform::TransformPlugin;
     use bevy::world_serialization::WorldAsset;
-    use bevy_garage_car::{aero_system, esp_system, spawn_car_with_spec, CarSpec};
+    use bevy_garage_car::{aero_system, esp_system, spawn_car_with_spec, CarSpec, SEDAN_CAR_MASS};
     use bevy_rapier3d::plugin::{NoUserData, RapierPhysicsPlugin, ReadRapierContext, WriteRapierContext};
     use std::time::Duration;
 
@@ -2522,7 +2524,7 @@ mod parked_physics_tests {
         app
     }
 
-    /// The six vehicle kinds, then the default race car as `None`.
+    /// The six vehicle kinds, then the default sedan as `None`.
     fn all_kinds() -> impl Iterator<Item = Option<VehicleKind>> {
         std::iter::once(None).chain(VehicleKind::ALL.iter().map(|kind| Some(*kind)))
     }
@@ -2530,7 +2532,7 @@ mod parked_physics_tests {
     fn spec_and_mass(kind: Option<VehicleKind>) -> (CarSpec, f32) {
         match kind {
             Some(kind) => (vehicle_spec(kind), kind.mass()),
-            None => (CarSpec::default(), 1000.0),
+            None => (CarSpec::default(), SEDAN_CAR_MASS),
         }
     }
 
@@ -2632,7 +2634,7 @@ mod parked_physics_tests {
         }
     }
 
-    /// Drives a race car at `speed` into a locally parked car of `kind` and
+    /// Drives the default sedan at `speed` into a locally parked car of `kind` and
     /// returns (striker passed through, peak speeds of both, height changes).
     struct Crash {
         passed_through: bool,
