@@ -21,8 +21,8 @@ HERO_GLB="$REPO/assets/hero/hero.glb"
 # Not shipped: assets/assets (self link), npc/README.md, car-race.glb, wheelRacing.glb,
 # track-polyline.obj, track-positions.ron (track-convert only), joystick/ (feature off).
 ASSETS=(
-  race_car.glb
-  race_wheel.glb
+  sedan.glb
+  sedan_wheel.glb
   overheadLights.glb
   hero/hero.glb
   ground_material_ext.wesl

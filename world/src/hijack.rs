@@ -1,6 +1,6 @@
 // 도보 플레이어가 NPC 차를 탈취하면 NPC를 운전 가능한 물리 차량으로 교체하는 시스템
 use bevy::prelude::*;
-use bevy_garage_car::{spawn_car_with_spec, CarRes, CarSpec, CarWheels};
+use bevy_garage_car::{spawn_car_with_spec, CarRes, CarSpec, CarWheels, SEDAN_CAR_MASS};
 use bevy_rapier3d::dynamics::{ImpulseJoint, TypedJoint};
 use bevy_rapier3d::prelude::Velocity;
 
@@ -14,14 +14,14 @@ use crate::{
 /// the last few centimetres onto its wheels).
 const SPAWN_CLEARANCE: f32 = 0.06;
 
-/// Chassis collision half-height for the Sedan, equal to the default race car's
+/// Chassis collision half-height for the NPC Sedan, equal to the legacy reference car's
 /// `hh`. Larger kinds scale the collision half-height with `dims().height`
 /// while keeping the same ratio, so the whole collision box is proportional to
 /// the kind's outer size.
 const SEDAN_BODY_HH: f32 = 0.35;
 
-/// Wheel torque per kilogram of body mass: the default car has 1200 N·m for
-/// 1000 kg, and scaling it with mass keeps heavy kinds (Bus, Truck) from having
+/// Wheel torque per kilogram of body mass: the legacy reference car has 1200 N·m
+/// for 1000 kg, and scaling it with mass keeps heavy kinds (Bus, Truck) from having
 /// sluggish starts without making light cars overpowered.
 const TORQUE_PER_KG: f32 = 1.2;
 
@@ -54,7 +54,7 @@ fn max_steer_angle(kind: VehicleKind) -> f32 {
 }
 
 /// Chassis half-height proportional to the kind's outer height, anchored so
-/// the Sedan keeps the original race-car `hh` (0.35 m).
+/// the NPC Sedan keeps the legacy reference `hh` (0.35 m).
 fn body_half_height(kind: VehicleKind) -> f32 {
     SEDAN_BODY_HH * (kind.dims().height / VehicleKind::Sedan.dims().height)
 }
@@ -137,8 +137,8 @@ fn apply_pending_momentum(
 /// The physical car is built from the kind's dimensions and mass with no body
 /// gltf scene. With the real models loaded, the kind's car GLB is attached as its
 /// visual (`PhysicalWheelRig`): its wheel nodes follow the physical wheels, and the
-/// physical wheels get no race scene. Until then the kind's box visual is attached
-/// and the physics wheels draw the race wheel scene. `ground_offset` aligns the
+/// physical wheels get no kind-specific scene. Until then the kind's box visual is
+/// attached and the physics wheels draw the default sedan wheel scene. `ground_offset` aligns the
 /// visual's ground plane with the wheels' resting contact plane.
 ///
 /// `spawn_car_with_spec` is fully deferred (it spawns the body and the four
@@ -243,7 +243,7 @@ pub fn hijack_system(
 }
 
 /// Resting world transform of a parked physical vehicle at ground x/z and yaw.
-/// `None` kind is the default race car; its resting height matches `CarSpec::default()`.
+/// `None` kind is the default sedan; its resting height matches `CarSpec::default()`.
 pub fn parked_vehicle_transform(x: f32, z: f32, yaw: f32, kind: Option<VehicleKind>) -> Transform {
     let spec = match kind {
         Some(kind) => vehicle_spec(kind),
@@ -276,7 +276,7 @@ pub fn queue_wheel_body_contacts(commands: &mut Commands, car: Entity, enabled: 
 }
 
 /// Spawns a drivable physical car for a server-parked car of `kind`:
-/// `None` builds the default race car with its race scene, while a
+/// `None` builds the default sedan with its sedan scene, while a
 /// `VehicleKind` builds the same per-kind physics body and visual the hijack
 /// system uses. With `models` available the kind's car model is attached;
 /// otherwise the box vehicle visual is used. The returned body is ready for
@@ -294,7 +294,7 @@ pub fn spawn_parked_vehicle(
         let wheel_scene = car_res
             .and_then(|res| res.wheel_scene.clone())
             .unwrap_or_default();
-        // The default race car mass is 1000 kg in bevy_garage_car.
+        // The default player sedan mass is defined with the car spec in bevy_garage_car.
         let car = spawn_car_with_spec(
             commands,
             car_scene,
@@ -302,7 +302,7 @@ pub fn spawn_parked_vehicle(
             false,
             transform,
             CarSpec::default(),
-            1000.0,
+            SEDAN_CAR_MASS,
         );
         queue_wheel_body_contacts(commands, car, false);
         return car;
@@ -883,7 +883,7 @@ mod tests {
             (ground_offset, y)
         }
 
-        let (default_offset, default_y) = settle(CarSpec::default(), 1000.);
+        let (default_offset, default_y) = settle(CarSpec::default(), SEDAN_CAR_MASS);
         let bus_spec = vehicle_spec(VehicleKind::Bus);
         let bus_offset = bus_spec.ground_offset();
         let (_, bus_y) = settle(bus_spec, VehicleKind::Bus.mass());
@@ -902,7 +902,7 @@ mod tests {
         );
         // Rapier's AccelerationBased motor makes stiffness/damping per-mass, so
         // the 11x heavier Bus should deflect by about the same amount as the
-        // 1000 kg default car (mass-scaling the spring would shrink the Bus sag
+        // 1600 kg default sedan (mass-scaling the spring would shrink the Bus sag
         // by roughly 11x).
         let ratio = bus_sag / default_sag;
         assert!(

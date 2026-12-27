@@ -159,10 +159,14 @@ impl Rig {
 pub struct DriveMetrics {
     /// 가스 전개 후 0→20 m/s 도달 시간.
     pub accel_0_20: f32,
+    /// 가스 전개 후 0→100 km/h(27.78 m/s) 도달 시간.
+    pub accel_0_100_kmh: f32,
     /// 가스 150 s 후 마지막 10 s 최고 수평 속도.
     pub top_speed: f32,
     /// 20 m/s에서 브레이크를 밟은 뒤 전진 속도가 0 이하가 될 때까지 거리.
     pub brake_20: f32,
+    /// 100 km/h에서 브레이크를 밟은 뒤 전진 속도가 0 이하가 될 때까지 거리.
+    pub brake_100_kmh: f32,
     /// 5 m/s 정속에서 최대 조향 시 회전 반경.
     pub turn_radius: f32,
     /// 10 m/s에서 입력을 뗀 뒤 5 s 동안 전방이 돈 각(+는 차 로컬 +X쪽).
@@ -174,10 +178,12 @@ pub struct DriveMetrics {
 impl DriveMetrics {
     pub fn summary(&self) -> String {
         format!(
-            "accel_0_20={:.4} top={:.3} brake_20={:.3} radius={:.3} yaw_deg={:.4} lateral={:.4}",
+            "accel_0_20={:.4} accel_0_100_kmh={:.4} top={:.3} brake_20={:.3} brake_100_kmh={:.3} radius={:.3} yaw_deg={:.4} lateral={:.4}",
             self.accel_0_20,
+            self.accel_0_100_kmh,
             self.top_speed,
             self.brake_20,
+            self.brake_100_kmh,
             self.turn_radius,
             self.release_yaw_deg,
             self.release_lateral
@@ -194,8 +200,10 @@ pub fn median_metrics(runs: &[DriveMetrics]) -> DriveMetrics {
     let col = |f: fn(&DriveMetrics) -> f32| median(runs.iter().map(f).collect());
     DriveMetrics {
         accel_0_20: col(|m| m.accel_0_20),
+        accel_0_100_kmh: col(|m| m.accel_0_100_kmh),
         top_speed: col(|m| m.top_speed),
         brake_20: col(|m| m.brake_20),
+        brake_100_kmh: col(|m| m.brake_100_kmh),
         turn_radius: col(|m| m.turn_radius),
         release_yaw_deg: col(|m| m.release_yaw_deg),
         release_lateral: col(|m| m.release_lateral),
@@ -225,10 +233,12 @@ fn wrap_angle(a: f32) -> f32 {
     (a + std::f32::consts::PI).rem_euclid(two_pi) - std::f32::consts::PI
 }
 
-fn accel_and_top(rig: &mut Rig, settle_s: f32) -> (f32, f32) {
+fn accel_and_top(rig: &mut Rig, settle_s: f32) -> (f32, f32, f32) {
     rig.run(settle_s);
     rig.set_input(1.0, 0.0, 0.0);
     let mut t20 = None;
+    let target_100_kmh = 100.0 * 1000.0 / 3600.0;
+    let mut t100_kmh = None;
     let mut top = 0.0f32;
     for i in 0..(150.0 / DT) as usize {
         rig.step();
@@ -237,17 +247,24 @@ fn accel_and_top(rig: &mut Rig, settle_s: f32) -> (f32, f32) {
         if t20.is_none() && v >= 20.0 {
             t20 = Some(t);
         }
+        if t100_kmh.is_none() && v >= target_100_kmh {
+            t100_kmh = Some(t);
+        }
         if t >= 140.0 {
             top = top.max(v);
         }
     }
-    (t20.unwrap_or(f32::INFINITY), top)
+    (
+        t20.unwrap_or(f32::INFINITY),
+        t100_kmh.unwrap_or(f32::INFINITY),
+        top,
+    )
 }
 
-fn brake_distance(rig: &mut Rig, settle_s: f32) -> f32 {
+fn brake_distance_from(rig: &mut Rig, settle_s: f32, from_speed: f32) -> f32 {
     rig.run(settle_s);
     rig.set_input(1.0, 0.0, 0.0);
-    while rig.speed() < 20.0 {
+    while rig.speed() < from_speed {
         rig.step();
     }
     rig.set_input(0.0, 1.0, 0.0);
@@ -264,6 +281,10 @@ fn brake_distance(rig: &mut Rig, settle_s: f32) -> f32 {
         }
     }
     dist
+}
+
+fn brake_distance(rig: &mut Rig, settle_s: f32) -> f32 {
+    brake_distance_from(rig, settle_s, 20.0)
 }
 
 fn turn_radius(rig: &mut Rig, settle_s: f32) -> f32 {
@@ -325,16 +346,25 @@ pub fn accel_0_20(spec: CarSpec, mass: f32, settle_s: f32) -> f32 {
     f32::INFINITY
 }
 
+/// 0→100 km/h 도달 시간(s). 착지 뒤 `settle_s` 초를 기다린다.
+pub fn accel_0_100_kmh(spec: CarSpec, mass: f32, settle_s: f32) -> f32 {
+    accel_and_top(&mut Rig::new(spec, mass), settle_s).1
+}
+
 /// 한 차종의 구동 지표 전체를 잰다. 착지 뒤 `settle_s` 초를 기다린 뒤 각 시험을 시작한다.
 pub fn measure(make_spec: impl Fn() -> CarSpec, mass: f32, settle_s: f32) -> DriveMetrics {
-    let (accel, top) = accel_and_top(&mut Rig::new(make_spec(), mass), settle_s);
+    let (accel, accel_100, top) = accel_and_top(&mut Rig::new(make_spec(), mass), settle_s);
     let brake = brake_distance(&mut Rig::new(make_spec(), mass), settle_s);
+    let brake_100_kmh =
+        brake_distance_from(&mut Rig::new(make_spec(), mass), settle_s, 100. * 1000. / 3600.);
     let radius = turn_radius(&mut Rig::new(make_spec(), mass), settle_s);
     let (yaw, lateral) = release_drift(&mut Rig::new(make_spec(), mass), settle_s);
     DriveMetrics {
         accel_0_20: accel,
+        accel_0_100_kmh: accel_100,
         top_speed: top,
         brake_20: brake,
+        brake_100_kmh,
         turn_radius: radius,
         release_yaw_deg: yaw,
         release_lateral: lateral,

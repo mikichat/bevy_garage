@@ -59,9 +59,9 @@ const KNOCK_RISE_TIME: f32 = 0.4;
 const KNOCK_PUSH_PER_SPEED: f32 = 0.35;
 /// Upper limit on knock-back displacement (metres) so the pedestrian only slides a short way.
 const KNOCK_PUSH_MAX: f32 = 3.0;
-/// Footprint length/width (metres) of a player car without `VehicleKind` (base sedan 4.6 x 1.8).
-const DEFAULT_CAR_LENGTH: f32 = 4.6;
-const DEFAULT_CAR_WIDTH: f32 = 1.8;
+/// Footprint length/width (metres) of the default player sedan (4.9 x 1.9).
+const DEFAULT_CAR_LENGTH: f32 = 4.9;
+const DEFAULT_CAR_WIDTH: f32 = 1.9;
 /// Extra slack (metres) on the broad-phase distance filter around a car rectangle.
 const KNOCK_FILTER_PAD: f32 = 0.05;
 
@@ -1944,8 +1944,8 @@ mod tests {
     #[test]
     fn knockdown_uses_rotated_footprint_and_vehicle_kind_length() {
         let dt = 1.0 / 60.0;
-        // Sedan rotated 90 degrees (forward +X), pedestrian 2.0 m ahead of center:
-        // inside the 4.6 m length (2.3 half) only when rotation is applied.
+        // Default sedan rotated 90 degrees (forward +X), pedestrian 2.0 m ahead
+        // of center: inside the 4.9 m length (2.45 half) only when rotated.
         let (mut rotated, ped, _) = knockdown_app(3.0, None, Vec3::new(-2.0, 0.0, 0.0), FRAC_PI_2);
         step(&mut rotated, dt);
         assert!(
@@ -1953,8 +1953,8 @@ mod tests {
             "rotated car footprint must hit"
         );
 
-        // 4.0 m ahead: outside the default 4.6 m car, inside an 11.5 m Bus.
-        let (mut sedan, ped, _) = knockdown_app(5.0, None, Vec3::new(-4.0, 0.0, 0.0), FRAC_PI_2);
+        // 5.0 m ahead: outside the 4.9 m default sedan, inside an 11.5 m Bus.
+        let (mut sedan, ped, _) = knockdown_app(5.0, None, Vec3::new(-5.0, 0.0, 0.0), FRAC_PI_2);
         step(&mut sedan, dt);
         assert!(sedan.world().entity(ped).get::<PedKnockdown>().is_none());
         let (mut bus, ped, _) = knockdown_app(

@@ -3,14 +3,18 @@ use crate::{spawn_wheel_with_props, CarSpec, WheelSpec};
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::*;
 
-const DEFAULT_CAR_MASS: f32 = 1000.0;
-const DEFAULT_BODY_HW: f32 = 1.0;
-const DEFAULT_BODY_HH: f32 = 0.35;
-const DEFAULT_BODY_HL: f32 = 2.2;
-const DEFAULT_PRINCIPAL_INERTIA: Vec3 = Vec3::new(5000., 5000., 2000.);
-const DEFAULT_WHEEL_MASS: f32 = 15.0;
-const DEFAULT_WHEEL_INERTIA: f32 = 0.3;
-const DEFAULT_WHEEL_RADIUS: f32 = 0.35;
+/// 플레이어 기본 차인 세단의 차체 질량(kg). 바퀴 무게는 여기에 더해진다.
+pub const SEDAN_CAR_MASS: f32 = 1600.0;
+/// 옛 1000 kg 경주차에서 유래한 참조값. 기본 차 질량이 아니라 다른 차종의
+/// 질량 비율·관성·바퀴 무게 계산을 안정적으로 유지하기 위해 그대로 둔다.
+const REFERENCE_CAR_MASS: f32 = 1000.0;
+const REFERENCE_BODY_HW: f32 = 1.0;
+const REFERENCE_BODY_HH: f32 = 0.35;
+const REFERENCE_BODY_HL: f32 = 2.2;
+const REFERENCE_PRINCIPAL_INERTIA: Vec3 = Vec3::new(5000., 5000., 2000.);
+const REFERENCE_WHEEL_MASS: f32 = 15.0;
+const REFERENCE_WHEEL_INERTIA: f32 = 0.3;
+const REFERENCE_WHEEL_RADIUS: f32 = 0.35;
 /// 차체의 평상시 감쇠. 정지 유지가 풀리면 이 값으로 돌아간다.
 pub(crate) const BODY_DAMPING: Damping = Damping {
     linear_damping: 0.05,
@@ -85,8 +89,8 @@ pub const CAR_TRAINING_GROUP: Group = Group::GROUP_10;
 
 #[cfg(feature = "graphics")]
 pub fn car_start_system(mut config: ResMut<crate::CarRes>, asset_server: Res<AssetServer>) {
-    let wheel_scene: Handle<WorldAsset> = asset_server.load("race_wheel.glb#Scene0");
-    let car_scene: Handle<WorldAsset> = asset_server.load("race_car.glb#Scene0");
+    let wheel_scene: Handle<WorldAsset> = asset_server.load("sedan_wheel.glb#Scene0");
+    let car_scene: Handle<WorldAsset> = asset_server.load("sedan.glb#Scene0");
 
     config.wheel_scene = Some(wheel_scene);
     config.car_scene = Some(car_scene);
@@ -107,10 +111,10 @@ pub fn spawn_car(
         player,
         transform,
         CarSpec::default(),
-        DEFAULT_CAR_MASS,
+        SEDAN_CAR_MASS,
     );
     #[cfg(not(feature = "graphics"))]
-    let car = spawn_car_with_spec(cmd, player, transform, CarSpec::default(), DEFAULT_CAR_MASS);
+    let car = spawn_car_with_spec(cmd, player, transform, CarSpec::default(), SEDAN_CAR_MASS);
     car
 }
 
@@ -133,11 +137,14 @@ pub fn spawn_car_with_spec(
 ) -> Entity {
     let wheel_spec = WheelSpec::new(spec.wheel_radius, spec.wheel_width);
     let mounts = spec.wheel_mount.clone();
-    let wheel_mass_scale = mass / DEFAULT_CAR_MASS;
-    let wheel_radius_scale = spec.wheel_radius / DEFAULT_WHEEL_RADIUS;
-    let wheel_mass = DEFAULT_WHEEL_MASS * wheel_mass_scale;
+    let wheel_mass_scale = mass / REFERENCE_CAR_MASS;
+    let wheel_radius_scale = spec.wheel_radius / REFERENCE_WHEEL_RADIUS;
+    let wheel_mass = REFERENCE_WHEEL_MASS * wheel_mass_scale;
     let wheel_inertia = Vec3::ONE
-        * (DEFAULT_WHEEL_INERTIA * wheel_mass_scale * wheel_radius_scale * wheel_radius_scale);
+        * (REFERENCE_WHEEL_INERTIA
+            * wheel_mass_scale
+            * wheel_radius_scale
+            * wheel_radius_scale);
 
     #[cfg(feature = "graphics")]
     let car_id = spawn_car_body_with_spec(cmd, car_scene, Car::new(transform), spec, mass);
@@ -185,32 +192,32 @@ pub fn spawn_car_body(
     spec: CarSpec,
 ) -> Entity {
     #[cfg(feature = "graphics")]
-    let entity = spawn_car_body_with_spec(cmd, Some(car_gl), car, spec, DEFAULT_CAR_MASS);
+    let entity = spawn_car_body_with_spec(cmd, Some(car_gl), car, spec, SEDAN_CAR_MASS);
     #[cfg(not(feature = "graphics"))]
-    let entity = spawn_car_body_with_spec(cmd, car, spec, DEFAULT_CAR_MASS);
+    let entity = spawn_car_body_with_spec(cmd, car, spec, SEDAN_CAR_MASS);
     entity
 }
 
-/// Principal inertia proportional to body mass and size, normalised so the
-/// default 1000 kg race car keeps the original `(5000, 5000, 2000)` values.
+/// Principal inertia proportional to body mass and size, normalised against the
+/// legacy 1000 kg reference car so non-default vehicle kinds keep their values.
 /// X (pitch) scales with height and length, Y (yaw) with width and length,
 /// Z (roll) with width and height.
 fn body_principal_inertia(spec: &CarSpec, mass: f32) -> Vec3 {
-    let mass_scale = mass / DEFAULT_CAR_MASS;
+    let mass_scale = mass / REFERENCE_CAR_MASS;
     let size = &spec.size;
     Vec3::new(
-        DEFAULT_PRINCIPAL_INERTIA.x
+        REFERENCE_PRINCIPAL_INERTIA.x
             * mass_scale
-            * (size.hh / DEFAULT_BODY_HH)
-            * (size.hl / DEFAULT_BODY_HL),
-        DEFAULT_PRINCIPAL_INERTIA.y
+            * (size.hh / REFERENCE_BODY_HH)
+            * (size.hl / REFERENCE_BODY_HL),
+        REFERENCE_PRINCIPAL_INERTIA.y
             * mass_scale
-            * (size.hw / DEFAULT_BODY_HW)
-            * (size.hl / DEFAULT_BODY_HL),
-        DEFAULT_PRINCIPAL_INERTIA.z
+            * (size.hw / REFERENCE_BODY_HW)
+            * (size.hl / REFERENCE_BODY_HL),
+        REFERENCE_PRINCIPAL_INERTIA.z
             * mass_scale
-            * (size.hw / DEFAULT_BODY_HW)
-            * (size.hh / DEFAULT_BODY_HH),
+            * (size.hw / REFERENCE_BODY_HW)
+            * (size.hh / REFERENCE_BODY_HH),
     )
 }
 
@@ -282,11 +289,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_body_keeps_original_mass_and_inertia() {
+    /// 옛 기준차 관성 (5000, 5000, 2000)은 기본 세단에는 더는 적용되지 않는다.
+    fn sedan_body_mass_and_inertia_follow_new_dimensions() {
         let spec = CarSpec::default();
-        assert_eq!(
-            body_principal_inertia(&spec, DEFAULT_CAR_MASS),
-            Vec3::new(5000., 5000., 2000.)
+        let inertia = body_principal_inertia(&spec, SEDAN_CAR_MASS);
+        let expected = Vec3::new(8909.091, 8463.637, 3040.0);
+        assert!(
+            inertia.distance(expected) < 1e-3,
+            "세단 관성 {inertia} != {expected}"
         );
         assert_eq!(spec.ground_offset(), 0.41);
     }

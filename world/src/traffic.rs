@@ -71,12 +71,12 @@ const COMFORT_BRAKE: f32 = 4.0;
 const PLAYER_BLOCK_DISTANCE: f32 = 10.0;
 /// Extra clearance kept between the bumper and a blocking player when clamped.
 const PLAYER_STOP_CLEARANCE: f32 = 0.4;
-/// Half length of a physical `Car` with no `VehicleKind` or `CarSpec` (the
-/// original sports car).
-const DEFAULT_CAR_HALF_LENGTH: f32 = 2.2;
-/// Half width of a physical `Car` with no `VehicleKind` or `CarSpec` (the
-/// original sports car is 2.0 m wide).
-const DEFAULT_CAR_HALF_WIDTH: f32 = 1.0;
+/// Half length of a physical `Car` with no `VehicleKind` or `CarSpec`
+/// (the default sedan).
+const DEFAULT_CAR_HALF_LENGTH: f32 = 2.45;
+/// Half width of a physical `Car` with no `VehicleKind` or `CarSpec`
+/// (the default sedan is 1.9 m wide).
+const DEFAULT_CAR_HALF_WIDTH: f32 = 0.95;
 /// Half length used for pedestrians and the on-foot player character.
 const PERSON_HALF_LENGTH: f32 = 0.3;
 /// Half width used for pedestrians and the on-foot player character.
