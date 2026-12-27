@@ -291,4 +291,4 @@
 - [x] 144fps 조건에서 재현하는 시험 추가: `driven_sedan_moves_evenly_every_frame_at_144fps`
 - [x] 차체와 바퀴에 화면 보간 적용, 실제 게임에서 전후 비교
 - [x] 전체 시험 498개 통과, clippy 경고 0, `open_world_check`·`hero_exit_check` PASS, 푸시
-- [ ] 0.1.5 설치 파일 빌드·확인·공개
+- [x] 0.1.5 설치 파일 빌드, 메뉴 화면 확인, 공개. 내려받은 파일의 SHA-256 일치 확인
