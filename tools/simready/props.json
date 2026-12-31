@@ -1,0 +1,162 @@
+{
+  "comment": "SimReady USD -> Bevy GLB 규약. size는 X x Y(높이) x Z(m), max_triangles는 상한.",
+  "assets": [
+    {
+      "name": "traffic_cone_large",
+      "source": "construction_trafficCone_29inch_a01",
+      "usd": "sm_construction_trafficCone_29inch_a01_01.usda",
+      "output": "assets/props/traffic_cone_large.glb",
+      "size": [
+        0.428,
+        0.751,
+        0.428
+      ],
+      "max_triangles": 1200,
+      "drop_materials": [],
+      "slots": [
+        {
+          "kind": "direct",
+          "group": "*",
+          "size": 512
+        }
+      ]
+    },
+    {
+      "name": "traffic_cone_small",
+      "source": "construction_trafficCone_18inch_b01",
+      "usd": "sm_construction_trafficCone_18inch_b01_01.usda",
+      "output": "assets/props/traffic_cone_small.glb",
+      "size": [
+        0.255,
+        0.457,
+        0.256
+      ],
+      "max_triangles": 1000,
+      "drop_materials": [],
+      "slots": [
+        {
+          "kind": "direct",
+          "group": "*",
+          "size": 512
+        }
+      ]
+    },
+    {
+      "name": "delineator_post",
+      "source": "construction_delineatorPost_chainHook_a01",
+      "usd": "sm_construction_delineatorPost_chainHook_a01_01.usda",
+      "output": "assets/props/delineator_post.glb",
+      "size": [
+        0.395,
+        1.076,
+        0.449
+      ],
+      "max_triangles": 1500,
+      "drop_materials": [],
+      "slots": [
+        {
+          "kind": "direct",
+          "group": "*",
+          "size": 512
+        }
+      ]
+    },
+    {
+      "name": "barrier_fence",
+      "source": "barrier_fence_metal_a02",
+      "usd": "sm_barrier_fence_metal_a02_01.usd",
+      "output": "assets/props/barrier_fence.glb",
+      "size": [
+        1.23,
+        1.072,
+        0.23
+      ],
+      "max_triangles": 1200,
+      "drop_materials": [],
+      "slots": [
+        {
+          "kind": "direct",
+          "group": "*",
+          "size": 512
+        }
+      ]
+    },
+    {
+      "name": "barrier_wall",
+      "source": "barrier_wall_plastic_orange_a03",
+      "usd": "sm_barrier_wall_plastic_orange_a03_01.usd",
+      "output": "assets/props/barrier_wall.glb",
+      "size": [
+        1.829,
+        2.036,
+        0.471
+      ],
+      "max_triangles": 9000,
+      "drop_materials": [
+        "opaque__metal__aluminium_brushed_standard_grid_a"
+      ],
+      "slots": [
+        {
+          "kind": "constant",
+          "material": "opaque__plastic__orange_standard_a",
+          "size": 512
+        },
+        {
+          "kind": "direct",
+          "group": "T_PlasticWallBarrier_A01_Fabric_Albedo.png",
+          "size": 1024
+        },
+        {
+          "kind": "atlas",
+          "group": "*",
+          "size": 512
+        }
+      ]
+    },
+    {
+      "name": "trash_can_green",
+      "source": "trashCan_wheeled_green_a01",
+      "usd": "sm_trashCan_wheeled_green_a01_01.usd",
+      "output": "assets/props/trash_can_green.glb",
+      "size": [
+        0.836,
+        1.173,
+        0.876
+      ],
+      "max_triangles": 5000,
+      "drop_materials": [],
+      "slots": [
+        {
+          "kind": "direct",
+          "group": "T_Plastic_Green_A_Albedo.png",
+          "size": 1024
+        },
+        {
+          "kind": "atlas",
+          "group": "*",
+          "size": 512
+        }
+      ]
+    },
+    {
+      "name": "recycle_bin",
+      "source": "cleaning_trashCan_rainCover_a01",
+      "usd": "sm_cleaning_trashCan_rainCover_a01_01.usda",
+      "output": "assets/props/recycle_bin.glb",
+      "size": [
+        0.42,
+        0.651,
+        0.42
+      ],
+      "max_triangles": 4000,
+      "drop_materials": [],
+      "slots": [
+        {
+          "kind": "direct",
+          "group": "*",
+          "size": 512
+        }
+      ]
+    }
+  ]
+}
