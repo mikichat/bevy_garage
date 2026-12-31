@@ -292,3 +292,13 @@
 - [x] 차체와 바퀴에 화면 보간 적용, 실제 게임에서 전후 비교
 - [x] 전체 시험 498개 통과, clippy 경고 0, `open_world_check`·`hero_exit_check` PASS, 푸시
 - [x] 0.1.5 설치 파일 빌드, 메뉴 화면 확인, 공개. 내려받은 파일의 SHA-256 일치 확인
+
+## 23. NVIDIA SimReady 도로 소품 넣기 (2026-12-31)
+
+계획: 사용자가 고른 SimReady 에셋 7개를 가볍게 변환해, 도로 가장자리 공사 구역과 인도 쓰레기통으로 놓고 차로 치면 넘어지게 한다.
+
+- [x] 목록 검색과 선택 다운로드(392개 파일, 해시 확인). 원본은 `assets/simready/`에 두고 커밋하지 않음
+- [ ] GLB 변환과 검사: `tools/simready`, `assets/props/*.glb` (props-model, MCode)
+- [ ] 배치·물리·시험·확인 예제: `world/src/street_props.rs`, `examples/street_props_check.rs` (props-world, MCode)
+- [ ] 다른 기능과 부딪히는 곳 조사 (Haiku, 읽기 전용)
+- [ ] `CREDITS.md`, `installer/build.sh`, 병합, 전체 시험, clippy, 게임 검사, 성능 비교, 화면 확인, 푸시

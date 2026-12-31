@@ -27,3 +27,6 @@ screenshot.png
 
 __pycache__
 rustc-ice-*.txt
+
+# NVIDIA SimReady 원본(USD). 변환한 GLB만 커밋한다
+/assets/simready/
