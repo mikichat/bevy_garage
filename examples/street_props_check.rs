@@ -1,4 +1,4 @@
-// 도로 소품(공사 구역 콘· delineator·방호벽·쓰레기통)을 실제로 몰아쳐 확인하는 예제
+// 도로 소품(공사 구역 콘·시선유도봉·방호벽·쓰레기통)을 실제로 몰아쳐 확인하는 예제
 //! Street props check: drives the player car through the cones of a
 //! construction zone and reports what the street props do.
 //!
@@ -140,10 +140,9 @@ fn pick_cone_line(graph: &RoadGraph) -> Option<ConeLine> {
 
 /// Places the player car on the cone line once, then drives it along the line.
 fn drive_into_the_cones(
-    time: Res<Time>,
     graph: Res<RoadGraph>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
-    mut players: Query<(Entity, &mut Transform, &Velocity), With<Player>>,
+    mut players: Query<(Entity, &mut Transform), With<Player>>,
     wheels: Query<&CarWheels>,
     mut wheel_transforms: Query<&mut Transform>,
     mut state: Local<CheckState>,
@@ -155,7 +154,7 @@ fn drive_into_the_cones(
         release_keys(&mut keys);
         return;
     };
-    let Ok((car, mut transform, velocity)) = players.single_mut() else {
+    let Ok((car, mut transform)) = players.single_mut() else {
         release_keys(&mut keys);
         return;
     };
@@ -198,8 +197,6 @@ fn drive_into_the_cones(
     set_key(&mut keys, KeyCode::ArrowLeft, steering && cmd < 0.0);
     set_key(&mut keys, KeyCode::ArrowUp, true);
     set_key(&mut keys, KeyCode::ArrowDown, false);
-    state.last_speed = velocity.linear.length();
-    let _ = time;
 }
 
 /// Releases every pedal.
@@ -298,6 +295,7 @@ fn observe_props(
         );
     }
     state.toppled_seen = toppled;
+    state.last_speed = speed;
     if let Some(impact) = state.impact_at {
         if t <= impact + 1.5 {
             state.speed_after = state.speed_after.min(speed);
@@ -348,6 +346,7 @@ fn observe_props(
     };
     let pass = total > 0
         && toppled > 0
+        && state.speed_before > 1.0
         && state.max_tilt_deg < MAX_CAR_TILT_DEG
         && state.max_y < MAX_CAR_Y
         && loss < MAX_SPEED_LOSS

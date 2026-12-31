@@ -271,9 +271,11 @@ pub struct ConstructionZone {
     pub edge: usize,
     /// Which side of the road the zone sits on (+1 or -1 along the road's right).
     pub side: f32,
-    /// World position of the upstream end of the zone, on the road centreline.
+    /// World position of the end that traffic on this side reaches first, on
+    /// the road centreline.
     pub start: Vec3,
-    /// World position of the downstream end of the zone, on the road centreline.
+    /// World position of the end that traffic on this side reaches last, on the
+    /// road centreline.
     pub end: Vec3,
     /// Length of the zone along the road (m).
     pub length: f32,
@@ -335,7 +337,7 @@ fn road_frame(graph: &RoadGraph, edge: usize) -> RoadFrame {
 
 /// Yaw that turns the model's local +X axis onto the given direction.
 fn yaw_x_along(dir: Vec3) -> f32 {
-    dir.x.atan2(-dir.z)
+    (-dir.z).atan2(dir.x)
 }
 
 /// Yaw that turns the model's local +Z axis onto the given direction.
@@ -435,6 +437,8 @@ pub fn plan_construction_zone(graph: &RoadGraph, edge: usize) -> Option<Construc
     let side = if rng.below(2) == 0 { 1.0 } else { -1.0 };
     let start = frame.a + frame.dir * s0;
     let end = start + frame.dir * length;
+    // Traffic keeps right, so the other side of the road is driven backwards.
+    let (start, end) = if side > 0.0 { (start, end) } else { (end, start) };
     // The player starts the game here, so no zone may block that spot.
     let spawn = graph.player_spawn_transform().translation;
     if horizontal_distance_to_segment(spawn, start, end) < ZONE_SPAWN_CLEARANCE {
@@ -460,12 +464,13 @@ pub fn construction_zones(graph: &RoadGraph) -> Vec<ConstructionZone> {
 fn zone_prop_plans(graph: &RoadGraph, zone: &ConstructionZone) -> Vec<PropPlan> {
     let frame = road_frame(graph, zone.edge);
     let side = zone.side;
-    let yaw_road = Quat::from_rotation_y(yaw_x_along(frame.dir));
+    let travel = frame.dir * side;
+    let yaw_road = Quat::from_rotation_y(yaw_x_along(travel));
     let yaw_across = Quat::from_rotation_y(yaw_x_along(frame.right * side));
     let mut rng = RoadRng::new(mix64((zone.edge as u64) ^ ZONE_LAYOUT_SALT));
     let mut plans = Vec::new();
     let mut push = |kind: PropKind, s: f32, lateral: f32, rotation: Quat| {
-        let position = zone.start + frame.dir * s + frame.right * (lateral * side);
+        let position = zone.start + travel * s + frame.right * (lateral * side);
         plans.push(PropPlan {
             kind,
             position,
@@ -489,12 +494,12 @@ fn zone_prop_plans(graph: &RoadGraph, zone: &ConstructionZone) -> Vec<PropPlan> 
         );
     }
 
-    // The road side of the work area is marked with delineator posts and cones.
+    // The road side of the work area is marked with delineator posts and small cones.
     let mut s = taper_length + 0.6;
     let mut cone = true;
     while s < zone.length - 1.2 {
         if cone {
-            push(PropKind::TrafficConeLarge, s, ZONE_INNER_LINE, Quat::IDENTITY);
+            push(PropKind::TrafficConeSmall, s, ZONE_INNER_LINE, Quat::IDENTITY);
         } else {
             push(PropKind::DelineatorPost, s, ZONE_INNER_LINE, yaw_road);
         }
@@ -980,6 +985,50 @@ mod tests {
     }
 
     #[test]
+    fn walls_line_the_road_and_the_taper_meets_the_traffic() {
+        let graph = RoadGraph::grid(GRID, BLOCK);
+        let mut sides = [0, 0];
+        for zone in construction_zones(&graph) {
+            let frame = road_frame(&graph, zone.edge);
+            // Traffic keeps right: this is where it goes on the zone's side.
+            let travel = frame.dir * zone.side;
+            sides[usize::from(zone.side > 0.0)] += 1;
+            let along = |plan: &PropPlan| (plan.position - zone.start).dot(travel);
+            let plans = zone_prop_plans(&graph, &zone);
+            for plan in &plans {
+                let s = along(plan);
+                assert!((-1e-2..=zone.length + 1e-2).contains(&s), "{s} m into the zone");
+                let width = plan.rotation * Vec3::X;
+                match plan.kind {
+                    PropKind::BarrierWall => assert!(width.dot(travel).abs() > 0.99),
+                    PropKind::BarrierFence => assert!(width.dot(frame.right).abs() > 0.99),
+                    _ => {}
+                }
+            }
+            // The first cone a driver meets is the one closest to the kerb.
+            let mut cones: Vec<_> = plans
+                .iter()
+                .filter(|plan| plan.kind == PropKind::TrafficConeLarge)
+                .collect();
+            cones.sort_by(|a, b| along(a).total_cmp(&along(b)));
+            let first = lateral_offset(&frame, cones[0].position).abs();
+            let last = lateral_offset(&frame, cones[cones.len() - 1].position).abs();
+            assert!(first > last + 0.5, "the cones open towards the traffic");
+        }
+        assert!(sides[0] > 0 && sides[1] > 0, "zones on one side only {sides:?}");
+        // Every kind of prop is used somewhere in the city.
+        for spec in PROP_SPECS {
+            assert!(
+                (0..graph.edges.len())
+                    .flat_map(|edge| plan_edge_props(&graph, edge))
+                    .any(|plan| plan.kind == spec.kind),
+                "{:?} is never placed",
+                spec.kind
+            );
+        }
+    }
+
+    #[test]
     fn trash_cans_keep_the_pedestrian_path_clear() {
         let graph = RoadGraph::grid(GRID, BLOCK);
         let mut checked = 0;
@@ -1043,7 +1092,9 @@ mod tests {
         let spawn = graph.player_spawn_transform().translation;
         for zone in construction_zones(&graph) {
             let frame = road_frame(&graph, zone.edge);
-            let s0 = (zone.start - frame.a).dot(frame.dir);
+            let s0 = (zone.start - frame.a)
+                .dot(frame.dir)
+                .min((zone.end - frame.a).dot(frame.dir));
             assert!(
                 s0 - STOP_LINE_OFFSET >= ZONE_STOP_CLEARANCE - 1e-3,
                 "zone starts {s0:.1} m into the road"
