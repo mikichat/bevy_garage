@@ -298,7 +298,7 @@
 계획: 사용자가 고른 SimReady 에셋 7개를 가볍게 변환해, 도로 가장자리 공사 구역과 인도 쓰레기통으로 놓고 차로 치면 넘어지게 한다.
 
 - [x] 목록 검색과 선택 다운로드(392개 파일, 해시 확인). 원본은 `assets/simready/`에 두고 커밋하지 않음
-- [ ] GLB 변환과 검사: `tools/simready`, `assets/props/*.glb` (props-model, MCode)
-- [ ] 배치·물리·시험·확인 예제: `world/src/street_props.rs`, `examples/street_props_check.rs` (props-world, MCode)
-- [ ] 다른 기능과 부딪히는 곳 조사 (Haiku, 읽기 전용)
-- [ ] `CREDITS.md`, `installer/build.sh`, 병합, 전체 시험, clippy, 게임 검사, 성능 비교, 화면 확인, 푸시
+- [x] GLB 변환과 검사: `tools/simready`, `assets/props/*.glb` (props-model, MCode)
+- [x] 배치·물리·시험·확인 예제: `world/src/street_props.rs`, `examples/street_props_check.rs` (props-world, MCode)
+- [x] 다른 기능과 부딪히는 곳 조사 (Haiku, 읽기 전용)
+- [x] `CREDITS.md`, `installer/build.sh`, 병합, 전체 시험, clippy, 게임 검사, 성능 비교, 화면 확인, 푸시 (시험 511개 통과, clippy 경고 0, `street_props_check`·`open_world_check`·`hero_exit_check` PASS)
