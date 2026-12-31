@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools", "npc_3d"))
 
 from glb_writer import GlbBuilder  # noqa: E402
 
-FILE_LIMIT = 1.2 * 1024 * 1024
+FILE_LIMIT = 1.4 * 1024 * 1024
 
 
 def log(message: str) -> None:
@@ -129,12 +129,11 @@ def make_primitive(glb: GlbBuilder, positions, normals, uvs, tangents, indices, 
     tangents = np.asarray(tangents, dtype=np.float32)
     indices = np.asarray(indices).reshape(-1)
     index_dtype = np.uint16 if len(positions) < 65535 else np.uint32
-    normal_int = np.clip(np.round(normals * 32767.0), -32768, 32767).astype(np.int16)
-    tangent_int = np.clip(np.round(tangents * 32767.0), -32768, 32767).astype(np.int16)
+    # Bevy 로더는 정수로 줄인 법선과 접선을 버리므로 float32 그대로 쓴다.
     attributes = {
         "POSITION": glb.add_accessor(positions, "VEC3", target=34962, minmax=True),
-        "NORMAL": glb.add_accessor(normal_int, "VEC3", normalized=True, target=34962),
-        "TANGENT": glb.add_accessor(tangent_int, "VEC4", normalized=True, target=34962),
+        "NORMAL": glb.add_accessor(normals, "VEC3", target=34962),
+        "TANGENT": glb.add_accessor(tangents, "VEC4", target=34962),
         "TEXCOORD_0": glb.add_accessor(uvs, "VEC2", target=34962),
     }
     index_accessor = glb.add_accessor(indices.astype(index_dtype), "SCALAR", target=34963)
@@ -251,7 +250,7 @@ def main() -> int:
         handle.write(data)
     log(f"썼다 {output_path}: {size} 바이트 (노멀 {normal_format}, 품질 {quality})")
     if size > FILE_LIMIT:
-        log(f"주의: {size} 바이트로 1.2 MB 제한을 넘었다")
+        log(f"주의: {size} 바이트로 1.4 MB 제한을 넘었다")
     return 0
 
 

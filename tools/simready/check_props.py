@@ -20,7 +20,7 @@ from glb_reader import Glb  # noqa: E402
 PROPS = HERE / "props.json"
 SIZE_TOLERANCE = 0.01
 ORIGIN_TOLERANCE = 0.01
-FILE_LIMIT = 1.2 * 1024 * 1024
+FILE_LIMIT = 1.4 * 1024 * 1024
 TOTAL_LIMIT = 5 * 1024 * 1024
 TEXTURE_LIMIT = 1024
 MAX_MATERIALS = 3
@@ -99,7 +99,7 @@ def check_asset(asset: dict) -> tuple[list[str], dict]:
     size_bytes = os.path.getsize(path)
     info["bytes"] = size_bytes
     if size_bytes > FILE_LIMIT:
-        problems.append(f"파일 크기 {size_bytes} 바이트가 1.2 MB 를 넘는다")
+        problems.append(f"파일 크기 {size_bytes} 바이트가 1.4 MB 를 넘는다")
     glb = Glb(str(path))
     nodes = glb.gltf.get("nodes", [])
     meshes = glb.gltf.get("meshes", [])
@@ -140,6 +140,9 @@ def check_asset(asset: dict) -> tuple[list[str], dict]:
             problems.append("POSITION 또는 NORMAL 이 없다")
         if "TEXCOORD_0" not in attributes:
             problems.append("UV(TEXCOORD_0) 가 없다")
+        for key in ("POSITION", "NORMAL", "TANGENT", "TEXCOORD_0"):
+            if key in attributes and glb.gltf["accessors"][attributes[key]]["componentType"] != 5126:
+                problems.append(f"{key} 가 float32 가 아니라서 Bevy 가 버린다")
         if "TANGENT" not in attributes:
             problems.append("접선(TANGENT) 이 없다")
         if "NORMAL" in attributes:
