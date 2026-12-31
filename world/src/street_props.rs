@@ -662,6 +662,8 @@ pub fn spawn_street_prop(
             ChunkMember(chunk),
             Transform::from_translation(plan.position + Vec3::Y * PROP_SLEEP_CLEARANCE)
                 .with_rotation(plan.rotation),
+            // The model is a child, and its visibility is inherited from here.
+            Visibility::default(),
             StreetProp {
                 kind: plan.kind,
                 home: plan.position,
