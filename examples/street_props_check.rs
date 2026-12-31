@@ -46,10 +46,13 @@ const SHOT_INTERVAL: f32 = 2.0;
 const FIRST_SHOT: f32 = 3.0;
 /// Delay of the impact screenshot after the first toppled prop.
 const IMPACT_SHOT_DELAY: f32 = 0.5;
+/// Seconds after the impact in which the car is only among the cones. Later it
+/// reaches the barrier walls and the railing, which are meant to stop it.
+const CONE_TIME: f32 = 0.5;
 /// Seconds the run continues after the impact screenshot.
 const TAIL_TIME: f32 = 3.0;
 /// Hard stop of the example.
-const TIMEOUT: f32 = 45.0;
+const TIMEOUT: f32 = 30.0;
 /// Largest car tilt that still counts as a pass (degrees).
 const MAX_CAR_TILT_DEG: f32 = 30.0;
 /// Highest car body position that still counts as a pass (m).
@@ -57,7 +60,7 @@ const MAX_CAR_Y: f32 = 2.0;
 /// Largest speed loss of the car that still counts as a pass (fraction).
 const MAX_SPEED_LOSS: f32 = 0.4;
 
-fn main() {
+fn main() -> AppExit {
     // The example is also started as a plain exe, so the assets have to be
     // found relative to the working folder.
     if std::env::var_os("BEVY_ASSET_ROOT").is_none() {
@@ -83,7 +86,7 @@ fn main() {
         .add_systems(PreUpdate, ignore_focus)
         .add_systems(Update, drive_into_the_cones)
         .add_systems(Last, observe_props);
-    app.run();
+    app.run()
 }
 
 /// The game releases the pedals when its window loses focus. This check drives
@@ -144,7 +147,7 @@ fn drive_into_the_cones(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut players: Query<(Entity, &mut Transform), With<Player>>,
     wheels: Query<&CarWheels>,
-    mut wheel_transforms: Query<&mut Transform>,
+    mut wheel_transforms: Query<&mut Transform, Without<Player>>,
     mut state: Local<CheckState>,
 ) {
     if state.line.is_none() {
@@ -165,12 +168,15 @@ fn drive_into_the_cones(
         let yaw = line.dir.x.atan2(line.dir.z);
         let rotation = Quat::from_rotation_y(yaw);
         let target = line.origin - line.dir * APPROACH_DISTANCE;
-        let delta = target - transform.translation;
+        // Keep the height the car spawned at, so it does not start in the road.
+        let target = target.with_y(transform.translation.y);
+        let old = transform.translation;
         let yaw_delta = rotation * transform.rotation.inverse();
         if let Ok(wheel_set) = wheels.get(car) {
             for wheel in wheel_set.entities {
                 if let Ok(mut wheel_transform) = wheel_transforms.get_mut(wheel) {
-                    wheel_transform.translation += delta;
+                    wheel_transform.translation =
+                        target + yaw_delta * (wheel_transform.translation - old);
                     wheel_transform.rotation = yaw_delta * wheel_transform.rotation;
                 }
             }
@@ -297,7 +303,7 @@ fn observe_props(
     state.toppled_seen = toppled;
     state.last_speed = speed;
     if let Some(impact) = state.impact_at {
-        if t <= impact + 1.5 {
+        if t <= impact + CONE_TIME {
             state.speed_after = state.speed_after.min(speed);
         }
     }
