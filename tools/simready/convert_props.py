@@ -130,7 +130,46 @@ def mesh_triangles(mesh):
     return tris, loops, poly_material[keep][repeat].astype(np.int32)
 
 
-def collect_geometry(dropped: set):
+def connected_parts(tri: np.ndarray, nverts: int) -> np.ndarray:
+    """삼각형의 연결 성분 번호를 돌려준다. 정점을 공유하면 같은 조각으로 본다."""
+    parent = list(range(nverts))
+
+    def find(node: int) -> int:
+        root = node
+        while parent[root] != root:
+            root = parent[root]
+        while parent[node] != root:
+            parent[node], node = root, parent[node]
+        return root
+
+    left = tri.reshape(-1).tolist()
+    right = tri[:, [1, 2, 0]].reshape(-1).tolist()
+    for a, b in zip(left, right):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+    labels = np.array([find(v) for v in range(nverts)], dtype=np.int64)
+    return labels[tri[:, 0]]
+
+
+def part_gauge(co: np.ndarray, tri: np.ndarray, part: np.ndarray):
+    """연결 조각마다 삼각형 수와 굵기(가장 짧은 축 길이)를 잰다."""
+    uniq = np.unique(part)
+    counts = np.zeros(len(uniq), dtype=np.int64)
+    gauge = np.zeros(len(uniq), dtype=np.float64)
+    for index, label in enumerate(uniq):
+        selected = np.nonzero(part == label)[0]
+        counts[index] = len(selected)
+        verts = np.unique(tri[selected].reshape(-1))
+        points = co[verts]
+        gauge[index] = float((points.max(axis=0) - points.min(axis=0)).min())
+    return uniq, counts, gauge
+
+
+def collect_geometry(dropped: set, part_rules=()):
     """의존 그래프의 모든 메시 인스턴스를 삼각형 묶음으로 모은다."""
     depsgraph = bpy.context.evaluated_depsgraph_get()
     chunks = []
@@ -153,13 +192,31 @@ def collect_geometry(dropped: set):
         tri, tri_loop, tri_material = mesh_triangles(mesh)
         tri = tri + vertex_offset
         keep = np.array([slots[m] not in dropped for m in tri_material], dtype=bool)
-        if not keep.any():
-            vertex_offset += len(mesh.vertices)
-            obj.to_mesh_clear()
-            continue
         co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
         mesh.vertices.foreach_get("co", co)
         co = co.reshape(-1, 3)
+        # 재질마다 연결 조각을 나눠 굵고 촘촘한 직조망만 버린다.
+        for rule in part_rules:
+            if rule["material"] not in slots:
+                continue
+            target = slots.index(rule["material"])
+            selected = np.nonzero(tri_material == target)[0]
+            if len(selected) == 0:
+                continue
+            local_tri = tri[selected] - vertex_offset
+            part = connected_parts(local_tri, len(mesh.vertices))
+            uniq, counts, gauge = part_gauge(co.astype(np.float64), local_tri, part)
+            thin = (counts >= rule["min_triangles"]) & (gauge >= rule["min_gauge"])
+            dropped_parts = set(uniq[thin].tolist())
+            if dropped_parts:
+                flags = np.array([p in dropped_parts for p in part.tolist()], dtype=bool)
+                keep[selected] = ~flags
+                log(f"  {rule['material']}: 조각 {len(uniq)}개 중 {len(dropped_parts)}개 버림 "
+                    f"(삼각형>={rule['min_triangles']}, 굵기>={rule['min_gauge']})")
+        if not keep.any():
+            vertex_offset += len(co)
+            obj.to_mesh_clear()
+            continue
         vertex_offset += len(co)
         nor = np.empty(len(mesh.corner_normals) * 3, dtype=np.float32)
         mesh.corner_normals.foreach_get("vector", nor)
@@ -583,7 +640,7 @@ def main() -> int:
     if dropped:
         log(f"버리는 재질: {sorted(dropped)}")
 
-    geometry = collect_geometry(dropped)
+    geometry = collect_geometry(dropped, asset.get("drop_parts", []))
     positions, normals, scale, measured = fit_to_spec(geometry["co"], geometry["nor"], asset["size"])
     geometry["co"] = positions
     geometry["nor"] = normals

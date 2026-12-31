@@ -18,7 +18,7 @@ LABEL = 250
 
 
 def font(size: int):
-    for path in (r"C:/Windows/Fonts/segoeui.ttf", r"C:/Windows/Fonts/arial.ttf"):
+    for path in (r"C:/Windows/Fonts/malgun.ttf", r"C:/Windows/Fonts/arial.ttf"):
         if os.path.isfile(path):
             return ImageFont.truetype(path, size)
     return ImageFont.load_default()

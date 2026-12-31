@@ -92,8 +92,13 @@
         0.471
       ],
       "max_triangles": 9000,
-      "drop_materials": [
-        "opaque__metal__aluminium_brushed_standard_grid_a"
+      "drop_materials": [],
+      "drop_parts": [
+        {
+          "material": "opaque__metal__aluminium_brushed_standard_grid_a",
+          "min_triangles": 3400,
+          "min_gauge": 0.012
+        }
       ],
       "slots": [
         {
