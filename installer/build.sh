@@ -18,7 +18,8 @@ HERO_GLB="$REPO/assets/hero/hero.glb"
 # Assets the game loads at runtime (car, track, src/font.rs, world/src/npc_models.rs).
 # npc/*.glb is copied as a whole: 16 person models and 12 car models, all in use.
 # hero/hero.glb is the main character (tools/hero, checked by tools/hero/check_hero.py).
-# Not shipped: assets/assets (self link), npc/README.md, car-race.glb, wheelRacing.glb,
+# props/*.glb is copied as a whole: 7 street props made by tools/simready.
+# Not shipped: assets/assets (self link), simready/ (raw USD), npc/README.md, car-race.glb, wheelRacing.glb,
 # track-polyline.obj, track-positions.ron (track-convert only), joystick/ (feature off).
 ASSETS=(
   sedan.glb
@@ -60,12 +61,13 @@ MSYS_NO_PATHCONV=1 cargo build --release -p bevy_garage_app \
 
 echo "== 2/5 파일 모으기: $STAGE"
 rm -rf "$STAGE"
-mkdir -p "$STAGE/assets/npc" "$STAGE/assets/fonts" "$STAGE/assets/hero"
+mkdir -p "$STAGE/assets/npc" "$STAGE/assets/fonts" "$STAGE/assets/hero" "$STAGE/assets/props"
 cp "$REPO/target/release/BevyGarage.exe" "$STAGE/"
 for file in "${ASSETS[@]}"; do
   cp "assets/$file" "$STAGE/assets/$file"
 done
 cp assets/npc/*.glb "$STAGE/assets/npc/"
+cp assets/props/*.glb "$STAGE/assets/props/"
 cp LICENSE-MIT LICENSE-APACHE CREDITS.md "$STAGE/"
 cp installer/licenses/FONTS-LICENSE.txt "$STAGE/"
 python -X utf8 installer/gen_third_party.py "$STAGE/THIRD_PARTY.txt"
