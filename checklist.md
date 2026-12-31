@@ -302,3 +302,4 @@
 - [x] 배치·물리·시험·확인 예제: `world/src/street_props.rs`, `examples/street_props_check.rs` (props-world, MCode)
 - [x] 다른 기능과 부딪히는 곳 조사 (Haiku, 읽기 전용)
 - [x] `CREDITS.md`, `installer/build.sh`, 병합, 전체 시험, clippy, 게임 검사, 성능 비교, 화면 확인, 푸시 (시험 511개 통과, clippy 경고 0, `street_props_check`·`open_world_check`·`hero_exit_check` PASS)
+- [ ] 0.1.6 설치 파일 빌드, 메뉴와 소품 화면 확인, 공개, 내려받은 파일의 SHA-256 확인
