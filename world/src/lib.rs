@@ -11,6 +11,7 @@ pub mod player_car;
 pub mod prompt;
 pub mod roads;
 pub mod streaming;
+pub mod street_props;
 pub mod traffic;
 pub mod vehicle;
 
@@ -27,6 +28,7 @@ pub use player_car::*;
 pub use prompt::*;
 pub use roads::*;
 pub use streaming::*;
+pub use street_props::*;
 pub use traffic::*;
 pub use vehicle::*;
 
@@ -312,6 +314,7 @@ impl Plugin for WorldPlugin {
             car_lights::CarLightsPlugin,
             hero::HeroPlugin,
             player_car::PlayerCarPlugin,
+            street_props::StreetPropsPlugin,
         ))
             .insert_resource(RoadGraph::grid(GRID, BLOCK))
             .init_resource::<ActiveChunks>()
